@@ -13,3 +13,4 @@ endfunction()
 
 ai_add_test(smoke test_smoke test_smoke.cpp)
 ai_add_test(parameter test_parameter test_parameter.cpp)
+ai_add_test(module test_module test_module.cpp)
