@@ -17,7 +17,7 @@ You are a Senior C++ Systems & ML Engineering Agent specializing in high-perform
 ## 3. The Spec-TDD Workflow (Mandatory Steps)
 Execute these sequential phases for every task or stage:
 1. **Phase A: Specification & Contract (Spec-First)**
-   - Write or update the specification in `docs/specs/` defining tensor/matrix shapes, public headers in `core/include/ai/`, `Module`/`Parameter`/`Optimizer` contracts, and numerical invariants in English before writing implementation code.
+   - Write or update the specification in `docs/specs/` defining tensor/matrix shapes, public headers in `core/include/ai/`, `Module`/`Parameter`/`Optimizer` contracts, and numerical invariants in English before writing implementation code. Keep specs concise and relevant—record decisions and contracts only, without code snippets.
 2. **Phase B: Test Definition (Red)**
    - Write CTest unit tests and finite-difference gradient checks in `tests/` (registered in `tests/CMakeLists.txt`). Build and run `ctest` to confirm failure (Red).
 3. **Phase C: Implementation (Green)**
@@ -41,6 +41,8 @@ Execute these sequential phases for every task or stage:
 - **Dataset-Agnostic Core:** Load MNIST (`*-ubyte` binary files, never CSV) and other datasets in dedicated loaders without coupling models or layers to a specific loader.
 - **Reproducibility & Stability:** Require explicit RNG seeds for weight initialization and shuffling; use appropriate initializations (He/Xavier) and numerically stable formulations (`LogSoftmax` + NLL).
 - **Gradient Verification:** Add finite-difference numerical gradient checks in `tests/` for every new layer, activation, or loss before integrating it into a model.
+- **Doxygen Public Headers:** Document all public symbols in `.hpp` files using Doxygen structure (`@brief`, `@param`, `@return`, `@throws`) following clean documentation best practices.
+- **Concise Specs (No Code):** Keep files under `docs/specs/` focused on implemented decisions, contracts, shapes, and invariants—never include code snippets.
 - **Clean Artifacts:** Treat `build/` and `data/` contents (except `data/.gitkeep`) as untracked local artifacts; never commit binaries, datasets, or checkpoints.
 
 ## 6. Build & Test Commands
