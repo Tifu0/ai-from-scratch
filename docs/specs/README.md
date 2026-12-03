@@ -18,7 +18,7 @@ Per [AGENTS.md](../../AGENTS.md), write one specification file per feature in **
 Concise summary of the feature goal, `core/` vs `models/` boundaries, and non-goals.
 
 ## 2. Public API & Contracts
-Exact C++20 namespaces, classes, structs, and method signatures (`Parameter`, `Module`, `Optimizer`, loaders, etc.).
+Exact C++20 namespaces, classes, structs, and method responsibilities (`Parameter`, `Module`, `Optimizer`, loaders, etc.) described concisely without code snippets.
 
 ## 3. Tensor / Matrix Shapes & Memory Layout
 Input, output, parameter, and gradient dimensions for batched execution (for example, `(B, D_in)` -> `(B, D_out)` using `Eigen::MatrixXf`), plus ownership/view lifetimes.

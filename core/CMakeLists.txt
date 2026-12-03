@@ -1,5 +1,6 @@
 add_library(ai_core STATIC
     src/core.cpp
+    src/parameter.cpp
 )
 
 add_library(ai::core ALIAS ai_core)
