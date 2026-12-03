@@ -1,0 +1,37 @@
+# Build artifacts
+build/
+out/
+bin/
+obj/
+CMakeFiles/
+CMakeCache.txt
+CMakeScripts/
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+*.exe
+*.out
+*.a
+*.lib
+*.dll
+*.so
+*.dylib
+
+# IDE & Editors
+.vscode/
+.vs/
+*.user
+*.suo
+
+# Datasets & Checkpoints
+data/*
+!data/.gitkeep
+*.csv
+*-ubyte
+*.bin
+*.ckpt
+*.safetensors
+
+# OS
+.DS_Store
+Thumbs.db
