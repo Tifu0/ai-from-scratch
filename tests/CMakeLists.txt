@@ -1,10 +1,15 @@
-add_executable(test_smoke test_smoke.cpp)
-target_link_libraries(test_smoke PRIVATE ai::core)
+function(ai_add_test test_name target_name source_file)
+    add_executable(${target_name} ${source_file})
+    target_link_libraries(${target_name} PRIVATE ai::core)
 
-if(MSVC)
-    target_compile_options(test_smoke PRIVATE /W4 /permissive-)
-else()
-    target_compile_options(test_smoke PRIVATE -Wall -Wextra -Wpedantic)
-endif()
+    if(MSVC)
+        target_compile_options(${target_name} PRIVATE /W4 /permissive-)
+    else()
+        target_compile_options(${target_name} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
 
-add_test(NAME smoke COMMAND test_smoke)
+    add_test(NAME ${test_name} COMMAND ${target_name})
+endfunction()
+
+ai_add_test(smoke test_smoke test_smoke.cpp)
+ai_add_test(parameter test_parameter test_parameter.cpp)
