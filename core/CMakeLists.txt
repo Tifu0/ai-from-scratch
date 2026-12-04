@@ -1,4 +1,5 @@
 add_library(ai_core STATIC
+    src/activations.cpp
     src/core.cpp
     src/linear.cpp
     src/module.cpp
