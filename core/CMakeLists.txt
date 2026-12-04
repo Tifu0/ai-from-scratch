@@ -4,6 +4,7 @@ add_library(ai_core STATIC
     src/linear.cpp
     src/module.cpp
     src/parameter.cpp
+    src/softmax.cpp
 )
 
 add_library(ai::core ALIAS ai_core)
