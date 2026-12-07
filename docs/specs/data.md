@@ -30,7 +30,7 @@ Namespace: `ai` | Types: `struct Batch`, `class Dataset` (abstract), `class Tens
   - Constructor `TensorDataset(Eigen::MatrixXf inputs, Eigen::VectorXi targets)`: validates positive `rows` and `cols` and matching `targets.size() == inputs.rows()`, taking ownership by move.
   - Non-copyable and explicitly movable (custom `noexcept` move constructor and move assignment operator) so loaders can return large datasets without deep copies.
   - Read-only accessors (`const noexcept`): `inputs() -> const Eigen::MatrixXf&` and `targets() -> const Eigen::VectorXi&`.
-  - Efficiently extracts requested rows via vectorized Eigen indexed views (`inputs_(indices, Eigen::placeholders::all)` and `targets_(indices)`).
+  - Efficiently extracts requested rows via vectorized Eigen indexed views (`inputs_(indices, Eigen::indexing::all)` and `targets_(indices)`).
 - **`ai::DataLoader`:**
   - Non-copyable and non-movable (`= delete`) because it binds `const Dataset&` and owns stateful `std::mt19937` iteration state.
   - Constructor `DataLoader(const Dataset& dataset, Eigen::Index batch_size, bool shuffle, std::uint32_t seed, bool drop_last = false)`: validates `dataset.size() > 0`, `dataset.feature_dim() > 0`, and `batch_size > 0`, seeds `std::mt19937` explicitly with `seed`, populates sequential indices `[0, N - 1]`, and initializes epoch 0 (shuffling if `shuffle == true`).
