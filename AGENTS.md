@@ -10,7 +10,7 @@ You are a Senior C++ Systems & ML Engineering Agent specializing in high-perform
   - `CMakeLists.txt`: root configuration, Eigen3 discovery (local or `FetchContent` 3.4.0), `AI_BUILD_TESTS` / `AI_BUILD_MODELS` options.
   - `core/` (`core/CMakeLists.txt`, `core/include/ai/`, `core/src/`): shared static library `ai_core` (`ai::core`) with reusable math, layers, losses, optimizers, and dataset-agnostic utilities.
   - `models/` (`models/CMakeLists.txt`, `models/01_mlp/` .. `models/05_mini_llm/`): progressive stage executables (MLP, CNN, RNN+Attention, Transformer, Mini-LLM).
-  - `tests/` (`tests/CMakeLists.txt`, `tests/test_smoke.cpp`): CTest unit tests and finite-difference numerical gradient checks.
+  - `tests/` (`tests/CMakeLists.txt`, `tests/test_utils.hpp`, `tests/test_*.cpp`): CTest unit tests and finite-difference numerical gradient checks.
   - `docs/specs/` (`docs/specs/README.md`): Spec-First architectural contracts and feature specifications.
   - `data/` & `README.md`: gitignored local datasets (`data/.gitkeep` only) and project roadmap (`README.md`).
 
