@@ -4,6 +4,7 @@ add_library(ai_core STATIC
     src/linear.cpp
     src/losses.cpp
     src/module.cpp
+    src/optimizers.cpp
     src/parameter.cpp
     src/sequential.cpp
     src/softmax.cpp
