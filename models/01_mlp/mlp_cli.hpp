@@ -8,7 +8,7 @@
 #include "mlp_model.hpp"
 #include "mlp_trainer.hpp"
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -49,7 +49,7 @@ struct DatasetPaths {
  * @param config Parsed CLI configuration.
  * @return DatasetPaths containing all four concrete IDX file paths.
  */
-DatasetPaths resolve_dataset_paths(const CLIConfig& config);
+[[nodiscard]] DatasetPaths resolve_dataset_paths(const CLIConfig& config);
 
 /**
  * @brief Parses and strictly validates Stage 1 MLP command-line arguments.
@@ -63,13 +63,13 @@ DatasetPaths resolve_dataset_paths(const CLIConfig& config);
  * @throws std::invalid_argument On unknown flags, unexpected positional arguments, missing option
  *         values, malformed numbers, or out-of-range hyperparameters.
  */
-CLIConfig parse_args(int argc, char* argv[]);
+[[nodiscard]] CLIConfig parse_args(int argc, char* argv[]);
 
 /**
  * @brief Formats concise CLI help and option reference text.
  * @param program_name Executable invocation name displayed in the usage line.
  * @return Multi-line help string suitable for console output.
  */
-std::string usage_text(std::string_view program_name);
+[[nodiscard]] std::string usage_text(std::string_view program_name);
 
 }  // namespace ai::mlp

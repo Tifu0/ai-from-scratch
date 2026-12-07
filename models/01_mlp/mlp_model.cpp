@@ -1,6 +1,7 @@
 #include "mlp_model.hpp"
 
 #include "ai/activations.hpp"
+#include "ai/linear.hpp"
 #include "ai/regularization.hpp"
 
 #include <cmath>
