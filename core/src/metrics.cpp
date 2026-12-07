@@ -14,11 +14,13 @@ public:
         model_.set_training(false);
     }
 
-    ~TrainingModeGuard() {
+    ~TrainingModeGuard() noexcept {
         try {
             model_.set_training(prev_training_);
         } catch (...) {
-            // Never allow exceptions to escape destructor during stack unwinding.
+            // Destructor is noexcept: swallow any exception from set_training() during
+            // stack unwinding so std::terminate is never invoked.
+            return;
         }
     }
 

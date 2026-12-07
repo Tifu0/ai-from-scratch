@@ -5,6 +5,7 @@
 #include "ai/losses.hpp"
 #include "ai/module.hpp"
 #include "ai/sequential.hpp"
+#include "test_utils.hpp"
 
 #include <Eigen/Dense>
 #include <algorithm>
@@ -33,13 +34,6 @@ static_assert(!std::is_move_constructible_v<ai::Dropout>,
 static_assert(!std::is_move_assignable_v<ai::Dropout>,
               "ai::Dropout must not be move-assignable");
 
-void check(bool condition, const char* message) {
-    if (!condition) {
-        std::cerr << "Test assertion failed: " << message << '\n';
-        std::abort();
-    }
-}
-
 template <typename ExceptionType, typename Fn>
 void expect_throws(Fn&& fn, const char* message) {
     bool threw = false;
@@ -48,7 +42,7 @@ void expect_throws(Fn&& fn, const char* message) {
     } catch (const ExceptionType&) {
         threw = true;
     }
-    check(threw, message);
+    AI_CHECK_MSG(threw, message);
 }
 
 bool approx_equal(float a, float b, float abs_tol, float rel_tol) {
@@ -63,25 +57,25 @@ float weighted_loss(const Eigen::MatrixXf& output, const Eigen::MatrixXf& weight
 
 void test_module_interface_and_polymorphism() {
     ai::Dropout dropout(0.25f, 42U);
-    check(dropout.is_training(), "Dropout must start in training mode");
-    check(approx_equal(dropout.p(), 0.25f, 0.0f, 0.0f), "Dropout::p() mismatch");
-    check(dropout.parameters().empty(), "Dropout::parameters() must be empty");
+    AI_CHECK_MSG(dropout.is_training(), "Dropout must start in training mode");
+    AI_CHECK_MSG(approx_equal(dropout.p(), 0.25f, 0.0f, 0.0f), "Dropout::p() mismatch");
+    AI_CHECK_MSG(dropout.parameters().empty(), "Dropout::parameters() must be empty");
     dropout.zero_grad();
 
     std::unique_ptr<ai::Module> poly = std::make_unique<ai::Dropout>(0.5f, 7U);
-    check(poly->is_training(), "Polymorphic Dropout must start in training mode");
-    check(poly->parameters().empty(), "Polymorphic Dropout::parameters() must be empty");
+    AI_CHECK_MSG(poly->is_training(), "Polymorphic Dropout must start in training mode");
+    AI_CHECK_MSG(poly->parameters().empty(), "Polymorphic Dropout::parameters() must be empty");
     poly->zero_grad();
 
     Eigen::MatrixXf x(2, 3);
     x << 1.0f, -2.0f, 3.0f,
          4.0f, -5.0f, 6.0f;
     poly->set_training(false);
-    check(!poly->is_training(), "set_training(false) must update mode");
+    AI_CHECK_MSG(!poly->is_training(), "set_training(false) must update mode");
     const Eigen::MatrixXf y = poly->forward(x);
-    check(y == x, "Polymorphic Dropout eval forward must be exact identity");
+    AI_CHECK_MSG(y == x, "Polymorphic Dropout eval forward must be exact identity");
     const Eigen::MatrixXf dx = poly->backward(x * 2.0f);
-    check(dx == (x * 2.0f), "Polymorphic Dropout eval backward must be exact identity");
+    AI_CHECK_MSG(dx == (x * 2.0f), "Polymorphic Dropout eval backward must be exact identity");
 }
 
 void test_constructor_validation() {
@@ -111,10 +105,10 @@ void test_constructor_validation() {
         "Dropout(-Inf) must throw std::invalid_argument");
 
     ai::Dropout zero_p(0.0f, 1U);
-    check(approx_equal(zero_p.p(), 0.0f, 0.0f, 0.0f), "Dropout(0.0f) must succeed");
+    AI_CHECK_MSG(approx_equal(zero_p.p(), 0.0f, 0.0f, 0.0f), "Dropout(0.0f) must succeed");
 
     ai::Dropout near_one(0.999f, 1U);
-    check(approx_equal(near_one.p(), 0.999f, 1e-6f, 0.0f), "Dropout(0.999f) must succeed");
+    AI_CHECK_MSG(approx_equal(near_one.p(), 0.999f, 1e-6f, 0.0f), "Dropout(0.999f) must succeed");
 }
 
 void test_zero_dropout_identity() {
@@ -126,15 +120,15 @@ void test_zero_dropout_identity() {
     Eigen::MatrixXf dy = Eigen::MatrixXf::Constant(3, 4, 2.5f);
 
     const Eigen::MatrixXf y_train = dropout.forward(x);
-    check(y_train == x, "p == 0.0f training forward must be exact identity");
+    AI_CHECK_MSG(y_train == x, "p == 0.0f training forward must be exact identity");
     const Eigen::MatrixXf dx_train = dropout.backward(dy);
-    check(dx_train == dy, "p == 0.0f training backward must be exact identity");
+    AI_CHECK_MSG(dx_train == dy, "p == 0.0f training backward must be exact identity");
 
     dropout.set_training(false);
     const Eigen::MatrixXf y_eval = dropout.forward(x);
-    check(y_eval == x, "p == 0.0f eval forward must be exact identity");
+    AI_CHECK_MSG(y_eval == x, "p == 0.0f eval forward must be exact identity");
     const Eigen::MatrixXf dx_eval = dropout.backward(dy);
-    check(dx_eval == dy, "p == 0.0f eval backward must be exact identity");
+    AI_CHECK_MSG(dx_eval == dy, "p == 0.0f eval backward must be exact identity");
 }
 
 void test_training_mode_determinism_scaling_and_backward() {
@@ -157,12 +151,12 @@ void test_training_mode_determinism_scaling_and_backward() {
     const Eigen::MatrixXf y2 = d2.forward(x);
     const Eigen::MatrixXf y_other = d_other.forward(x);
 
-    check(y1 == y2, "Same seed must produce bitwise-identical Dropout forward outputs");
-    check(!(y1 == y_other), "Distinct seeds should produce distinct Dropout masks");
+    AI_CHECK_MSG(y1 == y2, "Same seed must produce bitwise-identical Dropout forward outputs");
+    AI_CHECK_MSG(!(y1 == y_other), "Distinct seeds should produce distinct Dropout masks");
 
     const Eigen::MatrixXf dx1 = d1.backward(dy);
     const Eigen::MatrixXf dx2 = d2.backward(dy);
-    check(dx1 == dx2, "Same seed must produce bitwise-identical Dropout backward gradients");
+    AI_CHECK_MSG(dx1 == dx2, "Same seed must produce bitwise-identical Dropout backward gradients");
 
     // Verify exact inverted dropout scaling (0 or x * scale) and matching backward mask.
     for (Eigen::Index r = 0; r < x.rows(); ++r) {
@@ -170,11 +164,11 @@ void test_training_mode_determinism_scaling_and_backward() {
             const float out_val = y1(r, c);
             const float grad_val = dx1(r, c);
             if (out_val == 0.0f) {
-                check(grad_val == 0.0f, "Dropped element must have zero gradient in backward");
+                AI_CHECK_MSG(grad_val == 0.0f, "Dropped element must have zero gradient in backward");
             } else {
-                check(approx_equal(out_val, x(r, c) * kScale, 1e-6f, 1e-6f),
+                AI_CHECK_MSG(approx_equal(out_val, x(r, c) * kScale, 1e-6f, 1e-6f),
                       "Retained element must equal x / (1 - p)");
-                check(approx_equal(grad_val, dy(r, c) * kScale, 1e-6f, 1e-6f),
+                AI_CHECK_MSG(approx_equal(grad_val, dy(r, c) * kScale, 1e-6f, 1e-6f),
                       "Retained element backward must equal dy / (1 - p)");
             }
         }
@@ -182,7 +176,7 @@ void test_training_mode_determinism_scaling_and_backward() {
 
     // Second forward call also remains deterministic with same seed.
     Eigen::MatrixXf x2 = Eigen::MatrixXf::Ones(2, 3);
-    check(d1.forward(x2) == d2.forward(x2),
+    AI_CHECK_MSG(d1.forward(x2) == d2.forward(x2),
           "Subsequent Dropout forward calls must stay reproducible for identical seeds");
 
     // Statistical check: large matrix of ones has empirical drop rate ~ p and mean ~ 1.0f.
@@ -198,7 +192,7 @@ void test_training_mode_determinism_scaling_and_backward() {
         if (val == 0.0f) {
             ++zero_count;
         } else {
-            check(approx_equal(val, 1.0f / (1.0f - kStatP), 1e-6f, 1e-6f),
+            AI_CHECK_MSG(approx_equal(val, 1.0f / (1.0f - kStatP), 1e-6f, 1e-6f),
                   "Non-zero entry in statistical sample must equal 1 / (1 - p)");
         }
         sum += static_cast<double>(val);
@@ -206,9 +200,9 @@ void test_training_mode_determinism_scaling_and_backward() {
 
     const double drop_frac = static_cast<double>(zero_count) / static_cast<double>(stat_out.size());
     const double mean = sum / static_cast<double>(stat_out.size());
-    check(drop_frac > 0.29 && drop_frac < 0.31,
+    AI_CHECK_MSG(drop_frac > 0.29 && drop_frac < 0.31,
           "Empirical drop fraction must be close to p = 0.3");
-    check(mean > 0.98 && mean < 1.02,
+    AI_CHECK_MSG(mean > 0.98 && mean < 1.02,
           "Inverted dropout output mean must remain unbiased around 1.0");
 }
 
@@ -225,16 +219,16 @@ void test_eval_mode_identity_and_rng_preservation() {
     d1.set_training(false);
     for (int i = 0; i < 5; ++i) {
         const Eigen::MatrixXf y_eval = d1.forward(x);
-        check(y_eval == x, "Eval forward must return exact input");
+        AI_CHECK_MSG(y_eval == x, "Eval forward must return exact input");
         const Eigen::MatrixXf dx_eval = d1.backward(dy);
-        check(dx_eval == dy, "Eval backward must return exact grad_output");
+        AI_CHECK_MSG(dx_eval == dy, "Eval backward must return exact grad_output");
     }
 
     // Switching back to training mode must produce the exact same first RNG mask as d2.
     d1.set_training(true);
     const Eigen::MatrixXf y1 = d1.forward(x);
     const Eigen::MatrixXf y2 = d2.forward(x);
-    check(y1 == y2, "Eval forward must not advance or alter the RNG sequence");
+    AI_CHECK_MSG(y1 == y2, "Eval forward must not advance or alter the RNG sequence");
 }
 
 void test_mode_switch_between_forward_and_backward_and_dynamic_shapes() {
@@ -248,12 +242,12 @@ void test_mode_switch_between_forward_and_backward_and_dynamic_shapes() {
 
         const Eigen::MatrixXf y_switched = d_switched.forward(x);
         const Eigen::MatrixXf y_ref = d_ref.forward(x);
-        check(y_switched == y_ref, "Initial training forward mismatch");
+        AI_CHECK_MSG(y_switched == y_ref, "Initial training forward mismatch");
 
         d_switched.set_training(false);
         const Eigen::MatrixXf dx_switched = d_switched.backward(dy);
         const Eigen::MatrixXf dx_ref = d_ref.backward(dy);
-        check(dx_switched == dx_ref,
+        AI_CHECK_MSG(dx_switched == dx_ref,
               "backward() must use mask captured during last forward() even after set_training(false)");
     }
 
@@ -265,9 +259,9 @@ void test_mode_switch_between_forward_and_backward_and_dynamic_shapes() {
         const Eigen::MatrixXf x = Eigen::MatrixXf::Ones(3, 5) * 2.0f;
         const Eigen::MatrixXf dy = Eigen::MatrixXf::Ones(3, 5) * 3.0f;
 
-        check(d.forward(x) == x, "Eval forward mismatch");
+        AI_CHECK_MSG(d.forward(x) == x, "Eval forward mismatch");
         d.set_training(true);
-        check(d.backward(dy) == dy,
+        AI_CHECK_MSG(d.backward(dy) == dy,
               "backward() must remain identity when last forward() ran in eval mode");
     }
 
@@ -283,17 +277,17 @@ void test_mode_switch_between_forward_and_backward_and_dynamic_shapes() {
 
             d.set_training(true);
             const Eigen::MatrixXf y_train = d.forward(x);
-            check(y_train.rows() == rows && y_train.cols() == cols,
+            AI_CHECK_MSG(y_train.rows() == rows && y_train.cols() == cols,
                   "Training forward output shape mismatch on dynamic resize");
             const Eigen::MatrixXf dx_train = d.backward(dy);
-            check(dx_train.rows() == rows && dx_train.cols() == cols,
+            AI_CHECK_MSG(dx_train.rows() == rows && dx_train.cols() == cols,
                   "Training backward output shape mismatch on dynamic resize");
 
             d.set_training(false);
             const Eigen::MatrixXf y_eval = d.forward(x);
-            check(y_eval == x, "Eval forward failed on dynamic resize");
+            AI_CHECK_MSG(y_eval == x, "Eval forward failed on dynamic resize");
             const Eigen::MatrixXf dx_eval = d.backward(dy);
-            check(dx_eval == dy, "Eval backward failed on dynamic resize");
+            AI_CHECK_MSG(dx_eval == dy, "Eval backward failed on dynamic resize");
         }
     }
 }
@@ -325,7 +319,7 @@ void test_error_handling_and_state_preservation() {
     const Eigen::MatrixXf valid_x = Eigen::MatrixXf::Constant(2, 3, 1.25f);
     const Eigen::MatrixXf valid_dy = Eigen::MatrixXf::Constant(2, 3, -0.5f);
 
-    check(d.forward(valid_x) == d_ref.forward(valid_x), "Initial valid forward mismatch");
+    AI_CHECK_MSG(d.forward(valid_x) == d_ref.forward(valid_x), "Initial valid forward mismatch");
 
     expect_throws<std::invalid_argument>(
         [&]() { (void)d.forward(Eigen::MatrixXf(0, 3)); },
@@ -343,10 +337,10 @@ void test_error_handling_and_state_preservation() {
         "backward() with col mismatch must throw std::invalid_argument");
 
     // Cached mask and RNG stream must remain intact.
-    check(d.backward(valid_dy) == d_ref.backward(valid_dy),
+    AI_CHECK_MSG(d.backward(valid_dy) == d_ref.backward(valid_dy),
           "Failed forward() must preserve prior cached mask for backward()");
     const Eigen::MatrixXf next_x = Eigen::MatrixXf::Constant(3, 2, 0.8f);
-    check(d.forward(next_x) == d_ref.forward(next_x),
+    AI_CHECK_MSG(d.forward(next_x) == d_ref.forward(next_x),
           "Failed forward() must preserve RNG stream");
 }
 
@@ -386,7 +380,7 @@ void test_finite_differences_standalone_and_sequential() {
                 const float l_minus = weighted_loss(d_minus.forward(x_minus), upstream);
                 const float num_grad = (l_plus - l_minus) / (2.0f * kEps);
 
-                check(approx_equal(analytic_dx(r, c), num_grad, kAbsTol, kRelTol),
+                AI_CHECK_MSG(approx_equal(analytic_dx(r, c), num_grad, kAbsTol, kRelTol),
                       "Standalone Dropout input gradient failed central finite-difference check");
             }
         }
@@ -436,19 +430,19 @@ void test_finite_differences_standalone_and_sequential() {
         auto net = build_net(fc1, drop);
 
         // Verify hierarchical set_training() propagation on Sequential.
-        check(drop->is_training(), "Dropout inside Sequential must start in training mode");
+        AI_CHECK_MSG(drop->is_training(), "Dropout inside Sequential must start in training mode");
         net->set_training(false);
-        check(!drop->is_training(), "Sequential::set_training(false) must propagate to Dropout");
+        AI_CHECK_MSG(!drop->is_training(), "Sequential::set_training(false) must propagate to Dropout");
         const Eigen::MatrixXf eval_out1 = net->forward(x);
         const Eigen::MatrixXf eval_out2 = net->forward(x);
-        check(eval_out1 == eval_out2,
+        AI_CHECK_MSG(eval_out1 == eval_out2,
               "Sequential in eval mode must produce deterministic identical outputs");
         net->set_training(true);
-        check(drop->is_training(), "Sequential::set_training(true) must propagate to Dropout");
+        AI_CHECK_MSG(drop->is_training(), "Sequential::set_training(true) must propagate to Dropout");
 
         // Ensure ReLU pre-activations stay away from 0.
         const Eigen::MatrixXf hidden_pre = fc1->forward(x);
-        check((hidden_pre.array().abs() > 0.05f).all(),
+        AI_CHECK_MSG((hidden_pre.array().abs() > 0.05f).all(),
               "Test setup requires ReLU pre-activations away from 0");
 
         // Analytic pass.
@@ -487,7 +481,7 @@ void test_finite_differences_standalone_and_sequential() {
                 const float l_minus = ce_minus.forward(net_minus->forward(x_minus), targets);
                 const float num_grad = (l_plus - l_minus) / (2.0f * kEps);
 
-                check(approx_equal(analytic_dx(r, c), num_grad, kAbsTol, kRelTol),
+                AI_CHECK_MSG(approx_equal(analytic_dx(r, c), num_grad, kAbsTol, kRelTol),
                       "Sequential with Dropout input gradient failed finite-difference check");
             }
         }
@@ -513,7 +507,7 @@ void test_finite_differences_standalone_and_sequential() {
                     const float l_minus = ce_minus.forward(net_minus->forward(x), targets);
                     const float num_grad = (l_plus - l_minus) / (2.0f * kEps);
 
-                    check(approx_equal(a_grad(r, c), num_grad, kAbsTol, kRelTol),
+                    AI_CHECK_MSG(approx_equal(a_grad(r, c), num_grad, kAbsTol, kRelTol),
                           "Sequential with Dropout parameter gradient failed finite-difference check");
                 }
             }

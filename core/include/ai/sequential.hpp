@@ -7,7 +7,7 @@
 
 #include "ai/module.hpp"
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <concepts>
 #include <cstddef>
 #include <memory>
@@ -64,13 +64,13 @@ public:
      * @brief Returns the number of child modules in the container.
      * @return Count of owned child modules.
      */
-    std::size_t size() const noexcept;
+    [[nodiscard]] std::size_t size() const noexcept;
 
     /**
      * @brief Reports whether the container holds zero child modules.
      * @return True if size() == 0; false otherwise.
      */
-    bool empty() const noexcept;
+    [[nodiscard]] bool empty() const noexcept;
 
     /**
      * @brief Returns a mutable reference to the child module at index with bounds checking.
@@ -78,7 +78,7 @@ public:
      * @return Mutable reference to the child Module.
      * @throws std::out_of_range If index >= size().
      */
-    Module& at(std::size_t index);
+    [[nodiscard]] Module& at(std::size_t index);
 
     /**
      * @brief Returns a read-only reference to the child module at index with bounds checking.
@@ -86,21 +86,21 @@ public:
      * @return Const reference to the child Module.
      * @throws std::out_of_range If index >= size().
      */
-    const Module& at(std::size_t index) const;
+    [[nodiscard]] const Module& at(std::size_t index) const;
 
     /**
      * @brief Returns a mutable reference to the child module at index without bounds checking.
      * @param index Zero-based position of the child module (must satisfy index < size()).
      * @return Mutable reference to the child Module.
      */
-    Module& operator[](std::size_t index);
+    [[nodiscard]] Module& operator[](std::size_t index);
 
     /**
      * @brief Returns a read-only reference to the child module at index without bounds checking.
      * @param index Zero-based position of the child module (must satisfy index < size()).
      * @return Const reference to the child Module.
      */
-    const Module& operator[](std::size_t index) const;
+    [[nodiscard]] const Module& operator[](std::size_t index) const;
 
     /**
      * @brief Runs forward propagation sequentially across all child modules from 0 to size() - 1.
@@ -125,7 +125,7 @@ public:
      * @return Concatenated vector of Parameter pointers from index 0 to size() - 1.
      * @throws std::logic_error If any child module returns a nullptr Parameter pointer.
      */
-    std::vector<Parameter*> parameters() override;
+    [[nodiscard]] std::vector<Parameter*> parameters() override;
 
     /**
      * @brief Updates the container training mode and propagates it to all child modules.

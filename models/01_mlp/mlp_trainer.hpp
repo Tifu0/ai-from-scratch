@@ -10,7 +10,7 @@
 #include "ai/optimizers.hpp"
 #include "ai/sequential.hpp"
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -72,7 +72,7 @@ using EpochCallback = std::function<void(const EpochMetrics&)>;
  * @throws std::invalid_argument If model is empty, any dataset is empty or has mismatched
  *         feature_dim(), config parameters are non-positive, or train_loader yields 0 batches.
  */
-TrainSummary train_mlp(ai::Sequential& model,
+[[nodiscard]] TrainSummary train_mlp(ai::Sequential& model,
                        ai::Optimizer& optimizer,
                        const ai::Dataset& train_dataset,
                        const TrainConfig& config,

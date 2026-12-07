@@ -7,7 +7,7 @@
 
 #include "ai/module.hpp"
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <cstdint>
 #include <random>
 
@@ -38,7 +38,7 @@ public:
      * @brief Returns the configured dropout probability.
      * @return Drop probability p in [0.0f, 1.0f).
      */
-    float p() const noexcept;
+    [[nodiscard]] float p() const noexcept;
 
     /**
      * @brief Applies inverted dropout in training mode or identity in evaluation mode.

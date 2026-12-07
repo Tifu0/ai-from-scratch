@@ -9,6 +9,7 @@
 #include "ai/regularization.hpp"
 #include "ai/sequential.hpp"
 #include "ai/softmax.hpp"
+#include "test_utils.hpp"
 
 #include <Eigen/Dense>
 #include <algorithm>
@@ -31,13 +32,6 @@ static_assert(std::is_same_v<decltype(ai::EvaluationResult::total_samples), Eige
 static_assert(std::is_same_v<decltype(ai::EvaluationResult::correct_samples), Eigen::Index>,
               "EvaluationResult::correct_samples must be Eigen::Index");
 
-void check(bool condition, const char* message) {
-    if (!condition) {
-        std::cerr << "Test assertion failed: " << message << '\n';
-        std::abort();
-    }
-}
-
 template <typename ExceptionType, typename Fn>
 void expect_throws(Fn&& fn, const char* message) {
     bool threw = false;
@@ -46,7 +40,7 @@ void expect_throws(Fn&& fn, const char* message) {
     } catch (const ExceptionType&) {
         threw = true;
     }
-    check(threw, message);
+    AI_CHECK_MSG(threw, message);
 }
 
 bool approx_equal(float a, float b, float abs_tol, float rel_tol) {
@@ -85,9 +79,9 @@ void test_count_correct_and_accuracy_basic() {
         Eigen::VectorXi targets(5);
         targets << 0, 1, 0, 1, 2;  // 3 matches: indices 0, 1, 3
 
-        check(ai::count_correct(logits, targets) == 3,
+        AI_CHECK_MSG(ai::count_correct(logits, targets) == 3,
               "count_correct partial match count mismatch");
-        check(approx_equal(ai::accuracy(logits, targets), 0.6f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(ai::accuracy(logits, targets), 0.6f, 1e-6f, 0.0f),
               "accuracy partial match mismatch");
 
         ai::Softmax softmax;
@@ -95,13 +89,13 @@ void test_count_correct_and_accuracy_basic() {
         const Eigen::MatrixXf probs = softmax.forward(logits);
         const Eigen::MatrixXf log_probs = log_softmax.forward(logits);
 
-        check(ai::count_correct(probs, targets) == 3,
+        AI_CHECK_MSG(ai::count_correct(probs, targets) == 3,
               "count_correct on Softmax probabilities must match raw logits");
-        check(ai::count_correct(log_probs, targets) == 3,
+        AI_CHECK_MSG(ai::count_correct(log_probs, targets) == 3,
               "count_correct on LogSoftmax log-probabilities must match raw logits");
-        check(approx_equal(ai::accuracy(probs, targets), 0.6f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(ai::accuracy(probs, targets), 0.6f, 1e-6f, 0.0f),
               "accuracy on Softmax probabilities mismatch");
-        check(approx_equal(ai::accuracy(log_probs, targets), 0.6f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(ai::accuracy(log_probs, targets), 0.6f, 1e-6f, 0.0f),
               "accuracy on LogSoftmax log-probabilities mismatch");
     }
 
@@ -116,11 +110,11 @@ void test_count_correct_and_accuracy_basic() {
         Eigen::VectorXi all_wrong(3);
         all_wrong << 1, 2, 0;
 
-        check(ai::count_correct(logits, all_right) == 3, "100% count_correct mismatch");
-        check(approx_equal(ai::accuracy(logits, all_right), 1.0f, 0.0f, 0.0f),
+        AI_CHECK_MSG(ai::count_correct(logits, all_right) == 3, "100% count_correct mismatch");
+        AI_CHECK_MSG(approx_equal(ai::accuracy(logits, all_right), 1.0f, 0.0f, 0.0f),
               "100% accuracy must be 1.0f");
-        check(ai::count_correct(logits, all_wrong) == 0, "0% count_correct mismatch");
-        check(approx_equal(ai::accuracy(logits, all_wrong), 0.0f, 0.0f, 0.0f),
+        AI_CHECK_MSG(ai::count_correct(logits, all_wrong) == 0, "0% count_correct mismatch");
+        AI_CHECK_MSG(approx_equal(ai::accuracy(logits, all_wrong), 0.0f, 0.0f, 0.0f),
               "0% accuracy must be 0.0f");
     }
 
@@ -134,12 +128,12 @@ void test_count_correct_and_accuracy_basic() {
 
         Eigen::VectorXi expected_preds(4);
         expected_preds << 0, 1, 0, 1;
-        check(ai::count_correct(tie_logits, expected_preds) == 4,
+        AI_CHECK_MSG(ai::count_correct(tie_logits, expected_preds) == 4,
               "argmax tie-breaking must deterministically pick lowest column index");
 
         Eigen::VectorXi higher_indices(4);
         higher_indices << 1, 2, 2, 2;
-        check(ai::count_correct(tie_logits, higher_indices) == 0,
+        AI_CHECK_MSG(ai::count_correct(tie_logits, higher_indices) == 0,
               "argmax tie-breaking must not pick higher tied column index");
     }
 
@@ -149,8 +143,8 @@ void test_count_correct_and_accuracy_basic() {
         single << -3.5f;
         Eigen::VectorXi target(1);
         target << 0;
-        check(ai::count_correct(single, target) == 1, "B=1, C=1 count_correct mismatch");
-        check(approx_equal(ai::accuracy(single, target), 1.0f, 0.0f, 0.0f),
+        AI_CHECK_MSG(ai::count_correct(single, target) == 1, "B=1, C=1 count_correct mismatch");
+        AI_CHECK_MSG(approx_equal(ai::accuracy(single, target), 1.0f, 0.0f, 0.0f),
               "B=1, C=1 accuracy mismatch");
     }
 }
@@ -246,18 +240,18 @@ void test_evaluate_exact_sample_weighted_loss_and_accuracy() {
         const ai::EvaluationResult res_mean = ai::evaluate(model, loader_seq, ce_mean);
         const ai::EvaluationResult res_sum = ai::evaluate(model, loader_shuf, ce_sum);
 
-        check(res_mean.total_samples == kSamples, "CrossEntropy Mean total_samples mismatch");
-        check(res_mean.correct_samples == expected_correct, "CrossEntropy Mean correct_samples mismatch");
-        check(approx_equal(res_mean.accuracy, expected_acc, 1e-6f, 0.0f),
+        AI_CHECK_MSG(res_mean.total_samples == kSamples, "CrossEntropy Mean total_samples mismatch");
+        AI_CHECK_MSG(res_mean.correct_samples == expected_correct, "CrossEntropy Mean correct_samples mismatch");
+        AI_CHECK_MSG(approx_equal(res_mean.accuracy, expected_acc, 1e-6f, 0.0f),
               "CrossEntropy Mean accuracy mismatch");
-        check(approx_equal(res_mean.loss, expected_loss, 1e-5f, 1e-5f),
+        AI_CHECK_MSG(approx_equal(res_mean.loss, expected_loss, 1e-5f, 1e-5f),
               "CrossEntropy Mean loss must match exact full-dataset sample-weighted mean");
 
-        check(res_sum.total_samples == kSamples, "CrossEntropy Sum total_samples mismatch");
-        check(res_sum.correct_samples == expected_correct, "CrossEntropy Sum correct_samples mismatch");
-        check(approx_equal(res_sum.accuracy, expected_acc, 1e-6f, 0.0f),
+        AI_CHECK_MSG(res_sum.total_samples == kSamples, "CrossEntropy Sum total_samples mismatch");
+        AI_CHECK_MSG(res_sum.correct_samples == expected_correct, "CrossEntropy Sum correct_samples mismatch");
+        AI_CHECK_MSG(approx_equal(res_sum.accuracy, expected_acc, 1e-6f, 0.0f),
               "CrossEntropy Sum accuracy mismatch");
-        check(approx_equal(res_sum.loss, expected_loss, 1e-5f, 1e-5f),
+        AI_CHECK_MSG(approx_equal(res_sum.loss, expected_loss, 1e-5f, 1e-5f),
               "CrossEntropy Sum loss must match exact full-dataset sample-weighted mean");
     }
 
@@ -285,18 +279,18 @@ void test_evaluate_exact_sample_weighted_loss_and_accuracy() {
         const ai::EvaluationResult res_mean = ai::evaluate(model, loader_seq, nll_mean);
         const ai::EvaluationResult res_sum = ai::evaluate(model, loader_shuf, nll_sum);
 
-        check(res_mean.total_samples == kSamples, "NLL Mean total_samples mismatch");
-        check(res_mean.correct_samples == expected_correct, "NLL Mean correct_samples mismatch");
-        check(approx_equal(res_mean.accuracy, expected_acc, 1e-6f, 0.0f),
+        AI_CHECK_MSG(res_mean.total_samples == kSamples, "NLL Mean total_samples mismatch");
+        AI_CHECK_MSG(res_mean.correct_samples == expected_correct, "NLL Mean correct_samples mismatch");
+        AI_CHECK_MSG(approx_equal(res_mean.accuracy, expected_acc, 1e-6f, 0.0f),
               "NLL Mean accuracy mismatch");
-        check(approx_equal(res_mean.loss, expected_loss, 1e-5f, 1e-5f),
+        AI_CHECK_MSG(approx_equal(res_mean.loss, expected_loss, 1e-5f, 1e-5f),
               "NLL Mean loss must match exact full-dataset sample-weighted mean");
 
-        check(res_sum.total_samples == kSamples, "NLL Sum total_samples mismatch");
-        check(res_sum.correct_samples == expected_correct, "NLL Sum correct_samples mismatch");
-        check(approx_equal(res_sum.accuracy, expected_acc, 1e-6f, 0.0f),
+        AI_CHECK_MSG(res_sum.total_samples == kSamples, "NLL Sum total_samples mismatch");
+        AI_CHECK_MSG(res_sum.correct_samples == expected_correct, "NLL Sum correct_samples mismatch");
+        AI_CHECK_MSG(approx_equal(res_sum.accuracy, expected_acc, 1e-6f, 0.0f),
               "NLL Sum accuracy mismatch");
-        check(approx_equal(res_sum.loss, expected_loss, 1e-5f, 1e-5f),
+        AI_CHECK_MSG(approx_equal(res_sum.loss, expected_loss, 1e-5f, 1e-5f),
               "NLL Sum loss must match exact full-dataset sample-weighted mean");
     }
 }
@@ -310,7 +304,7 @@ void test_evaluate_validation_and_training_mode_raii() {
     // 1. Empty DataLoader (num_batches() == 0 due to drop_last = true and batch_size > N).
     {
         ai::DataLoader empty_loader(dataset, 8, false, 1U, true);
-        check(empty_loader.num_batches() == 0, "Expected num_batches() == 0");
+        AI_CHECK_MSG(empty_loader.num_batches() == 0, "Expected num_batches() == 0");
 
         ai::Sequential model;
         model.add<ai::Linear>(4, 3, ai::InitStrategy::Xavier, 10U, true);
@@ -321,13 +315,13 @@ void test_evaluate_validation_and_training_mode_raii() {
         expect_throws<std::invalid_argument>(
             [&]() { (void)ai::evaluate(model, empty_loader, ce); },
             "evaluate with CrossEntropyLoss and 0 batches must throw std::invalid_argument");
-        check(model.is_training(), "Training mode must remain preserved when evaluate throws on 0 batches");
+        AI_CHECK_MSG(model.is_training(), "Training mode must remain preserved when evaluate throws on 0 batches");
 
         model.set_training(false);
         expect_throws<std::invalid_argument>(
             [&]() { (void)ai::evaluate(model, empty_loader, nll); },
             "evaluate with NLLLoss and 0 batches must throw std::invalid_argument");
-        check(!model.is_training(), "Eval mode must remain preserved when evaluate throws on 0 batches");
+        AI_CHECK_MSG(!model.is_training(), "Eval mode must remain preserved when evaluate throws on 0 batches");
     }
 
     // 2. Dropout inside Sequential: evaluate enforces eval mode (deterministic) & restores mode.
@@ -344,28 +338,28 @@ void test_evaluate_validation_and_training_mode_raii() {
         // Starting from training == true:
         model.set_training(true);
         const ai::EvaluationResult r1 = ai::evaluate(model, loader, ce);
-        check(model.is_training(), "evaluate must restore model.is_training() == true");
-        check(dropout.is_training(), "evaluate must restore child Dropout.is_training() == true");
+        AI_CHECK_MSG(model.is_training(), "evaluate must restore model.is_training() == true");
+        AI_CHECK_MSG(dropout.is_training(), "evaluate must restore child Dropout.is_training() == true");
 
         const ai::EvaluationResult r2 = ai::evaluate(model, loader, ce);
-        check(r1.loss == r2.loss && r1.accuracy == r2.accuracy &&
+        AI_CHECK_MSG(r1.loss == r2.loss && r1.accuracy == r2.accuracy &&
                   r1.correct_samples == r2.correct_samples,
               "Repeated evaluate() calls with Dropout must be bitwise deterministic");
-        check(model.is_training() && dropout.is_training(),
+        AI_CHECK_MSG(model.is_training() && dropout.is_training(),
               "evaluate must keep training mode true after second call");
 
         // Verify training-mode forward differs from eval-mode loss (dropout active vs inactive).
         const Eigen::MatrixXf train_logits = model.forward(inputs);
         const float train_loss = ce.forward(train_logits, targets);
-        check(!approx_equal(train_loss, r1.loss, 1e-6f, 0.0f),
+        AI_CHECK_MSG(!approx_equal(train_loss, r1.loss, 1e-6f, 0.0f),
               "evaluate() must disable Dropout while training-mode forward keeps Dropout active");
 
         // Starting from training == false:
         model.set_training(false);
         const ai::EvaluationResult r3 = ai::evaluate(model, loader, ce);
-        check(!model.is_training() && !dropout.is_training(),
+        AI_CHECK_MSG(!model.is_training() && !dropout.is_training(),
               "evaluate must preserve model.is_training() == false");
-        check(r3.loss == r1.loss, "Eval result must match when starting from training == false");
+        AI_CHECK_MSG(r3.loss == r1.loss, "Eval result must match when starting from training == false");
     }
 
     // 3. RAII restoration when an exception is thrown mid-evaluation (by model or by loss_fn).
@@ -378,7 +372,7 @@ void test_evaluate_validation_and_training_mode_raii() {
         expect_throws<std::runtime_error>(
             [&]() { (void)ai::evaluate(throwing_model, loader, ce); },
             "evaluate must propagate exception thrown by model.forward()");
-        check(throwing_model.is_training(),
+        AI_CHECK_MSG(throwing_model.is_training(),
               "RAII guard must restore training mode == true after model.forward() throws");
 
         // Exception thrown by loss_fn (target index 2 out of bounds for 2-column output).
@@ -388,7 +382,7 @@ void test_evaluate_validation_and_training_mode_raii() {
         expect_throws<std::invalid_argument>(
             [&]() { (void)ai::evaluate(small_out_model, loader, ce); },
             "evaluate must propagate exception thrown by loss_fn.forward()");
-        check(small_out_model.is_training(),
+        AI_CHECK_MSG(small_out_model.is_training(),
               "RAII guard must restore training mode == true after loss_fn.forward() throws");
     }
 }
@@ -432,7 +426,7 @@ void test_end_to_end_training_and_evaluation() {
     model.set_training(true);
     const ai::EvaluationResult init_train = ai::evaluate(model, train_loader, loss_fn);
     const ai::EvaluationResult init_val = ai::evaluate(model, val_loader, loss_fn);
-    check(model.is_training() && dropout.is_training(),
+    AI_CHECK_MSG(model.is_training() && dropout.is_training(),
           "Model must remain in training mode after initial evaluations");
 
     for (int epoch = 0; epoch < 25; ++epoch) {
@@ -451,15 +445,15 @@ void test_end_to_end_training_and_evaluation() {
     const ai::EvaluationResult final_train = ai::evaluate(model, train_loader, loss_fn);
     const ai::EvaluationResult final_val = ai::evaluate(model, val_loader, loss_fn);
 
-    check(std::isfinite(final_train.loss) && std::isfinite(final_val.loss),
+    AI_CHECK_MSG(std::isfinite(final_train.loss) && std::isfinite(final_val.loss),
           "Evaluated train/val losses must be finite");
-    check(final_train.loss < init_train.loss,
+    AI_CHECK_MSG(final_train.loss < init_train.loss,
           "Training loss evaluated via evaluate() must decrease");
-    check(final_val.loss < init_val.loss,
+    AI_CHECK_MSG(final_val.loss < init_val.loss,
           "Validation loss evaluated via evaluate() must decrease");
-    check(final_val.accuracy > 0.9f,
+    AI_CHECK_MSG(final_val.accuracy > 0.9f,
           "Validation accuracy must reach > 0.9 on separable synthetic data");
-    check(final_val.total_samples == kValN, "Validation total_samples mismatch");
+    AI_CHECK_MSG(final_val.total_samples == kValN, "Validation total_samples mismatch");
 }
 
 }  // namespace

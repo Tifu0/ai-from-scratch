@@ -3,6 +3,7 @@
 #include "ai/activations.hpp"
 #include "ai/linear.hpp"
 #include "ai/softmax.hpp"
+#include "test_utils.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -28,13 +29,6 @@ static_assert(!std::is_move_constructible_v<ai::Sequential>,
 static_assert(!std::is_move_assignable_v<ai::Sequential>,
               "ai::Sequential must not be move-assignable");
 
-void check(bool condition, const char* message) {
-    if (!condition) {
-        std::cerr << "Test assertion failed: " << message << '\n';
-        std::abort();
-    }
-}
-
 template <typename ExceptionType, typename Fn>
 void expect_throws(Fn&& fn, const char* message) {
     bool threw = false;
@@ -43,7 +37,7 @@ void expect_throws(Fn&& fn, const char* message) {
     } catch (const ExceptionType&) {
         threw = true;
     }
-    check(threw, message);
+    AI_CHECK_MSG(threw, message);
 }
 
 bool approx_equal(float a, float b, float abs_tol, float rel_tol) {
@@ -144,10 +138,10 @@ public:
 
 void test_construction_registration_and_inspection() {
     ai::Sequential empty_seq;
-    check(empty_seq.empty(), "default Sequential must be empty");
-    check(empty_seq.size() == 0, "default Sequential size must be 0");
-    check(empty_seq.is_training(), "default Sequential must be in training mode");
-    check(empty_seq.parameters().empty(), "empty Sequential parameters() must be empty");
+    AI_CHECK_MSG(empty_seq.empty(), "default Sequential must be empty");
+    AI_CHECK_MSG(empty_seq.size() == 0, "default Sequential size must be 0");
+    AI_CHECK_MSG(empty_seq.is_training(), "default Sequential must be in training mode");
+    AI_CHECK_MSG(empty_seq.parameters().empty(), "empty Sequential parameters() must be empty");
     empty_seq.zero_grad();
 
     expect_throws<std::out_of_range>(
@@ -162,27 +156,27 @@ void test_construction_registration_and_inspection() {
     expect_throws<std::invalid_argument>(
         [&]() { empty_seq.add(nullptr); },
         "add(nullptr) must throw std::invalid_argument");
-    check(empty_seq.empty(), "failed add(nullptr) must not mutate container");
+    AI_CHECK_MSG(empty_seq.empty(), "failed add(nullptr) must not mutate container");
 
     // In-place add<ModuleT>(args...) returns typed reference without dynamic_cast.
     ai::Linear& lin1 = empty_seq.add<ai::Linear>(3, 4, ai::InitStrategy::He, 11U, true);
-    check(empty_seq.size() == 1, "size must be 1 after first add<ModuleT>");
-    check(!empty_seq.empty(), "Sequential must not be empty after add");
-    check(lin1.in_features() == 3 && lin1.out_features() == 4,
+    AI_CHECK_MSG(empty_seq.size() == 1, "size must be 1 after first add<ModuleT>");
+    AI_CHECK_MSG(!empty_seq.empty(), "Sequential must not be empty after add");
+    AI_CHECK_MSG(lin1.in_features() == 3 && lin1.out_features() == 4,
           "returned reference from add<Linear> must expose Linear interface directly");
-    check(&empty_seq.at(0) == &lin1, "at(0) must reference the first inserted module");
-    check(&empty_seq[0] == &lin1, "operator[](0) must reference the first inserted module");
+    AI_CHECK_MSG(&empty_seq.at(0) == &lin1, "at(0) must reference the first inserted module");
+    AI_CHECK_MSG(&empty_seq[0] == &lin1, "operator[](0) must reference the first inserted module");
 
     auto relu = std::make_unique<ai::ReLU>();
     ai::Module* raw_relu = relu.get();
     empty_seq.add(std::move(relu));
-    check(empty_seq.size() == 2, "size must be 2 after add(unique_ptr)");
-    check(&empty_seq.at(1) == raw_relu, "at(1) must reference second inserted module");
-    check(&empty_seq[1] == raw_relu, "operator[](1) must reference second inserted module");
+    AI_CHECK_MSG(empty_seq.size() == 2, "size must be 2 after add(unique_ptr)");
+    AI_CHECK_MSG(&empty_seq.at(1) == raw_relu, "at(1) must reference second inserted module");
+    AI_CHECK_MSG(&empty_seq[1] == raw_relu, "operator[](1) must reference second inserted module");
 
     const ai::Sequential& const_seq = empty_seq;
-    check(&const_seq.at(0) == &lin1, "const at(0) mismatch");
-    check(&const_seq[1] == raw_relu, "const operator[](1) mismatch");
+    AI_CHECK_MSG(&const_seq.at(0) == &lin1, "const at(0) mismatch");
+    AI_CHECK_MSG(&const_seq[1] == raw_relu, "const operator[](1) mismatch");
     expect_throws<std::out_of_range>(
         [&]() { (void)empty_seq.at(2); },
         "at(size()) must throw std::out_of_range");
@@ -201,11 +195,11 @@ void test_construction_registration_and_inspection() {
             "second", 3.0f, 1.0f, nullptr, &destroyed_second));
 
         ai::Sequential vec_seq(std::move(valid_layers));
-        check(vec_seq.size() == 2, "vector-constructed Sequential size mismatch");
-        check(!destroyed_first && !destroyed_second,
+        AI_CHECK_MSG(vec_seq.size() == 2, "vector-constructed Sequential size mismatch");
+        AI_CHECK_MSG(!destroyed_first && !destroyed_second,
               "owned layers must remain alive during Sequential lifetime");
     }
-    check(destroyed_first && destroyed_second,
+    AI_CHECK_MSG(destroyed_first && destroyed_second,
           "Sequential destructor must destroy all owned child modules");
 
     bool valid_destroyed_on_throw = false;
@@ -218,7 +212,7 @@ void test_construction_registration_and_inspection() {
             ai::Sequential bad_seq(std::move(invalid_layers));
         },
         "Sequential(vector) containing nullptr must throw std::invalid_argument");
-    check(valid_destroyed_on_throw,
+    AI_CHECK_MSG(valid_destroyed_on_throw,
           "clean-up must destroy valid modules if vector constructor throws");
 }
 
@@ -236,14 +230,14 @@ void test_forward_backward_execution_order() {
     // y = ((-0.5) * (3 * (2 * x + 1) - 2) + 4) = -3 * x + 3.5
     const Eigen::MatrixXf y = seq.forward(x);
     const Eigen::MatrixXf expected_y = -3.0f * x + Eigen::MatrixXf::Constant(2, 2, 3.5f);
-    check(y.isApprox(expected_y, 1e-6f), "Sequential forward composition mismatch");
+    AI_CHECK_MSG(y.isApprox(expected_y, 1e-6f), "Sequential forward composition mismatch");
 
     Eigen::MatrixXf dy(2, 2);
     dy << 1.0f,  2.0f,
          -1.0f,  0.5f;
     const Eigen::MatrixXf dx = seq.backward(dy);
     const Eigen::MatrixXf expected_dx = dy * (2.0f * 3.0f * -0.5f);
-    check(dx.isApprox(expected_dx, 1e-6f), "Sequential backward chain mismatch");
+    AI_CHECK_MSG(dx.isApprox(expected_dx, 1e-6f), "Sequential backward chain mismatch");
 
     const std::vector<std::string> expected_trace = {
         "layer0:forward",
@@ -253,7 +247,7 @@ void test_forward_backward_execution_order() {
         "layer1:backward",
         "layer0:backward",
     };
-    check(trace == expected_trace,
+    AI_CHECK_MSG(trace == expected_trace,
           "forward must run 0..N-1 and backward must run N-1..0");
 }
 
@@ -266,13 +260,13 @@ void test_parameters_aggregation_and_zero_grad() {
     auto& lin3 = seq.add<ai::Linear>(2, 2, ai::InitStrategy::Xavier, 23U, true);
 
     const std::vector<ai::Parameter*> params = seq.parameters();
-    check(params.size() == 5,
+    AI_CHECK_MSG(params.size() == 5,
           "parameters() must aggregate all child parameters in exact order");
-    check(params[0] == &lin1.weight(), "params[0] must be lin1.weight()");
-    check(params[1] == &lin1.bias(), "params[1] must be lin1.bias()");
-    check(params[2] == &lin2.weight(), "params[2] must be lin2.weight()");
-    check(params[3] == &lin3.weight(), "params[3] must be lin3.weight()");
-    check(params[4] == &lin3.bias(), "params[4] must be lin3.bias()");
+    AI_CHECK_MSG(params[0] == &lin1.weight(), "params[0] must be lin1.weight()");
+    AI_CHECK_MSG(params[1] == &lin1.bias(), "params[1] must be lin1.bias()");
+    AI_CHECK_MSG(params[2] == &lin2.weight(), "params[2] must be lin2.weight()");
+    AI_CHECK_MSG(params[3] == &lin3.weight(), "params[3] must be lin3.weight()");
+    AI_CHECK_MSG(params[4] == &lin3.bias(), "params[4] must be lin3.bias()");
 
     Eigen::MatrixXf x(2, 2);
     x << 1.0f, -0.5f,
@@ -288,11 +282,11 @@ void test_parameters_aggregation_and_zero_grad() {
             break;
         }
     }
-    check(any_nonzero, "backward() must populate child parameter gradients");
+    AI_CHECK_MSG(any_nonzero, "backward() must populate child parameter gradients");
 
     seq.zero_grad();
     for (const ai::Parameter* param : params) {
-        check(param->grad.isZero(0.0f),
+        AI_CHECK_MSG(param->grad.isZero(0.0f),
               "Sequential::zero_grad() must reset all child parameter gradients to zero");
     }
 
@@ -309,7 +303,7 @@ void test_training_mode_propagation() {
     auto& nested = root.add<ai::Sequential>();
     auto& nested_child = nested.add<ModeSensitiveModule>();
 
-    check(root.is_training() && child1.is_training() &&
+    AI_CHECK_MSG(root.is_training() && child1.is_training() &&
               nested.is_training() && nested_child.is_training(),
           "all modules in hierarchy must start in training mode");
 
@@ -318,36 +312,36 @@ void test_training_mode_propagation() {
          3.0f,  0.5f;
 
     // Training mode: 2 * 2 = 4x
-    check(root.forward(x).isApprox(x * 4.0f, 1e-6f),
+    AI_CHECK_MSG(root.forward(x).isApprox(x * 4.0f, 1e-6f),
           "training mode forward across nested Sequential mismatch");
 
     root.set_training(false);
-    check(!root.is_training(), "root must be in eval mode");
-    check(!child1.is_training(), "direct child must propagate eval mode");
-    check(!nested.is_training(), "nested Sequential must propagate eval mode");
-    check(!nested_child.is_training(),
+    AI_CHECK_MSG(!root.is_training(), "root must be in eval mode");
+    AI_CHECK_MSG(!child1.is_training(), "direct child must propagate eval mode");
+    AI_CHECK_MSG(!nested.is_training(), "nested Sequential must propagate eval mode");
+    AI_CHECK_MSG(!nested_child.is_training(),
           "grandchild inside nested Sequential must propagate eval mode");
-    check(root.forward(x).isApprox(x, 1e-6f),
+    AI_CHECK_MSG(root.forward(x).isApprox(x, 1e-6f),
           "eval mode forward across nested Sequential mismatch");
 
     // Modules added while container is in eval mode must synchronize automatically.
     auto& added_in_eval = root.add<ModeSensitiveModule>();
-    check(!added_in_eval.is_training(),
+    AI_CHECK_MSG(!added_in_eval.is_training(),
           "add<ModuleT>() must sync new module with container eval mode");
 
     auto extra_ptr = std::make_unique<ModeSensitiveModule>();
     extra_ptr->set_training(true);
     ModeSensitiveModule* raw_extra = extra_ptr.get();
     root.add(std::move(extra_ptr));
-    check(!raw_extra->is_training(),
+    AI_CHECK_MSG(!raw_extra->is_training(),
           "add(unique_ptr) must sync new module with container eval mode");
 
     root.set_training(true);
-    check(root.is_training() && child1.is_training() && nested.is_training() &&
+    AI_CHECK_MSG(root.is_training() && child1.is_training() && nested.is_training() &&
               nested_child.is_training() && added_in_eval.is_training() &&
               raw_extra->is_training(),
           "set_training(true) must re-enable training mode across entire hierarchy");
-    check(root.forward(x).isApprox(x * 16.0f, 1e-6f),
+    AI_CHECK_MSG(root.forward(x).isApprox(x * 16.0f, 1e-6f),
           "re-enabled training mode forward across 4 modules mismatch");
 }
 
@@ -390,7 +384,7 @@ void test_error_handling() {
 
     // Valid forward followed by mismatched backward() shapes.
     const Eigen::MatrixXf y = seq.forward(Eigen::MatrixXf::Ones(2, 3));
-    check(y.rows() == 2 && y.cols() == 2, "valid forward shape check failed");
+    AI_CHECK_MSG(y.rows() == 2 && y.cols() == 2, "valid forward shape check failed");
 
     expect_throws<std::invalid_argument>(
         [&]() { (void)seq.backward(Eigen::MatrixXf(0, 2)); },
@@ -421,7 +415,7 @@ void check_param_finite_diff(ai::Sequential& net,
             const float l_minus = weighted_loss(net.forward(x), upstream);
             param.data(r, c) = orig;
             const float num_grad = (l_plus - l_minus) / (2.0f * eps);
-            check(approx_equal(analytic_grad(r, c), num_grad, abs_tol, rel_tol),
+            AI_CHECK_MSG(approx_equal(analytic_grad(r, c), num_grad, abs_tol, rel_tol),
                   message);
         }
     }
@@ -445,7 +439,7 @@ void run_end_to_end_finite_difference_check(const char* label, ActArgs&&... act_
 
     // Set deterministic parameters and inputs so ReLU pre-activations stay away from 0.
     std::vector<ai::Parameter*> params = net.parameters();
-    check(params.size() == 4, "expected 4 parameters (W1, b1, W2, b2)");
+    AI_CHECK_MSG(params.size() == 4, "expected 4 parameters (W1, b1, W2, b2)");
     params[0]->data <<  0.60f, -0.40f,  0.35f,
                        -0.50f,  0.70f,  0.25f,
                         0.30f,  0.55f, -0.65f,
@@ -464,7 +458,7 @@ void run_end_to_end_finite_difference_check(const char* label, ActArgs&&... act_
     // Ensure hidden pre-activations stay well clear of 0 so ReLU is differentiable everywhere in [x-eps, x+eps].
     const Eigen::MatrixXf hidden_pre = fc1.forward(x);
     if constexpr (std::is_same_v<HiddenActivationT, ai::ReLU>) {
-        check((hidden_pre.array().abs() > 0.05f).all(),
+        AI_CHECK_MSG((hidden_pre.array().abs() > 0.05f).all(),
               "test setup requires ReLU pre-activations away from 0");
     }
 
@@ -475,7 +469,7 @@ void run_end_to_end_finite_difference_check(const char* label, ActArgs&&... act_
 
     net.zero_grad();
     const Eigen::MatrixXf y = net.forward(x);
-    check(y.rows() == kBatch && y.cols() == kOut, label);
+    AI_CHECK_MSG(y.rows() == kBatch && y.cols() == kOut, label);
     const Eigen::MatrixXf analytic_dx = net.backward(upstream);
 
     const Eigen::MatrixXf analytic_dw1 = fc1.weight().grad;
@@ -493,7 +487,7 @@ void run_end_to_end_finite_difference_check(const char* label, ActArgs&&... act_
             const float l_plus = weighted_loss(net.forward(x_plus), upstream);
             const float l_minus = weighted_loss(net.forward(x_minus), upstream);
             const float num_grad = (l_plus - l_minus) / (2.0f * kEps);
-            check(approx_equal(analytic_dx(r, c), num_grad, kAbsTol, kRelTol),
+            AI_CHECK_MSG(approx_equal(analytic_dx(r, c), num_grad, kAbsTol, kRelTol),
                   "end-to-end finite-difference mismatch for dX");
         }
     }

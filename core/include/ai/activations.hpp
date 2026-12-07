@@ -7,7 +7,7 @@
 
 #include "ai/module.hpp"
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 
 namespace ai {
 
@@ -174,7 +174,7 @@ public:
      * @brief Returns the configured negative-half slope multiplier.
      * @return Non-negative finite slope coefficient.
      */
-    float negative_slope() const noexcept;
+    [[nodiscard]] float negative_slope() const noexcept;
 
 private:
     float negative_slope_;
@@ -217,7 +217,7 @@ public:
      * @brief Returns the configured ELU alpha scale parameter.
      * @return Positive finite alpha coefficient.
      */
-    float alpha() const noexcept;
+    [[nodiscard]] float alpha() const noexcept;
 
 private:
     float alpha_;
@@ -290,7 +290,7 @@ public:
      * @brief Returns the configured GELU formulation mode.
      * @return Active GeluApproximation enum value.
      */
-    GeluApproximation approximation() const noexcept;
+    [[nodiscard]] GeluApproximation approximation() const noexcept;
 
 private:
     GeluApproximation approximation_;

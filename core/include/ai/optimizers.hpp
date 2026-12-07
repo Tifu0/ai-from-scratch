@@ -7,7 +7,7 @@
 
 #include "ai/parameter.hpp"
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <cstddef>
 #include <memory>
 #include <vector>
@@ -55,7 +55,7 @@ public:
      * @brief Returns the active learning rate.
      * @return Finite non-negative learning rate.
      */
-    float lr() const noexcept;
+    [[nodiscard]] float lr() const noexcept;
 
     /**
      * @brief Updates the active learning rate after validation.
@@ -68,7 +68,7 @@ public:
      * @brief Returns non-owning pointers to the registered trainable parameters.
      * @return Const reference to the ordered parameter pointer vector.
      */
-    const std::vector<Parameter*>& parameters() const noexcept;
+    [[nodiscard]] const std::vector<Parameter*>& parameters() const noexcept;
 
 protected:
     /**
@@ -125,19 +125,19 @@ public:
      * @brief Returns the configured momentum factor.
      * @return Finite non-negative momentum coefficient.
      */
-    float momentum() const noexcept;
+    [[nodiscard]] float momentum() const noexcept;
 
     /**
      * @brief Returns the configured coupled L2 weight-decay coefficient.
      * @return Finite non-negative weight decay coefficient.
      */
-    float weight_decay() const noexcept;
+    [[nodiscard]] float weight_decay() const noexcept;
 
     /**
      * @brief Reports whether Nesterov accelerated momentum is enabled.
      * @return True if Nesterov momentum is active; false otherwise.
      */
-    bool nesterov() const noexcept;
+    [[nodiscard]] bool nesterov() const noexcept;
 
 private:
     float momentum_;
@@ -164,12 +164,12 @@ public:
      * @param weight_decay Coupled L2 penalty coefficient (must be finite and >= 0.0f).
      * @throws std::invalid_argument If any hyperparameter or parameter entry violates its bounds.
      */
-    Adam(std::vector<Parameter*> parameters,
-         float lr = 1e-3f,
-         float beta1 = 0.9f,
-         float beta2 = 0.999f,
-         float eps = 1e-8f,
-         float weight_decay = 0.0f);
+    explicit Adam(std::vector<Parameter*> parameters,
+                  float lr = 1e-3f,
+                  float beta1 = 0.9f,
+                  float beta2 = 0.999f,
+                  float eps = 1e-8f,
+                  float weight_decay = 0.0f);
 
     /**
      * @brief Destroys the Adam optimizer and its internal moment buffers.
@@ -186,31 +186,31 @@ public:
      * @brief Returns the first-moment exponential decay rate.
      * @return Beta1 coefficient in [0.0f, 1.0f).
      */
-    float beta1() const noexcept;
+    [[nodiscard]] float beta1() const noexcept;
 
     /**
      * @brief Returns the second-moment exponential decay rate.
      * @return Beta2 coefficient in [0.0f, 1.0f).
      */
-    float beta2() const noexcept;
+    [[nodiscard]] float beta2() const noexcept;
 
     /**
      * @brief Returns the denominator numerical stability epsilon.
      * @return Positive finite epsilon value.
      */
-    float eps() const noexcept;
+    [[nodiscard]] float eps() const noexcept;
 
     /**
      * @brief Returns the configured coupled L2 weight-decay coefficient.
      * @return Finite non-negative weight decay coefficient.
      */
-    float weight_decay() const noexcept;
+    [[nodiscard]] float weight_decay() const noexcept;
 
     /**
      * @brief Returns the number of optimization steps completed on non-empty parameters.
      * @return Completed step count (initialized to 0).
      */
-    std::size_t step_count() const noexcept;
+    [[nodiscard]] std::size_t step_count() const noexcept;
 
 private:
     std::unique_ptr<detail::AdamEngine> engine_;
@@ -235,12 +235,12 @@ public:
      * @param weight_decay Decoupled weight-decay coefficient (must be finite and >= 0.0f).
      * @throws std::invalid_argument If any hyperparameter or parameter entry violates its bounds.
      */
-    AdamW(std::vector<Parameter*> parameters,
-          float lr = 1e-3f,
-          float beta1 = 0.9f,
-          float beta2 = 0.999f,
-          float eps = 1e-8f,
-          float weight_decay = 0.0f);
+    explicit AdamW(std::vector<Parameter*> parameters,
+                   float lr = 1e-3f,
+                   float beta1 = 0.9f,
+                   float beta2 = 0.999f,
+                   float eps = 1e-8f,
+                   float weight_decay = 0.0f);
 
     /**
      * @brief Destroys the AdamW optimizer and its internal moment buffers.
@@ -257,31 +257,31 @@ public:
      * @brief Returns the first-moment exponential decay rate.
      * @return Beta1 coefficient in [0.0f, 1.0f).
      */
-    float beta1() const noexcept;
+    [[nodiscard]] float beta1() const noexcept;
 
     /**
      * @brief Returns the second-moment exponential decay rate.
      * @return Beta2 coefficient in [0.0f, 1.0f).
      */
-    float beta2() const noexcept;
+    [[nodiscard]] float beta2() const noexcept;
 
     /**
      * @brief Returns the denominator numerical stability epsilon.
      * @return Positive finite epsilon value.
      */
-    float eps() const noexcept;
+    [[nodiscard]] float eps() const noexcept;
 
     /**
      * @brief Returns the configured decoupled weight-decay coefficient.
      * @return Finite non-negative weight decay coefficient.
      */
-    float weight_decay() const noexcept;
+    [[nodiscard]] float weight_decay() const noexcept;
 
     /**
      * @brief Returns the number of optimization steps completed on non-empty parameters.
      * @return Completed step count (initialized to 0).
      */
-    std::size_t step_count() const noexcept;
+    [[nodiscard]] std::size_t step_count() const noexcept;
 
 private:
     std::unique_ptr<detail::AdamEngine> engine_;

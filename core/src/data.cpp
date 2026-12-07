@@ -209,8 +209,7 @@ TensorDataset::TensorDataset(Eigen::MatrixXf inputs, Eigen::VectorXi targets) {
 }
 
 TensorDataset::TensorDataset(TensorDataset&& other) noexcept
-    : Dataset(),
-      inputs_(std::move(other.inputs_)),
+    : inputs_(std::move(other.inputs_)),
       targets_(std::move(other.targets_)) {
     other.inputs_.resize(0, 0);
     other.targets_.resize(0);

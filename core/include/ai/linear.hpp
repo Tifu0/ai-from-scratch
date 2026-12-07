@@ -5,22 +5,14 @@
 
 #pragma once
 
+#include "ai/init.hpp"
 #include "ai/module.hpp"
-#include "ai/parameter.hpp"
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <cstdint>
 #include <vector>
 
 namespace ai {
-
-/**
- * @brief Weight initialization strategy for trainable linear projections.
- */
-enum class InitStrategy {
-    He,     ///< Kaiming normal initialization with stddev sqrt(2 / in_features).
-    Xavier  ///< Glorot normal initialization with stddev sqrt(2 / (in_features + out_features)).
-};
 
 /**
  * @brief Batched fully connected affine transformation layer: Y = X * W^T (+ 1_B * b).
@@ -67,37 +59,37 @@ public:
      * @brief Returns mutable non-owning pointers to owned trainable parameters.
      * @return {&weight_, &bias_} when has_bias() is true, or {&weight_} otherwise.
      */
-    std::vector<Parameter*> parameters() override;
+    [[nodiscard]] std::vector<Parameter*> parameters() override;
 
     /**
      * @brief Returns the expected input feature dimension.
      * @return Number of input features (D_in).
      */
-    Eigen::Index in_features() const noexcept;
+    [[nodiscard]] Eigen::Index in_features() const noexcept;
 
     /**
      * @brief Returns the output feature dimension.
      * @return Number of output features (D_out).
      */
-    Eigen::Index out_features() const noexcept;
+    [[nodiscard]] Eigen::Index out_features() const noexcept;
 
     /**
      * @brief Reports whether this layer includes a trainable bias vector.
      * @return True if bias is enabled; false otherwise.
      */
-    bool has_bias() const noexcept;
+    [[nodiscard]] bool has_bias() const noexcept;
 
     /**
      * @brief Returns read-only access to the weight parameter of shape (D_out, D_in).
      * @return Const reference to the weight Parameter.
      */
-    const Parameter& weight() const noexcept;
+    [[nodiscard]] const Parameter& weight() const noexcept;
 
     /**
      * @brief Returns read-only access to the bias parameter.
      * @return Const reference to the bias Parameter of shape (1, D_out), or empty if !has_bias().
      */
-    const Parameter& bias() const noexcept;
+    [[nodiscard]] const Parameter& bias() const noexcept;
 
 private:
     Eigen::Index in_features_;

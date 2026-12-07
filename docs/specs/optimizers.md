@@ -37,7 +37,7 @@ Namespace: `ai` | Types: `class Optimizer` (abstract base), `class SGD final : p
   - Accessors (`const noexcept`): `momentum()`, `weight_decay()`, `nesterov()`.
   - Allocates zero-initialized velocity buffers matching each parameter's dimensions only when `momentum > 0.0f`.
 - **`ai::Adam` and `ai::AdamW` (`final : public Optimizer`):**
-  - Constructors `Adam(std::vector<Parameter*> parameters, float lr = 1e-3f, float beta1 = 0.9f, float beta2 = 0.999f, float eps = 1e-8f, float weight_decay = 0.0f)` and `AdamW(...)` with identical defaults.
+  - Explicit constructors `explicit Adam(std::vector<Parameter*> parameters, float lr = 1e-3f, float beta1 = 0.9f, float beta2 = 0.999f, float eps = 1e-8f, float weight_decay = 0.0f)` and `explicit AdamW(...)` with identical defaults, preventing accidental implicit conversion from `std::vector<Parameter*>`.
   - Accessors (`const noexcept`): `beta1()`, `beta2()`, `eps()`, `weight_decay()`, and `std::size_t step_count()` (initialized to `0`).
   - Both classes delegate shared state storage, validation, moment updates, and bias correction to an internal engine parameterized by coupled versus decoupled weight-decay mode.
 
@@ -88,7 +88,7 @@ Let $\eta \ge 0$ denote the learning rate (`lr()`), $\lambda \ge 0$ denote `weig
 
 ## 6. Verification Plan (Spec-TDD)
 - **Unit tests (`tests/test_optimizers.cpp`, registered in `tests/CMakeLists.txt` as `optimizers`):**
-  - `static_assert` checks confirming `Optimizer` is abstract with a virtual destructor, `SGD`/`Adam`/`AdamW` inherit from `Optimizer`, and all four classes are non-copyable and non-movable.
+  - `static_assert` checks confirming `Optimizer` is abstract with a virtual destructor, `SGD`/`Adam`/`AdamW` inherit from `Optimizer`, all four classes are non-copyable and non-movable, and `Adam`/`AdamW` are not implicitly convertible from `std::vector<Parameter*>`.
   - Polymorphic usage via `std::unique_ptr<ai::Optimizer>` covering `step()`, `zero_grad()`, `lr()`, and `set_lr()`.
   - Multi-step exact analytical checks ($t = 1, 2, 3$) for vanilla `SGD`, `SGD` with momentum, `SGD` with Nesterov momentum, `SGD` with weight decay, `Adam`, and `AdamW` (including explicit divergence between coupled `Adam` and decoupled `AdamW` with zero and non-zero gradients).
   - Gradient accumulation across multiple backward passes without `step()` clearing `grad`, followed by `zero_grad()` preserving moments and `step_count()`.

@@ -9,7 +9,7 @@
 #include "ai/losses.hpp"
 #include "ai/module.hpp"
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 
 namespace ai {
 
@@ -35,7 +35,7 @@ struct EvaluationResult {
  * @throws std::invalid_argument If logits is empty, contains NaN, targets.size() != B,
  *         or any target index lies outside [0, C - 1].
  */
-Eigen::Index count_correct(const Eigen::MatrixXf& logits, const Eigen::VectorXi& targets);
+[[nodiscard]] Eigen::Index count_correct(const Eigen::MatrixXf& logits, const Eigen::VectorXi& targets);
 
 /**
  * @brief Computes batched top-1 classification accuracy in [0.0f, 1.0f].
@@ -48,7 +48,7 @@ Eigen::Index count_correct(const Eigen::MatrixXf& logits, const Eigen::VectorXi&
  * @throws std::invalid_argument If logits is empty, contains NaN, targets.size() != B,
  *         or any target index lies outside [0, C - 1].
  */
-float accuracy(const Eigen::MatrixXf& logits, const Eigen::VectorXi& targets);
+[[nodiscard]] float accuracy(const Eigen::MatrixXf& logits, const Eigen::VectorXi& targets);
 
 /**
  * @brief Evaluates a Module over a DataLoader epoch using CrossEntropyLoss.
@@ -63,7 +63,7 @@ float accuracy(const Eigen::MatrixXf& logits, const Eigen::VectorXi& targets);
  * @return Aggregated EvaluationResult over all samples yielded by loader.
  * @throws std::invalid_argument If loader.num_batches() <= 0 or batch predictions/targets are invalid.
  */
-EvaluationResult evaluate(Module& model, DataLoader& loader, CrossEntropyLoss& loss_fn);
+[[nodiscard]] EvaluationResult evaluate(Module& model, DataLoader& loader, CrossEntropyLoss& loss_fn);
 
 /**
  * @brief Evaluates a Module over a DataLoader epoch using NLLLoss.
@@ -78,6 +78,6 @@ EvaluationResult evaluate(Module& model, DataLoader& loader, CrossEntropyLoss& l
  * @return Aggregated EvaluationResult over all samples yielded by loader.
  * @throws std::invalid_argument If loader.num_batches() <= 0 or batch predictions/targets are invalid.
  */
-EvaluationResult evaluate(Module& model, DataLoader& loader, NLLLoss& loss_fn);
+[[nodiscard]] EvaluationResult evaluate(Module& model, DataLoader& loader, NLLLoss& loss_fn);
 
 }  // namespace ai

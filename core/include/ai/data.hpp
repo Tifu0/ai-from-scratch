@@ -5,7 +5,7 @@
 
 #pragma once
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -44,13 +44,13 @@ public:
      * @brief Returns the total number of samples in the dataset.
      * @return Total sample count N.
      */
-    virtual Eigen::Index size() const noexcept = 0;
+    [[nodiscard]] virtual Eigen::Index size() const noexcept = 0;
 
     /**
      * @brief Returns the feature dimensionality of each sample.
      * @return Feature width D per sample.
      */
-    virtual Eigen::Index feature_dim() const noexcept = 0;
+    [[nodiscard]] virtual Eigen::Index feature_dim() const noexcept = 0;
 
     /**
      * @brief Extracts a mini-batch corresponding to the requested sample indices.
@@ -59,7 +59,7 @@ public:
      * @throws std::invalid_argument If indices is empty.
      * @throws std::out_of_range If any index lies outside [0, size() - 1].
      */
-    virtual Batch get_batch(const std::vector<Eigen::Index>& indices) const = 0;
+    [[nodiscard]] virtual Batch get_batch(const std::vector<Eigen::Index>& indices) const = 0;
 
 protected:
     /**
@@ -110,13 +110,13 @@ public:
      * @brief Returns the number of stored samples N.
      * @return Row count of inputs() (0 if moved-from).
      */
-    Eigen::Index size() const noexcept override;
+    [[nodiscard]] Eigen::Index size() const noexcept override;
 
     /**
      * @brief Returns the feature dimensionality D per sample.
      * @return Column count of inputs() (0 if moved-from).
      */
-    Eigen::Index feature_dim() const noexcept override;
+    [[nodiscard]] Eigen::Index feature_dim() const noexcept override;
 
     /**
      * @brief Gathers a mini-batch of rows and targets for the specified sample indices.
@@ -125,19 +125,19 @@ public:
      * @throws std::invalid_argument If indices is empty.
      * @throws std::out_of_range If any index is negative or >= size().
      */
-    Batch get_batch(const std::vector<Eigen::Index>& indices) const override;
+    [[nodiscard]] Batch get_batch(const std::vector<Eigen::Index>& indices) const override;
 
     /**
      * @brief Returns read-only access to the underlying (N, D) feature matrix.
      * @return Const reference to the stored inputs matrix.
      */
-    const Eigen::MatrixXf& inputs() const noexcept;
+    [[nodiscard]] const Eigen::MatrixXf& inputs() const noexcept;
 
     /**
      * @brief Returns read-only access to the underlying length-N target vector.
      * @return Const reference to the stored targets vector.
      */
-    const Eigen::VectorXi& targets() const noexcept;
+    [[nodiscard]] const Eigen::VectorXi& targets() const noexcept;
 
 private:
     Eigen::MatrixXf inputs_;
@@ -169,6 +169,24 @@ public:
                std::uint32_t seed,
                bool drop_last = false);
 
+    /**
+     * @brief Deleted overload rejecting const Dataset rvalue temporaries to prevent dangling references.
+     */
+    DataLoader(const Dataset&&,
+               Eigen::Index,
+               bool,
+               std::uint32_t,
+               bool = false) = delete;
+
+    /**
+     * @brief Deleted overload rejecting Dataset rvalue temporaries to prevent dangling references.
+     */
+    DataLoader(Dataset&&,
+               Eigen::Index,
+               bool,
+               std::uint32_t,
+               bool = false) = delete;
+
     DataLoader(const DataLoader&) = delete;
     DataLoader& operator=(const DataLoader&) = delete;
     DataLoader(DataLoader&&) = delete;
@@ -183,7 +201,7 @@ public:
      * @brief Reports whether at least one batch remains in the current epoch.
      * @return True if next() can yield another Batch; false otherwise.
      */
-    bool has_next() const noexcept;
+    [[nodiscard]] bool has_next() const noexcept;
 
     /**
      * @brief Returns the next mini-batch in the current epoch and advances the cursor.
@@ -196,31 +214,31 @@ public:
      * @brief Returns the total number of batches yielded per epoch.
      * @return Batch count (floor(N / B) when drop_last() is true; ceil(N / B) otherwise).
      */
-    Eigen::Index num_batches() const noexcept;
+    [[nodiscard]] Eigen::Index num_batches() const noexcept;
 
     /**
      * @brief Returns the configured nominal mini-batch size.
      * @return Positive batch size B.
      */
-    Eigen::Index batch_size() const noexcept;
+    [[nodiscard]] Eigen::Index batch_size() const noexcept;
 
     /**
      * @brief Returns the total number of samples in the referenced Dataset.
      * @return Dataset sample count N.
      */
-    Eigen::Index dataset_size() const noexcept;
+    [[nodiscard]] Eigen::Index dataset_size() const noexcept;
 
     /**
      * @brief Reports whether per-epoch shuffling is enabled.
      * @return True if sample indices are shuffled on initialization and reset().
      */
-    bool shuffle() const noexcept;
+    [[nodiscard]] bool shuffle() const noexcept;
 
     /**
      * @brief Reports whether trailing partial batches are dropped.
      * @return True if incomplete trailing batches are omitted; false otherwise.
      */
-    bool drop_last() const noexcept;
+    [[nodiscard]] bool drop_last() const noexcept;
 
 private:
     const Dataset& dataset_;
@@ -255,9 +273,10 @@ public:
      * @throws std::invalid_argument If max_samples has a value <= 0.
      * @throws std::runtime_error If the file cannot be opened or fails IDX header/payload validation.
      */
-    static Eigen::MatrixXf load_images(const std::filesystem::path& images_path,
-                                       bool normalize = true,
-                                       std::optional<Eigen::Index> max_samples = std::nullopt);
+    [[nodiscard]] static Eigen::MatrixXf load_images(
+        const std::filesystem::path& images_path,
+        bool normalize = true,
+        std::optional<Eigen::Index> max_samples = std::nullopt);
 
     /**
      * @brief Reads an idx1-ubyte binary label file into an Eigen::VectorXi of length N_out.
@@ -268,8 +287,9 @@ public:
      * @throws std::invalid_argument If max_samples has a value <= 0.
      * @throws std::runtime_error If the file cannot be opened or fails IDX header/payload validation.
      */
-    static Eigen::VectorXi load_labels(const std::filesystem::path& labels_path,
-                                       std::optional<Eigen::Index> max_samples = std::nullopt);
+    [[nodiscard]] static Eigen::VectorXi load_labels(
+        const std::filesystem::path& labels_path,
+        std::optional<Eigen::Index> max_samples = std::nullopt);
 
     /**
      * @brief Loads paired idx3-ubyte images and idx1-ubyte labels into a TensorDataset.
@@ -283,10 +303,11 @@ public:
      * @throws std::invalid_argument If max_samples has a value <= 0.
      * @throws std::runtime_error If either file fails I/O or IDX validation, or if total counts differ.
      */
-    static TensorDataset load(const std::filesystem::path& images_path,
-                              const std::filesystem::path& labels_path,
-                              bool normalize = true,
-                              std::optional<Eigen::Index> max_samples = std::nullopt);
+    [[nodiscard]] static TensorDataset load(
+        const std::filesystem::path& images_path,
+        const std::filesystem::path& labels_path,
+        bool normalize = true,
+        std::optional<Eigen::Index> max_samples = std::nullopt);
 };
 
 }  // namespace ai

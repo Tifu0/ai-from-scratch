@@ -1,4 +1,5 @@
 #include "ai/softmax.hpp"
+#include "test_utils.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -30,13 +31,6 @@ constexpr bool check_module_traits() {
 static_assert(check_module_traits<ai::Softmax>());
 static_assert(check_module_traits<ai::LogSoftmax>());
 
-void check(bool condition, const char* message) {
-    if (!condition) {
-        std::cerr << "Test assertion failed: " << message << '\n';
-        std::abort();
-    }
-}
-
 template <typename ExceptionType, typename Fn>
 void expect_throws(Fn&& fn, const char* message) {
     bool threw = false;
@@ -45,7 +39,7 @@ void expect_throws(Fn&& fn, const char* message) {
     } catch (const ExceptionType&) {
         threw = true;
     }
-    check(threw, message);
+    AI_CHECK_MSG(threw, message);
 }
 
 bool approx_equal(float a, float b, float abs_tol, float rel_tol) {
@@ -61,21 +55,21 @@ float weighted_loss(const Eigen::MatrixXf& output, const Eigen::MatrixXf& weight
 void check_all_finite(const Eigen::MatrixXf& m, const char* message) {
     for (Eigen::Index r = 0; r < m.rows(); ++r) {
         for (Eigen::Index c = 0; c < m.cols(); ++c) {
-            check(std::isfinite(m(r, c)), message);
+            AI_CHECK_MSG(std::isfinite(m(r, c)), message);
         }
     }
 }
 
 void test_polymorphism_and_parameters() {
     std::unique_ptr<ai::Module> sm = std::make_unique<ai::Softmax>();
-    check(sm->parameters().empty(), "Softmax parameters() must be empty");
+    AI_CHECK_MSG(sm->parameters().empty(), "Softmax parameters() must be empty");
     sm->zero_grad();
-    check(sm->is_training(), "Softmax must default to training mode");
+    AI_CHECK_MSG(sm->is_training(), "Softmax must default to training mode");
 
     std::unique_ptr<ai::Module> lsm = std::make_unique<ai::LogSoftmax>();
-    check(lsm->parameters().empty(), "LogSoftmax parameters() must be empty");
+    AI_CHECK_MSG(lsm->parameters().empty(), "LogSoftmax parameters() must be empty");
     lsm->zero_grad();
-    check(lsm->is_training(), "LogSoftmax must default to training mode");
+    AI_CHECK_MSG(lsm->is_training(), "LogSoftmax must default to training mode");
 }
 
 void test_softmax_exact_values_and_row_sums() {
@@ -85,12 +79,12 @@ void test_softmax_exact_values_and_row_sums() {
     Eigen::MatrixXf x_c1(2, 1);
     x_c1 << -3.5f, 4.2f;
     const Eigen::MatrixXf p_c1 = softmax.forward(x_c1);
-    check(p_c1.isApprox(Eigen::MatrixXf::Ones(2, 1), 1e-6f),
+    AI_CHECK_MSG(p_c1.isApprox(Eigen::MatrixXf::Ones(2, 1), 1e-6f),
           "Softmax with C = 1 must output 1.0f");
     Eigen::MatrixXf dy_c1(2, 1);
     dy_c1 << 2.5f, -1.5f;
     const Eigen::MatrixXf dx_c1 = softmax.backward(dy_c1);
-    check(dx_c1.isZero(1e-6f), "Softmax backward with C = 1 must be zero");
+    AI_CHECK_MSG(dx_c1.isZero(1e-6f), "Softmax backward with C = 1 must be zero");
 
     // Single sample (B = 1)
     Eigen::MatrixXf x_single(1, 3);
@@ -103,9 +97,9 @@ void test_softmax_exact_values_and_row_sums() {
     expected_single << e0 / sum_single, e1 / sum_single, e2 / sum_single;
 
     const Eigen::MatrixXf p_single = softmax.forward(x_single);
-    check(p_single.isApprox(expected_single, 1e-6f),
+    AI_CHECK_MSG(p_single.isApprox(expected_single, 1e-6f),
           "Softmax single-sample forward mismatch");
-    check(approx_equal(p_single.row(0).sum(), 1.0f, 1e-6f, 0.0f),
+    AI_CHECK_MSG(approx_equal(p_single.row(0).sum(), 1.0f, 1e-6f, 0.0f),
           "Softmax single-sample row sum must equal 1.0f");
 
     // Multi-sample (B = 2)
@@ -113,13 +107,13 @@ void test_softmax_exact_values_and_row_sums() {
     x_batch << -1.0f, 0.0f, 1.0f, 2.0f,
                 3.0f, 3.0f, 3.0f, 3.0f;
     const Eigen::MatrixXf p_batch = softmax.forward(x_batch);
-    check(p_batch.rows() == 2 && p_batch.cols() == 4,
+    AI_CHECK_MSG(p_batch.rows() == 2 && p_batch.cols() == 4,
           "Softmax multi-sample output shape mismatch");
     for (Eigen::Index r = 0; r < p_batch.rows(); ++r) {
-        check(approx_equal(p_batch.row(r).sum(), 1.0f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p_batch.row(r).sum(), 1.0f, 1e-6f, 0.0f),
               "Softmax multi-sample row sum must equal 1.0f");
     }
-    check(p_batch.row(1).isApprox(Eigen::RowVector4f::Constant(0.25f), 1e-6f),
+    AI_CHECK_MSG(p_batch.row(1).isApprox(Eigen::RowVector4f::Constant(0.25f), 1e-6f),
           "Softmax of uniform row must be uniform 1/C");
 
     Eigen::MatrixXf dy_batch(2, 4);
@@ -127,7 +121,7 @@ void test_softmax_exact_values_and_row_sums() {
                 2.0f,  2.0f, 2.0f, 2.0f;
     const Eigen::MatrixXf dx_batch = softmax.backward(dy_batch);
     // Uniform upstream gradient across equal probabilities cancels out to zero.
-    check(dx_batch.row(1).isZero(1e-6f),
+    AI_CHECK_MSG(dx_batch.row(1).isZero(1e-6f),
           "Softmax backward for constant dy row must be zero");
 }
 
@@ -139,11 +133,11 @@ void test_log_softmax_exact_values_and_consistency() {
     Eigen::MatrixXf x_c1(2, 1);
     x_c1 << -3.5f, 4.2f;
     const Eigen::MatrixXf y_c1 = log_softmax.forward(x_c1);
-    check(y_c1.isZero(1e-6f), "LogSoftmax with C = 1 must output 0.0f");
+    AI_CHECK_MSG(y_c1.isZero(1e-6f), "LogSoftmax with C = 1 must output 0.0f");
     Eigen::MatrixXf dy_c1(2, 1);
     dy_c1 << 2.5f, -1.5f;
     const Eigen::MatrixXf dx_c1 = log_softmax.backward(dy_c1);
-    check(dx_c1.isZero(1e-6f), "LogSoftmax backward with C = 1 must be zero");
+    AI_CHECK_MSG(dx_c1.isZero(1e-6f), "LogSoftmax backward with C = 1 must be zero");
 
     // Multi-sample (B = 2)
     Eigen::MatrixXf x_batch(2, 3);
@@ -152,21 +146,21 @@ void test_log_softmax_exact_values_and_consistency() {
 
     const Eigen::MatrixXf p_batch = softmax.forward(x_batch);
     const Eigen::MatrixXf y_batch = log_softmax.forward(x_batch);
-    check(y_batch.isApprox(p_batch.array().log().matrix(), 1e-6f),
+    AI_CHECK_MSG(y_batch.isApprox(p_batch.array().log().matrix(), 1e-6f),
           "LogSoftmax must match log(Softmax)");
 
     for (Eigen::Index r = 0; r < y_batch.rows(); ++r) {
         const float exp_sum = y_batch.row(r).array().exp().sum();
-        check(approx_equal(exp_sum, 1.0f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(exp_sum, 1.0f, 1e-6f, 0.0f),
               "exp(LogSoftmax) row sum must equal 1.0f");
         for (Eigen::Index c = 0; c < y_batch.cols(); ++c) {
-            check(y_batch(r, c) <= 1e-6f,
+            AI_CHECK_MSG(y_batch(r, c) <= 1e-6f,
                   "LogSoftmax entries must be <= 0.0f");
         }
     }
 
     const float expected_uniform = -std::log(3.0f);
-    check(y_batch.row(1).isApprox(
+    AI_CHECK_MSG(y_batch.row(1).isApprox(
               Eigen::RowVector3f::Constant(expected_uniform), 1e-6f),
           "LogSoftmax of uniform row must equal -log(C)");
 }
@@ -191,9 +185,9 @@ void test_shift_invariance_and_extreme_stability() {
     const Eigen::MatrixXf p_neg = softmax.forward(shifted_neg);
     check_all_finite(p_pos, "Softmax with +/-1e4f shift must be finite");
     check_all_finite(p_neg, "Softmax with -1e4f shift must be finite");
-    check(p_pos.isApprox(p_base, 1e-5f),
+    AI_CHECK_MSG(p_pos.isApprox(p_base, 1e-5f),
           "Softmax must be invariant to large positive/negative row shifts");
-    check(p_neg.isApprox(p_base, 1e-5f),
+    AI_CHECK_MSG(p_neg.isApprox(p_base, 1e-5f),
           "Softmax must be invariant to large negative row shifts");
 
     const Eigen::MatrixXf lsm_base = log_softmax.forward(base);
@@ -201,9 +195,9 @@ void test_shift_invariance_and_extreme_stability() {
     const Eigen::MatrixXf lsm_neg = log_softmax.forward(shifted_neg);
     check_all_finite(lsm_pos, "LogSoftmax with +/-1e4f shift must be finite");
     check_all_finite(lsm_neg, "LogSoftmax with -1e4f shift must be finite");
-    check(lsm_pos.isApprox(lsm_base, 1e-5f),
+    AI_CHECK_MSG(lsm_pos.isApprox(lsm_base, 1e-5f),
           "LogSoftmax must be invariant to large positive/negative row shifts");
-    check(lsm_neg.isApprox(lsm_base, 1e-5f),
+    AI_CHECK_MSG(lsm_neg.isApprox(lsm_base, 1e-5f),
           "LogSoftmax must be invariant to large negative row shifts");
 
     // Mixed huge spread inside the same row (-1e4f alongside +1e4f).
@@ -214,7 +208,7 @@ void test_shift_invariance_and_extreme_stability() {
     const Eigen::MatrixXf p_ext = softmax.forward(x_extreme);
     check_all_finite(p_ext, "Softmax on extreme spread must be finite");
     for (Eigen::Index r = 0; r < p_ext.rows(); ++r) {
-        check(approx_equal(p_ext.row(r).sum(), 1.0f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p_ext.row(r).sum(), 1.0f, 1e-6f, 0.0f),
               "Softmax extreme row sum must equal 1.0f");
     }
     const Eigen::MatrixXf dx_sm_ext = softmax.backward(Eigen::MatrixXf::Ones(2, 3));
@@ -223,7 +217,7 @@ void test_shift_invariance_and_extreme_stability() {
     const Eigen::MatrixXf lsm_ext = log_softmax.forward(x_extreme);
     check_all_finite(lsm_ext, "LogSoftmax on extreme spread must be finite");
     for (Eigen::Index r = 0; r < lsm_ext.rows(); ++r) {
-        check(approx_equal(lsm_ext.row(r).array().exp().sum(), 1.0f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(lsm_ext.row(r).array().exp().sum(), 1.0f, 1e-6f, 0.0f),
               "exp(LogSoftmax) extreme row sum must equal 1.0f");
     }
     const Eigen::MatrixXf dx_lsm_ext = log_softmax.backward(Eigen::MatrixXf::Ones(2, 3));
@@ -236,21 +230,21 @@ void check_dynamic_shape_transitions() {
 
     const Eigen::MatrixXf x1 = Eigen::MatrixXf::Constant(1, 4, 0.5f);
     const Eigen::MatrixXf y1 = mod.forward(x1);
-    check(y1.rows() == 1 && y1.cols() == 4, "Dynamic shape step 1 forward mismatch");
+    AI_CHECK_MSG(y1.rows() == 1 && y1.cols() == 4, "Dynamic shape step 1 forward mismatch");
     const Eigen::MatrixXf dx1 = mod.backward(Eigen::MatrixXf::Ones(1, 4));
-    check(dx1.rows() == 1 && dx1.cols() == 4, "Dynamic shape step 1 backward mismatch");
+    AI_CHECK_MSG(dx1.rows() == 1 && dx1.cols() == 4, "Dynamic shape step 1 backward mismatch");
 
     const Eigen::MatrixXf x2 = Eigen::MatrixXf::Constant(3, 2, -0.4f);
     const Eigen::MatrixXf y2 = mod.forward(x2);
-    check(y2.rows() == 3 && y2.cols() == 2, "Dynamic shape step 2 forward mismatch");
+    AI_CHECK_MSG(y2.rows() == 3 && y2.cols() == 2, "Dynamic shape step 2 forward mismatch");
     const Eigen::MatrixXf dx2 = mod.backward(Eigen::MatrixXf::Ones(3, 2));
-    check(dx2.rows() == 3 && dx2.cols() == 2, "Dynamic shape step 2 backward mismatch");
+    AI_CHECK_MSG(dx2.rows() == 3 && dx2.cols() == 2, "Dynamic shape step 2 backward mismatch");
 
     const Eigen::MatrixXf x3 = Eigen::MatrixXf::Constant(2, 5, 0.8f);
     const Eigen::MatrixXf y3 = mod.forward(x3);
-    check(y3.rows() == 2 && y3.cols() == 5, "Dynamic shape step 3 forward mismatch");
+    AI_CHECK_MSG(y3.rows() == 2 && y3.cols() == 5, "Dynamic shape step 3 forward mismatch");
     const Eigen::MatrixXf dx3 = mod.backward(Eigen::MatrixXf::Ones(2, 5));
-    check(dx3.rows() == 2 && dx3.cols() == 5, "Dynamic shape step 3 backward mismatch");
+    AI_CHECK_MSG(dx3.rows() == 2 && dx3.cols() == 5, "Dynamic shape step 3 backward mismatch");
 }
 
 void test_dynamic_shape_transitions() {
@@ -268,7 +262,7 @@ void check_finite_diff_for(const Eigen::MatrixXf& x,
 
     ModuleT mod;
     const Eigen::MatrixXf y = mod.forward(x);
-    check(y.rows() == x.rows() && y.cols() == x.cols(),
+    AI_CHECK_MSG(y.rows() == x.rows() && y.cols() == x.cols(),
           "finite-difference forward shape mismatch");
     const Eigen::MatrixXf analytic_dx = mod.backward(upstream);
 
@@ -281,7 +275,7 @@ void check_finite_diff_for(const Eigen::MatrixXf& x,
             const float l_plus = weighted_loss(mod.forward(x_plus), upstream);
             const float l_minus = weighted_loss(mod.forward(x_minus), upstream);
             const float num_grad = (l_plus - l_minus) / (2.0f * kEps);
-            check(approx_equal(analytic_dx(r, c), num_grad, kAbsTol, kRelTol), label);
+            AI_CHECK_MSG(approx_equal(analytic_dx(r, c), num_grad, kAbsTol, kRelTol), label);
         }
     }
 }
@@ -338,7 +332,7 @@ void check_errors_for() {
 
     const Eigen::MatrixXf valid_x = Eigen::MatrixXf::Ones(2, 3);
     const Eigen::MatrixXf valid_y = mod.forward(valid_x);
-    check(valid_y.rows() == 2 && valid_y.cols() == 3,
+    AI_CHECK_MSG(valid_y.rows() == 2 && valid_y.cols() == 3,
           "valid forward() shape mismatch");
 
     expect_throws<std::invalid_argument>(
@@ -346,7 +340,7 @@ void check_errors_for() {
         "invalid forward() after valid forward() must throw std::invalid_argument");
 
     const Eigen::MatrixXf valid_dx = mod.backward(Eigen::MatrixXf::Ones(2, 3));
-    check(valid_dx.rows() == 2 && valid_dx.cols() == 3,
+    AI_CHECK_MSG(valid_dx.rows() == 2 && valid_dx.cols() == 3,
           "cached state must survive failed forward()");
 
     expect_throws<std::invalid_argument>(

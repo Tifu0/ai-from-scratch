@@ -5,12 +5,11 @@
 
 #pragma once
 
-#include "ai/linear.hpp"
+#include "ai/init.hpp"
 #include "ai/optimizers.hpp"
-#include "ai/parameter.hpp"
 #include "ai/sequential.hpp"
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <cstdint>
 #include <memory>
 #include <string_view>
@@ -71,21 +70,21 @@ struct OptimizerConfig {
  * @param activation Hidden activation function selected for the network.
  * @return ai::InitStrategy::He for ReLU/LeakyReLU/ELU/SiLU/GELU; ai::InitStrategy::Xavier for Sigmoid/Tanh.
  */
-ai::InitStrategy recommended_init(ActivationType activation) noexcept;
+[[nodiscard]] ai::InitStrategy recommended_init(ActivationType activation) noexcept;
 
 /**
  * @brief Returns a canonical lowercase name for an ActivationType enumerator.
  * @param activation Activation enumerator to format.
  * @return String view naming the activation, or "unknown" if invalid.
  */
-std::string_view to_string(ActivationType activation) noexcept;
+[[nodiscard]] std::string_view to_string(ActivationType activation) noexcept;
 
 /**
  * @brief Returns a canonical lowercase name for an OptimizerType enumerator.
  * @param optimizer Optimizer enumerator to format.
  * @return String view naming the optimizer, or "unknown" if invalid.
  */
-std::string_view to_string(OptimizerType optimizer) noexcept;
+[[nodiscard]] std::string_view to_string(OptimizerType optimizer) noexcept;
 
 /**
  * @brief Builds a configurable Sequential MLP producing raw class logits.
@@ -102,7 +101,7 @@ std::string_view to_string(OptimizerType optimizer) noexcept;
  * @throws std::invalid_argument If input_dim <= 0, num_classes < 1, any hidden width is <= 0,
  *         dropout is non-finite or outside [0.0f, 1.0f), or activation is invalid.
  */
-std::unique_ptr<ai::Sequential> build_mlp(const MLPConfig& config);
+[[nodiscard]] std::unique_ptr<ai::Sequential> build_mlp(const MLPConfig& config);
 
 /**
  * @brief Builds a decoupled ai::Optimizer bound to the provided parameter pointers.
@@ -112,7 +111,7 @@ std::unique_ptr<ai::Sequential> build_mlp(const MLPConfig& config);
  * @throws std::invalid_argument If config.type is invalid or any hyperparameter/parameter entry
  *         fails underlying optimizer validation.
  */
-std::unique_ptr<ai::Optimizer> build_optimizer(const OptimizerConfig& config,
+[[nodiscard]] std::unique_ptr<ai::Optimizer> build_optimizer(const OptimizerConfig& config,
                                                std::vector<ai::Parameter*> parameters);
 
 }  // namespace ai::mlp
