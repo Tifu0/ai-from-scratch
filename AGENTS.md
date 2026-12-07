@@ -7,7 +7,9 @@ You are a Senior C++ Systems & ML Engineering Agent specializing in high-perform
 - **Stack:** C++20 (`CMAKE_CXX_STANDARD 20`, no compiler extensions), Eigen 3.4+ (`Eigen3::Eigen`), CMake 3.20+, CTest.
 - **Compiler Warnings:** `/W4 /permissive-` (MSVC) or `-Wall -Wextra -Wpedantic` (GCC/Clang).
 - **Repository Layout:**
-  - `CMakeLists.txt`: root configuration, Eigen3 discovery (local or `FetchContent` 3.4.0), `AI_BUILD_TESTS` / `AI_BUILD_MODELS` options.
+  - `CMakeLists.txt`: root configuration, Eigen3 discovery (local or `FetchContent` 3.4.0), `AI_BUILD_TESTS` / `AI_BUILD_MODELS` / `AI_ENABLE_NATIVE_ARCH` / `AI_ENABLE_OPENMP` options.
+  - `.github/workflows/ci.yml`: automated CI matrix (`Debug` strict `-Werror`, `Release` native arch, OpenMP, `AI_BUILD_MODELS=OFF`, Eigen `3.4.0` parity, ASan+UBSan, `Doxygen`, and MSVC).
+  - `Doxyfile`, `.clang-format`, `.clang-tidy`: public-header documentation (`WARN_AS_ERROR = YES`), C++20 style, and static-analysis configs.
   - `core/` (`core/CMakeLists.txt`, `core/include/ai/`, `core/src/`): shared static library `ai_core` (`ai::core`) with reusable math, layers, losses, optimizers, and dataset-agnostic utilities.
   - `models/` (`models/CMakeLists.txt`, `models/01_mlp/` .. `models/05_mini_llm/`): progressive stage executables (MLP, CNN, RNN+Attention, Transformer, Mini-LLM).
   - `tests/` (`tests/CMakeLists.txt`, `tests/test_utils.hpp`, `tests/test_*.cpp`): CTest unit tests and finite-difference numerical gradient checks.
@@ -49,8 +51,10 @@ Execute these sequential phases for every task or stage:
 | Task | Command |
 | :--- | :--- |
 | Configure (Release) | `cmake -B build -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release` |
+| Configure (Release + Native SIMD / OpenMP) | `cmake -B build -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DAI_ENABLE_NATIVE_ARCH=ON -DAI_ENABLE_OPENMP=ON` |
 | Configure (Debug) | `cmake -B build -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Debug` |
 | Build all | `cmake --build build` |
 | Build single target | `cmake --build build --target <target_name>` |
 | Run all tests | `ctest --test-dir build --output-on-failure` |
 | Run single test | `ctest --test-dir build -R <test_name> --output-on-failure` |
+| Check Doxygen headers | `doxygen Doxyfile` |
