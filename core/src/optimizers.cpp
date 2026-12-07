@@ -1,6 +1,7 @@
 #include "ai/optimizers.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -34,9 +35,9 @@ float validate_positive_finite(float value, const char* name) {
     return value;
 }
 
-std::vector<Parameter*> validate_initial_parameters(std::vector<Parameter*> parameters) {
+void validate_initial_parameters(const std::vector<Parameter*>& parameters) {
     if (parameters.empty()) {
-        return parameters;
+        return;
     }
 
     std::unordered_set<const Parameter*> seen;
@@ -58,7 +59,6 @@ std::vector<Parameter*> validate_initial_parameters(std::vector<Parameter*> para
                 "Optimizer parameter list must not contain duplicate Parameter pointers");
         }
     }
-    return parameters;
 }
 
 void validate_buffer_shapes(const std::vector<Parameter*>& params,
@@ -89,7 +89,7 @@ double bias_correction_denominator(float beta, std::size_t step) noexcept {
 
 namespace detail {
 
-enum class WeightDecayMode {
+enum class WeightDecayMode : std::uint8_t {
     Coupled,
     Decoupled
 };
@@ -171,8 +171,10 @@ struct AdamEngine {
 }  // namespace detail
 
 Optimizer::Optimizer(std::vector<Parameter*> parameters, float lr)
-    : parameters_(validate_initial_parameters(std::move(parameters))),
-      lr_(validate_non_negative_finite(lr, "learning rate")) {}
+    : parameters_(std::move(parameters)),
+      lr_(validate_non_negative_finite(lr, "learning rate")) {
+    validate_initial_parameters(parameters_);
+}
 
 void Optimizer::zero_grad() {
     for (Parameter* param : parameters_) {

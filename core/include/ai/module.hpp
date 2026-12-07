@@ -7,7 +7,7 @@
 
 #include "ai/parameter.hpp"
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <vector>
 
 namespace ai {
@@ -55,7 +55,7 @@ public:
      * @brief Returns mutable non-owning pointers to owned trainable parameters.
      * @return Vector of Parameter pointers; empty by default for stateless modules.
      */
-    virtual std::vector<Parameter*> parameters();
+    [[nodiscard]] virtual std::vector<Parameter*> parameters();
 
     /**
      * @brief Resets gradients to zero across all parameters returned by parameters().
@@ -73,7 +73,7 @@ public:
      * @brief Reports whether the module is currently in training mode.
      * @return True if in training mode; false if in evaluation mode.
      */
-    bool is_training() const noexcept;
+    [[nodiscard]] bool is_training() const noexcept;
 
 private:
     bool training_{true};

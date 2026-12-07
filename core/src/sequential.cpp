@@ -104,7 +104,7 @@ std::vector<Parameter*> Sequential::parameters() {
     std::vector<Parameter*> collected;
     for (const auto& layer : layers_) {
         std::vector<Parameter*> child_params = layer->parameters();
-        for (Parameter* param : child_params) {
+        for (const Parameter* param : child_params) {
             if (param == nullptr) {
                 throw std::logic_error(
                     "Sequential child module returned a null Parameter pointer");

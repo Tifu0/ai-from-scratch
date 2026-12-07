@@ -5,7 +5,7 @@
 
 #pragma once
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 
 namespace ai {
 
@@ -43,31 +43,31 @@ struct Parameter {
      * @brief Returns the number of rows in data.
      * @return Row count of the parameter matrix.
      */
-    Eigen::Index rows() const noexcept;
+    [[nodiscard]] Eigen::Index rows() const noexcept;
 
     /**
      * @brief Returns the number of columns in data.
      * @return Column count of the parameter matrix.
      */
-    Eigen::Index cols() const noexcept;
+    [[nodiscard]] Eigen::Index cols() const noexcept;
 
     /**
      * @brief Returns the total number of scalar elements in data.
      * @return Element count (rows * cols).
      */
-    Eigen::Index size() const noexcept;
+    [[nodiscard]] Eigen::Index size() const noexcept;
 
     /**
      * @brief Checks whether the parameter contains no elements.
      * @return True if data has size zero.
      */
-    bool empty() const noexcept;
+    [[nodiscard]] bool empty() const noexcept;
 
     /**
      * @brief Checks whether data and grad currently share identical dimensions.
      * @return True if data and grad have equal row and column counts.
      */
-    bool shapes_match() const noexcept;
+    [[nodiscard]] bool shapes_match() const noexcept;
 
     /**
      * @brief Resets all gradient entries to zero, restoring grad dimensions if mismatched.

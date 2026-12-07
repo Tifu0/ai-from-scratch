@@ -7,7 +7,7 @@
 
 #include "ai/softmax.hpp"
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 
 namespace ai {
 
@@ -56,13 +56,13 @@ public:
      * @return Gradient matrix of shape (B, C) with -scale at (i, targets(i)) and 0 elsewhere.
      * @throws std::logic_error If called before a successful forward() call.
      */
-    Eigen::MatrixXf backward() const;
+    [[nodiscard]] Eigen::MatrixXf backward() const;
 
     /**
      * @brief Returns the configured loss reduction policy.
      * @return Active Reduction enumerator.
      */
-    Reduction reduction() const noexcept;
+    [[nodiscard]] Reduction reduction() const noexcept;
 
 private:
     Reduction reduction_;
@@ -111,7 +111,7 @@ public:
      * @brief Returns the configured loss reduction policy.
      * @return Active Reduction enumerator.
      */
-    Reduction reduction() const noexcept;
+    [[nodiscard]] Reduction reduction() const noexcept;
 
 private:
     LogSoftmax log_softmax_;
@@ -153,13 +153,13 @@ public:
      * @return Gradient matrix d_predictions of shape (B, D).
      * @throws std::logic_error If called before a successful forward() call.
      */
-    Eigen::MatrixXf backward() const;
+    [[nodiscard]] Eigen::MatrixXf backward() const;
 
     /**
      * @brief Returns the configured loss reduction policy.
      * @return Active Reduction enumerator.
      */
-    Reduction reduction() const noexcept;
+    [[nodiscard]] Reduction reduction() const noexcept;
 
 private:
     Reduction reduction_;

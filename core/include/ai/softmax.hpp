@@ -7,7 +7,7 @@
 
 #include "ai/module.hpp"
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 
 namespace ai {
 
