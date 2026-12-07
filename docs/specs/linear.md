@@ -1,7 +1,7 @@
 # Feature: Linear Layer
 
 - **Status:** `Implemented`
-- **Target Header:** `core/include/ai/linear.hpp`
+- **Target Header:** `core/include/ai/linear.hpp`, `core/include/ai/init.hpp`
 - **Target Source:** `core/src/linear.cpp`
 - **Target Tests:** `tests/test_linear.cpp`
 
@@ -14,7 +14,7 @@
 ## 2. Public API & Contracts
 Namespace: `ai` | Types: `enum class InitStrategy`, `class Linear : public Module`
 
-- **Initialization strategy enum (`InitStrategy`):**
+- **Initialization strategy enum (`InitStrategy` in `core/include/ai/init.hpp`, re-exported by `core/include/ai/linear.hpp`):**
   - `He`: Kaiming normal initialization scaled for ReLU-family activations.
   - `Xavier`: Glorot normal initialization scaled for linear, tanh, or sigmoid activations.
 - **Constructor:**
@@ -64,6 +64,7 @@ Namespace: `ai` | Types: `enum class InitStrategy`, `class Linear : public Modul
 
 ## 5. Error Handling & Edge Cases
 - **Invalid constructor dimensions:** Throws `std::invalid_argument` if `in_features <= 0` or `out_features <= 0`.
+- **Invalid initialization strategy:** Throws `std::invalid_argument` if `init_strategy` is not a supported `InitStrategy` enumerator (`He` or `Xavier`).
 - **Empty batch in `forward`:** Throws `std::invalid_argument` if `input.rows() == 0`.
 - **Input feature mismatch in `forward`:** Throws `std::invalid_argument` if `input.cols() != in_features()`.
 - **`backward` before `forward`:** Throws `std::logic_error` if `cached_input_` is empty (no prior successful `forward()` call).

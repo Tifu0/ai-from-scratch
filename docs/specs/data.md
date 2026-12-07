@@ -34,6 +34,7 @@ Namespace: `ai` | Types: `struct Batch`, `class Dataset` (abstract), `class Tens
 - **`ai::DataLoader`:**
   - Non-copyable and non-movable (`= delete`) because it binds `const Dataset&` and owns stateful `std::mt19937` iteration state.
   - Constructor `DataLoader(const Dataset& dataset, Eigen::Index batch_size, bool shuffle, std::uint32_t seed, bool drop_last = false)`: validates `dataset.size() > 0`, `dataset.feature_dim() > 0`, and `batch_size > 0`, seeds `std::mt19937` explicitly with `seed`, populates sequential indices `[0, N - 1]`, and initializes epoch 0 (shuffling if `shuffle == true`).
+  - Rvalue constructors `DataLoader(const Dataset&&, Eigen::Index, bool, std::uint32_t, bool = false) = delete` and `DataLoader(Dataset&&, Eigen::Index, bool, std::uint32_t, bool = false) = delete` are explicitly deleted so temporary `Dataset` rvalues cannot bind and produce dangling references.
   - Epoch & iteration controls:
     - `reset()`: resets the batch cursor to the start of a new epoch and re-shuffles the persistent index buffer with the stateful `std::mt19937` when `shuffle == true`, yielding distinct deterministic permutations across consecutive epochs.
     - `has_next() const noexcept -> bool`: reports whether another batch is available under the configured `drop_last` policy.
@@ -54,7 +55,7 @@ Namespace: `ai` | Types: `struct Batch`, `class Dataset` (abstract), `class Tens
   - `idx1-ubyte` labels consist of two big-endian `uint32_t` header fields (`magic = 0x00000801`, `count`) followed by `count` unsigned `uint8_t` labels mapped into a length-`N_out` `Eigen::VectorXi`.
 - **Ownership & lifetime invariants:**
   - `TensorDataset` owns its matrices by value; moving a `TensorDataset` leaves the source object in an empty `(0, 0)` state.
-  - `DataLoader` holds a non-owning `const Dataset&`; callers must guarantee the referenced `Dataset` outlives the `DataLoader`.
+  - `DataLoader` holds a non-owning `const Dataset&`; callers must guarantee the referenced `Dataset` outlives the `DataLoader`, and constructing from temporary rvalue `Dataset` objects is rejected at compile time.
 
 ## 4. Mathematical Formulation & Numerical Invariants
 - **Big-endian decoding:** All 32-bit unsigned IDX header integers are decoded portably via byte shifts from big-endian byte order without assuming host endianness or unaligned casts.
@@ -72,6 +73,7 @@ Namespace: `ai` | Types: `struct Batch`, `class Dataset` (abstract), `class Tens
   - Constructor throws `std::invalid_argument` if `inputs.rows() <= 0`, `inputs.cols() <= 0`, or `targets.size() != inputs.rows()`.
   - `get_batch(indices)` throws `std::invalid_argument` if `indices.empty()`, and throws `std::out_of_range` if any index is `< 0` or `>= size()` (including calls on a moved-from `TensorDataset`).
 - **`DataLoader`:**
+  - Constructing `DataLoader` from an rvalue `Dataset` or `TensorDataset` temporary is ill-formed at compile time via deleted rvalue constructor overloads.
   - Constructor throws `std::invalid_argument` if `dataset.size() <= 0`, `dataset.feature_dim() <= 0`, or `batch_size <= 0`.
   - `next()` throws `std::out_of_range` if `!has_next()`, leaving the cursor untouched.
 - **`MNISTLoader`:**
@@ -81,7 +83,7 @@ Namespace: `ai` | Types: `struct Batch`, `class Dataset` (abstract), `class Tens
 ## 6. Verification Plan (Spec-TDD)
 - **Unit tests (`tests/test_data.cpp`, registered in `tests/CMakeLists.txt` as `data`):**
   - Self-contained RAII temporary directory under `std::filesystem::temp_directory_path()` generating synthetic big-endian IDX binary files (never touching `data/`).
-  - `static_assert` checks confirming `Dataset` is abstract and non-copyable/non-movable, `TensorDataset` inherits from `Dataset` and is movable/non-copyable, and `DataLoader` is non-copyable/non-movable.
+  - `static_assert` checks confirming `Dataset` is abstract and non-copyable/non-movable, `TensorDataset` inherits from `Dataset` and is movable/non-copyable, `DataLoader` is non-copyable/non-movable, and `DataLoader` is not constructible from rvalue `TensorDataset&&`, `const TensorDataset&&`, `Dataset&&`, or `const Dataset&&` (both 4-argument and 5-argument invocations).
   - `TensorDataset` construction, accessors, arbitrary index extraction, move semantics, and error paths (`0` rows/cols, target mismatch, empty indices, out-of-range indices).
   - `DataLoader` sequential traversal (`shuffle = false`), `drop_last` false/true (including `batch_size > dataset_size`), complete permutation coverage without duplicates/omissions (`shuffle = true`), same-seed reproducibility, distinct-seed divergence, distinct inter-epoch permutations after `reset()`, and `batch_size <= 0` / `next()` exhaustion errors.
   - `MNISTLoader` parsing across multiple resolutions (`28x28`, `4x5`), labels `> 9` (e.g., `0..25`), `normalize = true/false`, `max_samples`, `MNISTLoader::load(...) -> DataLoader` composition, and all I/O/format/dimension/count-mismatch/argument errors.
