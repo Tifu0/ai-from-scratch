@@ -1,4 +1,5 @@
 #include "ai/module.hpp"
+#include "test_utils.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -21,13 +22,6 @@ static_assert(!std::is_move_constructible_v<ai::Module>,
 static_assert(!std::is_move_assignable_v<ai::Module>,
               "ai::Module must not be move-assignable");
 
-void check(bool condition, const char* message) {
-    if (!condition) {
-        std::cerr << "Test assertion failed: " << message << '\n';
-        std::abort();
-    }
-}
-
 template <typename ExceptionType, typename Fn>
 void expect_throws(Fn&& fn, const char* message) {
     bool threw = false;
@@ -36,7 +30,7 @@ void expect_throws(Fn&& fn, const char* message) {
     } catch (const ExceptionType&) {
         threw = true;
     }
-    check(threw, message);
+    AI_CHECK_MSG(threw, message);
 }
 
 class StatelessScaleModule final : public ai::Module {
@@ -135,7 +129,7 @@ void test_polymorphic_destruction_and_stateless_defaults() {
         std::unique_ptr<ai::Module> mod =
             std::make_unique<StatelessScaleModule>(3.0f, &destroyed);
 
-        check(mod->parameters().empty(),
+        AI_CHECK_MSG(mod->parameters().empty(),
               "default parameters() should return an empty vector");
         mod->zero_grad();
 
@@ -144,14 +138,14 @@ void test_polymorphic_destruction_and_stateless_defaults() {
              3.0f,  0.0f, -1.0f;
 
         const Eigen::MatrixXf y = mod->forward(x);
-        check(y.isApprox(x * 3.0f, 1e-6f), "polymorphic forward mismatch");
+        AI_CHECK_MSG(y.isApprox(x * 3.0f, 1e-6f), "polymorphic forward mismatch");
 
         const Eigen::MatrixXf dy = Eigen::MatrixXf::Ones(2, 3);
         const Eigen::MatrixXf dx = mod->backward(dy);
-        check(dx.isApprox(dy * 3.0f, 1e-6f), "polymorphic backward mismatch");
-        check(!destroyed, "module must not be destroyed before unique_ptr reset");
+        AI_CHECK_MSG(dx.isApprox(dy * 3.0f, 1e-6f), "polymorphic backward mismatch");
+        AI_CHECK_MSG(!destroyed, "module must not be destroyed before unique_ptr reset");
     }
-    check(destroyed, "virtual destructor must run when deleting via unique_ptr<Module>");
+    AI_CHECK_MSG(destroyed, "virtual destructor must run when deleting via unique_ptr<Module>");
 }
 
 void test_parameterized_forward_backward_and_zero_grad() {
@@ -160,9 +154,9 @@ void test_parameterized_forward_backward_and_zero_grad() {
     std::unique_ptr<ai::Module> mod = std::move(affine);
 
     const std::vector<ai::Parameter*> params = mod->parameters();
-    check(params.size() == 2, "parameterized module should expose 2 parameters");
-    check(params[0] == &raw_affine->weight(), "first parameter pointer mismatch");
-    check(params[1] == &raw_affine->bias(), "second parameter pointer mismatch");
+    AI_CHECK_MSG(params.size() == 2, "parameterized module should expose 2 parameters");
+    AI_CHECK_MSG(params[0] == &raw_affine->weight(), "first parameter pointer mismatch");
+    AI_CHECK_MSG(params[1] == &raw_affine->bias(), "second parameter pointer mismatch");
 
     Eigen::MatrixXf x(2, 2);
     x << 1.0f, 2.0f,
@@ -172,7 +166,7 @@ void test_parameterized_forward_backward_and_zero_grad() {
     Eigen::MatrixXf expected_y(2, 2);
     expected_y << 3.0f, 5.0f,
                   7.0f, 9.0f;
-    check(y.isApprox(expected_y, 1e-6f), "batched affine forward mismatch");
+    AI_CHECK_MSG(y.isApprox(expected_y, 1e-6f), "batched affine forward mismatch");
 
     Eigen::MatrixXf dy(2, 2);
     dy << 1.0f, -1.0f,
@@ -180,47 +174,47 @@ void test_parameterized_forward_backward_and_zero_grad() {
 
     const Eigen::MatrixXf dx = mod->backward(dy);
     const Eigen::MatrixXf expected_dx = dy * 2.0f;
-    check(dx.isApprox(expected_dx, 1e-6f), "batched affine backward dx mismatch");
+    AI_CHECK_MSG(dx.isApprox(expected_dx, 1e-6f), "batched affine backward dx mismatch");
 
     Eigen::MatrixXf expected_dw(1, 2);
     expected_dw << 2.5f, 6.0f;
     Eigen::MatrixXf expected_db(1, 2);
     expected_db << 1.5f, 1.0f;
-    check(raw_affine->weight().grad.isApprox(expected_dw, 1e-6f),
+    AI_CHECK_MSG(raw_affine->weight().grad.isApprox(expected_dw, 1e-6f),
           "weight grad accumulation mismatch");
-    check(raw_affine->bias().grad.isApprox(expected_db, 1e-6f),
+    AI_CHECK_MSG(raw_affine->bias().grad.isApprox(expected_db, 1e-6f),
           "bias grad accumulation mismatch");
 
     mod->zero_grad();
-    check(raw_affine->weight().grad.isZero(0.0f),
+    AI_CHECK_MSG(raw_affine->weight().grad.isZero(0.0f),
           "Module::zero_grad() must clear weight grad");
-    check(raw_affine->bias().grad.isZero(0.0f),
+    AI_CHECK_MSG(raw_affine->bias().grad.isZero(0.0f),
           "Module::zero_grad() must clear bias grad");
 }
 
 void test_training_mode_switching() {
     std::unique_ptr<ai::Module> mod = std::make_unique<TrainingModeModule>();
-    check(mod->is_training(), "Module must default to training mode (true)");
+    AI_CHECK_MSG(mod->is_training(), "Module must default to training mode (true)");
 
     Eigen::MatrixXf x(2, 2);
     x << 1.0f, -2.0f,
          3.0f,  4.0f;
 
-    check(mod->forward(x).isApprox(x * 2.0f, 1e-6f),
+    AI_CHECK_MSG(mod->forward(x).isApprox(x * 2.0f, 1e-6f),
           "training mode forward mismatch");
-    check(mod->backward(x).isApprox(x * 2.0f, 1e-6f),
+    AI_CHECK_MSG(mod->backward(x).isApprox(x * 2.0f, 1e-6f),
           "training mode backward mismatch");
 
     mod->set_training(false);
-    check(!mod->is_training(), "set_training(false) must disable training mode");
-    check(mod->forward(x).isApprox(x, 1e-6f),
+    AI_CHECK_MSG(!mod->is_training(), "set_training(false) must disable training mode");
+    AI_CHECK_MSG(mod->forward(x).isApprox(x, 1e-6f),
           "eval mode forward mismatch");
-    check(mod->backward(x).isApprox(x, 1e-6f),
+    AI_CHECK_MSG(mod->backward(x).isApprox(x, 1e-6f),
           "eval mode backward mismatch");
 
     mod->set_training(true);
-    check(mod->is_training(), "set_training(true) must re-enable training mode");
-    check(mod->forward(x).isApprox(x * 2.0f, 1e-6f),
+    AI_CHECK_MSG(mod->is_training(), "set_training(true) must re-enable training mode");
+    AI_CHECK_MSG(mod->forward(x).isApprox(x * 2.0f, 1e-6f),
           "re-enabled training mode forward mismatch");
 }
 

@@ -5,6 +5,7 @@
 #include "ai/module.hpp"
 #include "ai/sequential.hpp"
 #include "ai/softmax.hpp"
+#include "test_utils.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -40,13 +41,6 @@ static_assert(check_loss_traits<ai::NLLLoss>());
 static_assert(check_loss_traits<ai::CrossEntropyLoss>());
 static_assert(check_loss_traits<ai::MSELoss>());
 
-void check(bool condition, const char* message) {
-    if (!condition) {
-        std::cerr << "Test assertion failed: " << message << '\n';
-        std::abort();
-    }
-}
-
 template <typename ExceptionType, typename Fn>
 void expect_throws(Fn&& fn, const char* message) {
     bool threw = false;
@@ -55,7 +49,7 @@ void expect_throws(Fn&& fn, const char* message) {
     } catch (const ExceptionType&) {
         threw = true;
     }
-    check(threw, message);
+    AI_CHECK_MSG(threw, message);
 }
 
 bool approx_equal(float a, float b, float abs_tol, float rel_tol) {
@@ -67,7 +61,7 @@ bool approx_equal(float a, float b, float abs_tol, float rel_tol) {
 void check_all_finite(const Eigen::MatrixXf& m, const char* message) {
     for (Eigen::Index r = 0; r < m.rows(); ++r) {
         for (Eigen::Index c = 0; c < m.cols(); ++c) {
-            check(std::isfinite(m(r, c)), message);
+            AI_CHECK_MSG(std::isfinite(m(r, c)), message);
         }
     }
 }
@@ -75,23 +69,23 @@ void check_all_finite(const Eigen::MatrixXf& m, const char* message) {
 void test_reduction_defaults_and_accessors() {
     ai::NLLLoss nll_default;
     ai::NLLLoss nll_sum(ai::Reduction::Sum);
-    check(nll_default.reduction() == ai::Reduction::Mean,
+    AI_CHECK_MSG(nll_default.reduction() == ai::Reduction::Mean,
           "NLLLoss default reduction must be Mean");
-    check(nll_sum.reduction() == ai::Reduction::Sum,
+    AI_CHECK_MSG(nll_sum.reduction() == ai::Reduction::Sum,
           "NLLLoss explicit Sum reduction mismatch");
 
     ai::CrossEntropyLoss ce_default;
     ai::CrossEntropyLoss ce_sum(ai::Reduction::Sum);
-    check(ce_default.reduction() == ai::Reduction::Mean,
+    AI_CHECK_MSG(ce_default.reduction() == ai::Reduction::Mean,
           "CrossEntropyLoss default reduction must be Mean");
-    check(ce_sum.reduction() == ai::Reduction::Sum,
+    AI_CHECK_MSG(ce_sum.reduction() == ai::Reduction::Sum,
           "CrossEntropyLoss explicit Sum reduction mismatch");
 
     ai::MSELoss mse_default;
     ai::MSELoss mse_sum(ai::Reduction::Sum);
-    check(mse_default.reduction() == ai::Reduction::Mean,
+    AI_CHECK_MSG(mse_default.reduction() == ai::Reduction::Mean,
           "MSELoss default reduction must be Mean");
-    check(mse_sum.reduction() == ai::Reduction::Sum,
+    AI_CHECK_MSG(mse_sum.reduction() == ai::Reduction::Sum,
           "MSELoss explicit Sum reduction mismatch");
 }
 
@@ -105,9 +99,9 @@ void test_nll_loss_exact_values() {
         Eigen::VectorXi targets(2);
         targets << 0, 0;
 
-        check(approx_equal(nll_mean.forward(lp, targets), 1.0f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(nll_mean.forward(lp, targets), 1.0f, 1e-6f, 0.0f),
               "NLLLoss Mean C=1 forward mismatch");
-        check(approx_equal(nll_sum.forward(lp, targets), 2.0f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(nll_sum.forward(lp, targets), 2.0f, 1e-6f, 0.0f),
               "NLLLoss Sum C=1 forward mismatch");
 
         Eigen::MatrixXf expected_mean_grad(2, 1);
@@ -115,9 +109,9 @@ void test_nll_loss_exact_values() {
         Eigen::MatrixXf expected_sum_grad(2, 1);
         expected_sum_grad << -1.0f, -1.0f;
 
-        check(nll_mean.backward().isApprox(expected_mean_grad, 1e-6f),
+        AI_CHECK_MSG(nll_mean.backward().isApprox(expected_mean_grad, 1e-6f),
               "NLLLoss Mean C=1 backward mismatch");
-        check(nll_sum.backward().isApprox(expected_sum_grad, 1e-6f),
+        AI_CHECK_MSG(nll_sum.backward().isApprox(expected_sum_grad, 1e-6f),
               "NLLLoss Sum C=1 backward mismatch");
     }
 
@@ -130,16 +124,16 @@ void test_nll_loss_exact_values() {
         Eigen::VectorXi targets(1);
         targets << 1;
 
-        check(approx_equal(nll_mean.forward(lp, targets), 0.5f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(nll_mean.forward(lp, targets), 0.5f, 1e-6f, 0.0f),
               "NLLLoss Mean B=1 forward mismatch");
-        check(approx_equal(nll_sum.forward(lp, targets), 0.5f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(nll_sum.forward(lp, targets), 0.5f, 1e-6f, 0.0f),
               "NLLLoss Sum B=1 forward mismatch");
 
         Eigen::MatrixXf expected_grad(1, 3);
         expected_grad << 0.0f, -1.0f, 0.0f;
-        check(nll_mean.backward().isApprox(expected_grad, 1e-6f),
+        AI_CHECK_MSG(nll_mean.backward().isApprox(expected_grad, 1e-6f),
               "NLLLoss Mean B=1 backward mismatch");
-        check(nll_sum.backward().isApprox(expected_grad, 1e-6f),
+        AI_CHECK_MSG(nll_sum.backward().isApprox(expected_grad, 1e-6f),
               "NLLLoss Sum B=1 backward mismatch");
     }
 
@@ -156,9 +150,9 @@ void test_nll_loss_exact_values() {
 
         const float expected_sum = 0.3f + 0.4f + 0.6f;
         const float expected_mean = expected_sum / 3.0f;
-        check(approx_equal(nll_mean.forward(lp, targets), expected_mean, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(nll_mean.forward(lp, targets), expected_mean, 1e-6f, 0.0f),
               "NLLLoss Mean B>1 forward mismatch");
-        check(approx_equal(nll_sum.forward(lp, targets), expected_sum, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(nll_sum.forward(lp, targets), expected_sum, 1e-6f, 0.0f),
               "NLLLoss Sum B>1 forward mismatch");
 
         Eigen::MatrixXf expected_mean_grad = Eigen::MatrixXf::Zero(3, 4);
@@ -170,9 +164,9 @@ void test_nll_loss_exact_values() {
         expected_sum_grad(1, 2) = -1.0f;
         expected_sum_grad(2, 3) = -1.0f;
 
-        check(nll_mean.backward().isApprox(expected_mean_grad, 1e-6f),
+        AI_CHECK_MSG(nll_mean.backward().isApprox(expected_mean_grad, 1e-6f),
               "NLLLoss Mean B>1 backward mismatch");
-        check(nll_sum.backward().isApprox(expected_sum_grad, 1e-6f),
+        AI_CHECK_MSG(nll_sum.backward().isApprox(expected_sum_grad, 1e-6f),
               "NLLLoss Sum B>1 backward mismatch");
     }
 }
@@ -187,13 +181,13 @@ void test_cross_entropy_exact_values_and_equivalence() {
         Eigen::VectorXi targets(2);
         targets << 0, 0;
 
-        check(approx_equal(ce_mean.forward(logits, targets), 0.0f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(ce_mean.forward(logits, targets), 0.0f, 1e-6f, 0.0f),
               "CrossEntropyLoss Mean C=1 forward must be 0");
-        check(approx_equal(ce_sum.forward(logits, targets), 0.0f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(ce_sum.forward(logits, targets), 0.0f, 1e-6f, 0.0f),
               "CrossEntropyLoss Sum C=1 forward must be 0");
-        check(ce_mean.backward().isZero(1e-6f),
+        AI_CHECK_MSG(ce_mean.backward().isZero(1e-6f),
               "CrossEntropyLoss Mean C=1 backward must be 0");
-        check(ce_sum.backward().isZero(1e-6f),
+        AI_CHECK_MSG(ce_sum.backward().isZero(1e-6f),
               "CrossEntropyLoss Sum C=1 backward must be 0");
     }
 
@@ -212,16 +206,16 @@ void test_cross_entropy_exact_values_and_equivalence() {
         const float sum_e = e0 + e1 + e2;
         const float expected_loss = -std::log(e1 / sum_e);
 
-        check(approx_equal(ce_mean.forward(logits, targets), expected_loss, 1e-6f, 1e-6f),
+        AI_CHECK_MSG(approx_equal(ce_mean.forward(logits, targets), expected_loss, 1e-6f, 1e-6f),
               "CrossEntropyLoss Mean B=1 forward mismatch");
-        check(approx_equal(ce_sum.forward(logits, targets), expected_loss, 1e-6f, 1e-6f),
+        AI_CHECK_MSG(approx_equal(ce_sum.forward(logits, targets), expected_loss, 1e-6f, 1e-6f),
               "CrossEntropyLoss Sum B=1 forward mismatch");
 
         Eigen::MatrixXf expected_grad(1, 3);
         expected_grad << e0 / sum_e, (e1 / sum_e) - 1.0f, e2 / sum_e;
-        check(ce_mean.backward().isApprox(expected_grad, 1e-6f),
+        AI_CHECK_MSG(ce_mean.backward().isApprox(expected_grad, 1e-6f),
               "CrossEntropyLoss Mean B=1 backward mismatch");
-        check(ce_sum.backward().isApprox(expected_grad, 1e-6f),
+        AI_CHECK_MSG(ce_sum.backward().isApprox(expected_grad, 1e-6f),
               "CrossEntropyLoss Sum B=1 backward mismatch");
     }
 
@@ -245,9 +239,9 @@ void test_cross_entropy_exact_values_and_equivalence() {
             const float ce_loss = ce.forward(logits, targets);
             const Eigen::MatrixXf ce_grad = ce.backward();
 
-            check(approx_equal(ce_loss, manual_loss, 1e-6f, 1e-6f),
+            AI_CHECK_MSG(approx_equal(ce_loss, manual_loss, 1e-6f, 1e-6f),
                   "CrossEntropyLoss forward must match LogSoftmax + NLLLoss");
-            check(ce_grad.isApprox(manual_grad, 1e-6f),
+            AI_CHECK_MSG(ce_grad.isApprox(manual_grad, 1e-6f),
                   "CrossEntropyLoss backward must match LogSoftmax + NLLLoss");
         }
     }
@@ -279,29 +273,29 @@ void test_cross_entropy_stability_and_shift_invariance() {
 
     const float loss_pos = ce.forward(shifted_pos, targets);
     const Eigen::MatrixXf grad_pos = ce.backward();
-    check(std::isfinite(loss_pos), "CrossEntropyLoss +1e4f shift loss must be finite");
+    AI_CHECK_MSG(std::isfinite(loss_pos), "CrossEntropyLoss +1e4f shift loss must be finite");
     check_all_finite(grad_pos, "CrossEntropyLoss +1e4f shift grad must be finite");
-    check(approx_equal(loss_pos, loss_base, 1e-5f, 1e-5f),
+    AI_CHECK_MSG(approx_equal(loss_pos, loss_base, 1e-5f, 1e-5f),
           "CrossEntropyLoss must be invariant to +1e4f row shift");
-    check(grad_pos.isApprox(grad_base, 1e-5f),
+    AI_CHECK_MSG(grad_pos.isApprox(grad_base, 1e-5f),
           "CrossEntropyLoss gradient must be invariant to +1e4f row shift");
 
     const float loss_neg = ce.forward(shifted_neg, targets);
     const Eigen::MatrixXf grad_neg = ce.backward();
-    check(std::isfinite(loss_neg), "CrossEntropyLoss -1e4f shift loss must be finite");
+    AI_CHECK_MSG(std::isfinite(loss_neg), "CrossEntropyLoss -1e4f shift loss must be finite");
     check_all_finite(grad_neg, "CrossEntropyLoss -1e4f shift grad must be finite");
-    check(approx_equal(loss_neg, loss_base, 1e-5f, 1e-5f),
+    AI_CHECK_MSG(approx_equal(loss_neg, loss_base, 1e-5f, 1e-5f),
           "CrossEntropyLoss must be invariant to -1e4f row shift");
-    check(grad_neg.isApprox(grad_base, 1e-5f),
+    AI_CHECK_MSG(grad_neg.isApprox(grad_base, 1e-5f),
           "CrossEntropyLoss gradient must be invariant to -1e4f row shift");
 
     const float loss_mixed = ce.forward(shifted_mixed, targets);
     const Eigen::MatrixXf grad_mixed = ce.backward();
-    check(std::isfinite(loss_mixed), "CrossEntropyLoss mixed shift loss must be finite");
+    AI_CHECK_MSG(std::isfinite(loss_mixed), "CrossEntropyLoss mixed shift loss must be finite");
     check_all_finite(grad_mixed, "CrossEntropyLoss mixed shift grad must be finite");
-    check(approx_equal(loss_mixed, loss_base, 1e-5f, 1e-5f),
+    AI_CHECK_MSG(approx_equal(loss_mixed, loss_base, 1e-5f, 1e-5f),
           "CrossEntropyLoss must be invariant to mixed +/-1e4f row shifts");
-    check(grad_mixed.isApprox(grad_base, 1e-5f),
+    AI_CHECK_MSG(grad_mixed.isApprox(grad_base, 1e-5f),
           "CrossEntropyLoss gradient must be invariant to mixed +/-1e4f row shifts");
 
     // Extreme spread within the same row (-1e4f alongside +1e4f).
@@ -312,7 +306,7 @@ void test_cross_entropy_stability_and_shift_invariance() {
     extreme_targets << 1, 2;
     const float loss_ext = ce.forward(extreme, extreme_targets);
     const Eigen::MatrixXf grad_ext = ce.backward();
-    check(std::isfinite(loss_ext), "CrossEntropyLoss extreme spread loss must be finite");
+    AI_CHECK_MSG(std::isfinite(loss_ext), "CrossEntropyLoss extreme spread loss must be finite");
     check_all_finite(grad_ext, "CrossEntropyLoss extreme spread grad must be finite");
 }
 
@@ -326,16 +320,16 @@ void test_mse_loss_exact_values() {
         Eigen::MatrixXf target(1, 1);
         target << 1.5f;
 
-        check(approx_equal(mse_mean.forward(pred, target), 4.0f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(mse_mean.forward(pred, target), 4.0f, 1e-6f, 0.0f),
               "MSELoss Mean 1x1 forward mismatch");
-        check(approx_equal(mse_sum.forward(pred, target), 4.0f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(mse_sum.forward(pred, target), 4.0f, 1e-6f, 0.0f),
               "MSELoss Sum 1x1 forward mismatch");
 
         Eigen::MatrixXf expected_grad(1, 1);
         expected_grad << 4.0f;
-        check(mse_mean.backward().isApprox(expected_grad, 1e-6f),
+        AI_CHECK_MSG(mse_mean.backward().isApprox(expected_grad, 1e-6f),
               "MSELoss Mean 1x1 backward mismatch");
-        check(mse_sum.backward().isApprox(expected_grad, 1e-6f),
+        AI_CHECK_MSG(mse_sum.backward().isApprox(expected_grad, 1e-6f),
               "MSELoss Sum 1x1 backward mismatch");
     }
 
@@ -353,17 +347,17 @@ void test_mse_loss_exact_values() {
         // diff = [[1, -1, -1], [2, 0, 2]] -> sq sum = 1+1+1+4+0+4 = 11
         const float expected_sum = 11.0f;
         const float expected_mean = 11.0f / 6.0f;
-        check(approx_equal(mse_mean.forward(pred, target), expected_mean, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(mse_mean.forward(pred, target), expected_mean, 1e-6f, 0.0f),
               "MSELoss Mean B>1 forward mismatch");
-        check(approx_equal(mse_sum.forward(pred, target), expected_sum, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(mse_sum.forward(pred, target), expected_sum, 1e-6f, 0.0f),
               "MSELoss Sum B>1 forward mismatch");
 
         const Eigen::MatrixXf diff = pred - target;
         const Eigen::MatrixXf expected_sum_grad = 2.0f * diff;
         const Eigen::MatrixXf expected_mean_grad = (2.0f / 6.0f) * diff;
-        check(mse_mean.backward().isApprox(expected_mean_grad, 1e-6f),
+        AI_CHECK_MSG(mse_mean.backward().isApprox(expected_mean_grad, 1e-6f),
               "MSELoss Mean B>1 backward mismatch");
-        check(mse_sum.backward().isApprox(expected_sum_grad, 1e-6f),
+        AI_CHECK_MSG(mse_sum.backward().isApprox(expected_sum_grad, 1e-6f),
               "MSELoss Sum B>1 backward mismatch");
     }
 }
@@ -391,17 +385,17 @@ void test_dynamic_shape_transitions() {
 
         (void)nll.forward(log_probs, cls_targets);
         const Eigen::MatrixXf g_nll = nll.backward();
-        check(g_nll.rows() == s.rows && g_nll.cols() == s.cols,
+        AI_CHECK_MSG(g_nll.rows() == s.rows && g_nll.cols() == s.cols,
               "NLLLoss dynamic backward shape mismatch");
 
         (void)ce.forward(x, cls_targets);
         const Eigen::MatrixXf g_ce = ce.backward();
-        check(g_ce.rows() == s.rows && g_ce.cols() == s.cols,
+        AI_CHECK_MSG(g_ce.rows() == s.rows && g_ce.cols() == s.cols,
               "CrossEntropyLoss dynamic backward shape mismatch");
 
         (void)mse.forward(x, mse_targets);
         const Eigen::MatrixXf g_mse = mse.backward();
-        check(g_mse.rows() == s.rows && g_mse.cols() == s.cols,
+        AI_CHECK_MSG(g_mse.rows() == s.rows && g_mse.cols() == s.cols,
               "MSELoss dynamic backward shape mismatch");
     }
 }
@@ -468,9 +462,9 @@ void check_classification_error_handling() {
         "invalid forward() after valid forward() must throw std::invalid_argument");
 
     const Eigen::MatrixXf survived_grad = loss.backward();
-    check(survived_grad.rows() == 2 && survived_grad.cols() == 3,
+    AI_CHECK_MSG(survived_grad.rows() == 2 && survived_grad.cols() == 3,
           "cached state shape must survive failed forward()");
-    check(survived_grad.isApprox(expected_grad, 1e-6f),
+    AI_CHECK_MSG(survived_grad.isApprox(expected_grad, 1e-6f),
           "cached gradient must survive failed forward()");
 }
 
@@ -520,7 +514,7 @@ void test_error_handling() {
         "MSELoss invalid forward() after valid forward() must throw std::invalid_argument");
 
     const Eigen::MatrixXf survived_grad = mse.backward();
-    check(survived_grad.isApprox(expected_grad, 1e-6f),
+    AI_CHECK_MSG(survived_grad.isApprox(expected_grad, 1e-6f),
           "MSELoss cached gradient must survive failed forward()");
 }
 
@@ -536,7 +530,7 @@ void check_loss_finite_diff(const Eigen::MatrixXf& x,
     LossT loss(reduction);
     (void)loss.forward(x, targets);
     const Eigen::MatrixXf analytic_dx = loss.backward();
-    check(analytic_dx.rows() == x.rows() && analytic_dx.cols() == x.cols(), label);
+    AI_CHECK_MSG(analytic_dx.rows() == x.rows() && analytic_dx.cols() == x.cols(), label);
 
     for (Eigen::Index r = 0; r < x.rows(); ++r) {
         for (Eigen::Index c = 0; c < x.cols(); ++c) {
@@ -549,7 +543,7 @@ void check_loss_finite_diff(const Eigen::MatrixXf& x,
             const float l_plus = probe.forward(x_plus, targets);
             const float l_minus = probe.forward(x_minus, targets);
             const float num_grad = (l_plus - l_minus) / (2.0f * kEps);
-            check(approx_equal(analytic_dx(r, c), num_grad, kAbsTol, kRelTol), label);
+            AI_CHECK_MSG(approx_equal(analytic_dx(r, c), num_grad, kAbsTol, kRelTol), label);
         }
     }
 }
@@ -611,7 +605,7 @@ void check_param_finite_diff_with_ce(ai::Sequential& net,
             const float l_minus = ce.forward(net.forward(x), targets);
             param.data(r, c) = orig;
             const float num_grad = (l_plus - l_minus) / (2.0f * eps);
-            check(approx_equal(analytic_grad(r, c), num_grad, abs_tol, rel_tol),
+            AI_CHECK_MSG(approx_equal(analytic_grad(r, c), num_grad, abs_tol, rel_tol),
                   message);
         }
     }
@@ -634,7 +628,7 @@ void run_sequential_ce_finite_diff(ActArgs&&... act_args) {
     ai::CrossEntropyLoss ce(ai::Reduction::Mean);
 
     std::vector<ai::Parameter*> params = net.parameters();
-    check(params.size() == 4, "expected 4 parameters (W1, b1, W2, b2)");
+    AI_CHECK_MSG(params.size() == 4, "expected 4 parameters (W1, b1, W2, b2)");
     params[0]->data <<  0.60f, -0.40f,  0.35f,
                        -0.50f,  0.70f,  0.25f,
                         0.30f,  0.55f, -0.65f,
@@ -654,7 +648,7 @@ void run_sequential_ce_finite_diff(ActArgs&&... act_args) {
 
     if constexpr (std::is_same_v<HiddenActivationT, ai::ReLU>) {
         const Eigen::MatrixXf hidden_pre = fc1.forward(x);
-        check((hidden_pre.array().abs() > 0.05f).all(),
+        AI_CHECK_MSG((hidden_pre.array().abs() > 0.05f).all(),
               "test setup requires ReLU pre-activations away from 0");
     }
 
@@ -678,7 +672,7 @@ void run_sequential_ce_finite_diff(ActArgs&&... act_args) {
             const float l_plus = ce.forward(net.forward(x_plus), targets);
             const float l_minus = ce.forward(net.forward(x_minus), targets);
             const float num_grad = (l_plus - l_minus) / (2.0f * kEps);
-            check(approx_equal(analytic_dx(r, c), num_grad, kAbsTol, kRelTol),
+            AI_CHECK_MSG(approx_equal(analytic_dx(r, c), num_grad, kAbsTol, kRelTol),
                   "Sequential + CrossEntropyLoss finite-diff mismatch for dX");
         }
     }
@@ -725,9 +719,9 @@ void test_end_to_end_sequential_integration() {
         for (int step = 0; step < 12; ++step) {
             net.zero_grad();
             const float loss = mse.forward(net.forward(x), targets);
-            check(std::isfinite(loss), "MSE training loop loss must remain finite");
+            AI_CHECK_MSG(std::isfinite(loss), "MSE training loop loss must remain finite");
             if (step > 0) {
-                check(loss < prev_loss,
+                AI_CHECK_MSG(loss < prev_loss,
                       "MSE training loop loss must decrease monotonically");
             }
             prev_loss = loss;
@@ -759,9 +753,9 @@ void test_end_to_end_sequential_integration() {
         for (int step = 0; step < 12; ++step) {
             net.zero_grad();
             const float loss = ce.forward(net.forward(x), targets);
-            check(std::isfinite(loss), "CrossEntropy training loop loss must remain finite");
+            AI_CHECK_MSG(std::isfinite(loss), "CrossEntropy training loop loss must remain finite");
             if (step > 0) {
-                check(loss < prev_loss,
+                AI_CHECK_MSG(loss < prev_loss,
                       "CrossEntropy training loop loss must decrease monotonically");
             }
             prev_loss = loss;

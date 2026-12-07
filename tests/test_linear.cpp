@@ -1,4 +1,5 @@
 #include "ai/linear.hpp"
+#include "test_utils.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -23,13 +24,6 @@ static_assert(!std::is_move_constructible_v<ai::Linear>,
 static_assert(!std::is_move_assignable_v<ai::Linear>,
               "ai::Linear must not be move-assignable");
 
-void check(bool condition, const char* message) {
-    if (!condition) {
-        std::cerr << "Test assertion failed: " << message << '\n';
-        std::abort();
-    }
-}
-
 template <typename ExceptionType, typename Fn>
 void expect_throws(Fn&& fn, const char* message) {
     bool threw = false;
@@ -38,7 +32,7 @@ void expect_throws(Fn&& fn, const char* message) {
     } catch (const ExceptionType&) {
         threw = true;
     }
-    check(threw, message);
+    AI_CHECK_MSG(threw, message);
 }
 
 bool approx_equal(float a, float b, float abs_tol, float rel_tol) {
@@ -61,8 +55,8 @@ void check_init_variance(ai::InitStrategy strategy,
     const Eigen::MatrixXd weights = layer.weight().data.cast<double>();
     const double mean = weights.mean();
     const double var = (weights.array() - mean).square().mean();
-    check(std::abs(mean) < 0.02, mean_msg);
-    check(std::abs(var - expected_var) / expected_var < 0.15, var_msg);
+    AI_CHECK_MSG(std::abs(mean) < 0.02, mean_msg);
+    AI_CHECK_MSG(std::abs(var - expected_var) / expected_var < 0.15, var_msg);
 }
 
 void check_matrix_finite_diff(ai::Linear& layer,
@@ -83,7 +77,7 @@ void check_matrix_finite_diff(ai::Linear& layer,
             const float l_minus = weighted_loss(layer.forward(x), upstream);
             target_param(r, c) = orig;
             const float num_grad = (l_plus - l_minus) / (2.0f * eps);
-            check(approx_equal(analytic_grad(r, c), num_grad, abs_tol, rel_tol),
+            AI_CHECK_MSG(approx_equal(analytic_grad(r, c), num_grad, abs_tol, rel_tol),
                   message);
         }
     }
@@ -95,21 +89,21 @@ void test_shapes_parameters_and_polymorphism() {
     ai::Linear* raw_with_bias = linear_with_bias.get();
     std::unique_ptr<ai::Module> mod_with_bias = std::move(linear_with_bias);
 
-    check(raw_with_bias->in_features() == 4, "in_features() mismatch");
-    check(raw_with_bias->out_features() == 3, "out_features() mismatch");
-    check(raw_with_bias->has_bias(), "has_bias() should be true");
-    check(raw_with_bias->weight().rows() == 3 && raw_with_bias->weight().cols() == 4,
+    AI_CHECK_MSG(raw_with_bias->in_features() == 4, "in_features() mismatch");
+    AI_CHECK_MSG(raw_with_bias->out_features() == 3, "out_features() mismatch");
+    AI_CHECK_MSG(raw_with_bias->has_bias(), "has_bias() should be true");
+    AI_CHECK_MSG(raw_with_bias->weight().rows() == 3 && raw_with_bias->weight().cols() == 4,
           "weight shape must be (D_out, D_in)");
-    check(raw_with_bias->bias().rows() == 1 && raw_with_bias->bias().cols() == 3,
+    AI_CHECK_MSG(raw_with_bias->bias().rows() == 1 && raw_with_bias->bias().cols() == 3,
           "bias shape must be (1, D_out)");
-    check(raw_with_bias->bias().data.isZero(0.0f),
+    AI_CHECK_MSG(raw_with_bias->bias().data.isZero(0.0f),
           "bias must be initialized to zero");
 
     const std::vector<ai::Parameter*> params_bias = mod_with_bias->parameters();
-    check(params_bias.size() == 2, "parameters() with bias must return 2 entries");
-    check(params_bias[0] == &raw_with_bias->weight(),
+    AI_CHECK_MSG(params_bias.size() == 2, "parameters() with bias must return 2 entries");
+    AI_CHECK_MSG(params_bias[0] == &raw_with_bias->weight(),
           "parameters()[0] must point to weight_");
-    check(params_bias[1] == &raw_with_bias->bias(),
+    AI_CHECK_MSG(params_bias[1] == &raw_with_bias->bias(),
           "parameters()[1] must point to bias_");
 
     auto linear_no_bias = std::make_unique<ai::Linear>(
@@ -117,15 +111,15 @@ void test_shapes_parameters_and_polymorphism() {
     ai::Linear* raw_no_bias = linear_no_bias.get();
     std::unique_ptr<ai::Module> mod_no_bias = std::move(linear_no_bias);
 
-    check(!raw_no_bias->has_bias(), "has_bias() should be false");
-    check(raw_no_bias->weight().rows() == 2 && raw_no_bias->weight().cols() == 5,
+    AI_CHECK_MSG(!raw_no_bias->has_bias(), "has_bias() should be false");
+    AI_CHECK_MSG(raw_no_bias->weight().rows() == 2 && raw_no_bias->weight().cols() == 5,
           "weight shape without bias must be (D_out, D_in)");
-    check(raw_no_bias->bias().empty(),
+    AI_CHECK_MSG(raw_no_bias->bias().empty(),
           "bias() must be empty when use_bias is false");
 
     const std::vector<ai::Parameter*> params_no_bias = mod_no_bias->parameters();
-    check(params_no_bias.size() == 1, "parameters() without bias must return 1 entry");
-    check(params_no_bias[0] == &raw_no_bias->weight(),
+    AI_CHECK_MSG(params_no_bias.size() == 1, "parameters() without bias must return 1 entry");
+    AI_CHECK_MSG(params_no_bias[0] == &raw_no_bias->weight(),
           "parameters()[0] without bias must point to weight_");
 }
 
@@ -134,9 +128,9 @@ void test_initialization_reproducibility_and_variance() {
     ai::Linear he_b(8, 6, ai::InitStrategy::He, 1234U);
     ai::Linear he_c(8, 6, ai::InitStrategy::He, 5678U);
 
-    check(he_a.weight().data.isApprox(he_b.weight().data, 0.0f),
+    AI_CHECK_MSG(he_a.weight().data.isApprox(he_b.weight().data, 0.0f),
           "identical seeds must produce identical weights");
-    check(!he_a.weight().data.isApprox(he_c.weight().data, 1e-6f),
+    AI_CHECK_MSG(!he_a.weight().data.isApprox(he_c.weight().data, 1e-6f),
           "different seeds must produce distinct weights");
 
     constexpr Eigen::Index kIn = 512;
@@ -179,7 +173,7 @@ void test_batched_forward_backward_and_accumulation() {
     Eigen::MatrixXf expected_y_single(1, 3);
     expected_y_single << 0.25f, 3.5f, -2.0f;
     const Eigen::MatrixXf y_single = layer.forward(x_single);
-    check(y_single.isApprox(expected_y_single, 1e-6f),
+    AI_CHECK_MSG(y_single.isApprox(expected_y_single, 1e-6f),
           "single-sample forward output mismatch");
 
     // Multi-sample (B = 2) forward and backward check.
@@ -193,8 +187,8 @@ void test_batched_forward_backward_and_accumulation() {
                    -8.75f, 11.0f,  2.5f;
 
     const Eigen::MatrixXf y1 = layer.forward(x1);
-    check(y1.rows() == 2 && y1.cols() == 3, "forward output shape mismatch");
-    check(y1.isApprox(expected_y1, 1e-6f), "batched forward output mismatch");
+    AI_CHECK_MSG(y1.rows() == 2 && y1.cols() == 3, "forward output shape mismatch");
+    AI_CHECK_MSG(y1.isApprox(expected_y1, 1e-6f), "batched forward output mismatch");
 
     Eigen::MatrixXf dy1(2, 3);
     dy1 << 1.0f, -1.0f, 2.0f,
@@ -205,10 +199,10 @@ void test_batched_forward_backward_and_accumulation() {
     const Eigen::MatrixXf expected_db1 = dy1.colwise().sum();
 
     const Eigen::MatrixXf dx1 = layer.backward(dy1);
-    check(dx1.isApprox(expected_dx1, 1e-6f), "batched backward dx mismatch");
-    check(layer.weight().grad.isApprox(expected_dw1, 1e-6f),
+    AI_CHECK_MSG(dx1.isApprox(expected_dx1, 1e-6f), "batched backward dx mismatch");
+    AI_CHECK_MSG(layer.weight().grad.isApprox(expected_dw1, 1e-6f),
           "backward weight grad mismatch");
-    check(layer.bias().grad.isApprox(expected_db1, 1e-6f),
+    AI_CHECK_MSG(layer.bias().grad.isApprox(expected_db1, 1e-6f),
           "backward bias grad mismatch");
 
     // Second forward/backward with a different batch size (B = 3) without zero_grad().
@@ -217,7 +211,7 @@ void test_batched_forward_backward_and_accumulation() {
           1.5f,  2.0f,
          -2.0f,  0.5f;
     const Eigen::MatrixXf y2 = layer.forward(x2);
-    check(y2.rows() == 3 && y2.cols() == 3,
+    AI_CHECK_MSG(y2.rows() == 3 && y2.cols() == 3,
           "consecutive forward with varying batch size failed");
 
     Eigen::MatrixXf dy2(3, 3);
@@ -225,30 +219,30 @@ void test_batched_forward_backward_and_accumulation() {
             2.0f, 1.0f, -0.5f,
             0.0f, -1.5f, 2.5f;
     const Eigen::MatrixXf dx2 = layer.backward(dy2);
-    check(dx2.isApprox(dy2 * w, 1e-6f),
+    AI_CHECK_MSG(dx2.isApprox(dy2 * w, 1e-6f),
           "second batched backward dx mismatch");
 
     const Eigen::MatrixXf expected_dw_total = expected_dw1 + dy2.transpose() * x2;
     const Eigen::MatrixXf expected_db_total = expected_db1 + dy2.colwise().sum();
-    check(layer.weight().grad.isApprox(expected_dw_total, 1e-5f),
+    AI_CHECK_MSG(layer.weight().grad.isApprox(expected_dw_total, 1e-5f),
           "accumulated weight grad across calls mismatch");
-    check(layer.bias().grad.isApprox(expected_db_total, 1e-5f),
+    AI_CHECK_MSG(layer.bias().grad.isApprox(expected_db_total, 1e-5f),
           "accumulated bias grad across calls mismatch");
 
     layer.zero_grad();
-    check(layer.weight().grad.isZero(0.0f), "zero_grad must zero weight grad");
-    check(layer.bias().grad.isZero(0.0f), "zero_grad must zero bias grad");
+    AI_CHECK_MSG(layer.weight().grad.isZero(0.0f), "zero_grad must zero weight grad");
+    AI_CHECK_MSG(layer.bias().grad.isZero(0.0f), "zero_grad must zero bias grad");
 
     // Verify forward/backward when bias is disabled.
     ai::Linear no_bias_layer(2, 3, ai::InitStrategy::He, 7U, false);
     no_bias_layer.parameters()[0]->data = w;
     const Eigen::MatrixXf y_nb = no_bias_layer.forward(x1);
-    check(y_nb.isApprox(x1 * w.transpose(), 1e-6f),
+    AI_CHECK_MSG(y_nb.isApprox(x1 * w.transpose(), 1e-6f),
           "no-bias forward output mismatch");
     const Eigen::MatrixXf dx_nb = no_bias_layer.backward(dy1);
-    check(dx_nb.isApprox(expected_dx1, 1e-6f),
+    AI_CHECK_MSG(dx_nb.isApprox(expected_dx1, 1e-6f),
           "no-bias backward dx mismatch");
-    check(no_bias_layer.weight().grad.isApprox(expected_dw1, 1e-6f),
+    AI_CHECK_MSG(no_bias_layer.weight().grad.isApprox(expected_dw1, 1e-6f),
           "no-bias backward weight grad mismatch");
 }
 
@@ -281,7 +275,7 @@ void run_finite_difference_check(bool use_bias) {
 
     layer.zero_grad();
     const Eigen::MatrixXf y = layer.forward(x);
-    check(y.rows() == kBatch && y.cols() == kOut,
+    AI_CHECK_MSG(y.rows() == kBatch && y.cols() == kOut,
           "finite-difference forward shape mismatch");
     const Eigen::MatrixXf analytic_dx = layer.backward(upstream);
     const Eigen::MatrixXf analytic_dw = layer.weight().grad;
@@ -297,7 +291,7 @@ void run_finite_difference_check(bool use_bias) {
             const float l_plus = weighted_loss(layer.forward(x_plus), upstream);
             const float l_minus = weighted_loss(layer.forward(x_minus), upstream);
             const float num_grad = (l_plus - l_minus) / (2.0f * kEps);
-            check(approx_equal(analytic_dx(r, c), num_grad, kAbsTol, kRelTol),
+            AI_CHECK_MSG(approx_equal(analytic_dx(r, c), num_grad, kAbsTol, kRelTol),
                   "finite-difference mismatch for dX");
         }
     }
@@ -347,7 +341,7 @@ void test_error_handling() {
 
     const Eigen::MatrixXf valid_x = Eigen::MatrixXf::Ones(2, 3);
     const Eigen::MatrixXf valid_y = layer.forward(valid_x);
-    check(valid_y.rows() == 2 && valid_y.cols() == 2,
+    AI_CHECK_MSG(valid_y.rows() == 2 && valid_y.cols() == 2,
           "valid forward before backward shape checks failed");
 
     expect_throws<std::invalid_argument>(

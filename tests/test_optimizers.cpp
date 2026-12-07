@@ -6,6 +6,7 @@
 #include "ai/module.hpp"
 #include "ai/parameter.hpp"
 #include "ai/sequential.hpp"
+#include "test_utils.hpp"
 
 #include <Eigen/Dense>
 #include <algorithm>
@@ -57,13 +58,10 @@ constexpr bool check_concrete_optimizer_traits() {
 static_assert(check_concrete_optimizer_traits<ai::SGD>());
 static_assert(check_concrete_optimizer_traits<ai::Adam>());
 static_assert(check_concrete_optimizer_traits<ai::AdamW>());
-
-void check(bool condition, const char* message) {
-    if (!condition) {
-        std::cerr << "Test assertion failed: " << message << '\n';
-        std::abort();
-    }
-}
+static_assert(!std::is_convertible_v<std::vector<ai::Parameter*>, ai::Adam>,
+              "ai::Adam must not be implicitly convertible from std::vector<Parameter*>");
+static_assert(!std::is_convertible_v<std::vector<ai::Parameter*>, ai::AdamW>,
+              "ai::AdamW must not be implicitly convertible from std::vector<Parameter*>");
 
 template <typename ExceptionType, typename Fn>
 void expect_throws(Fn&& fn, const char* message) {
@@ -73,7 +71,7 @@ void expect_throws(Fn&& fn, const char* message) {
     } catch (const ExceptionType&) {
         threw = true;
     }
-    check(threw, message);
+    AI_CHECK_MSG(threw, message);
 }
 
 bool approx_equal(float a, float b, float abs_tol, float rel_tol) {
@@ -85,7 +83,7 @@ bool approx_equal(float a, float b, float abs_tol, float rel_tol) {
 void check_all_finite(const Eigen::MatrixXf& m, const char* message) {
     for (Eigen::Index r = 0; r < m.rows(); ++r) {
         for (Eigen::Index c = 0; c < m.cols(); ++c) {
-            check(std::isfinite(m(r, c)), message);
+            AI_CHECK_MSG(std::isfinite(m(r, c)), message);
         }
     }
 }
@@ -146,26 +144,26 @@ void test_polymorphic_base_interface() {
     opts.push_back(std::make_unique<ai::Adam>(std::vector<ai::Parameter*>{&w, &b}, 0.05f));
     opts.push_back(std::make_unique<ai::AdamW>(std::vector<ai::Parameter*>{&w, &b}, 0.02f));
 
-    check(approx_equal(opts[0]->lr(), 0.1f, 1e-7f, 0.0f), "polymorphic SGD lr mismatch");
-    check(approx_equal(opts[1]->lr(), 0.05f, 1e-7f, 0.0f), "polymorphic Adam lr mismatch");
-    check(approx_equal(opts[2]->lr(), 0.02f, 1e-7f, 0.0f), "polymorphic AdamW lr mismatch");
+    AI_CHECK_MSG(approx_equal(opts[0]->lr(), 0.1f, 1e-7f, 0.0f), "polymorphic SGD lr mismatch");
+    AI_CHECK_MSG(approx_equal(opts[1]->lr(), 0.05f, 1e-7f, 0.0f), "polymorphic Adam lr mismatch");
+    AI_CHECK_MSG(approx_equal(opts[2]->lr(), 0.02f, 1e-7f, 0.0f), "polymorphic AdamW lr mismatch");
 
     for (const auto& opt : opts) {
-        check(opt->parameters().size() == 2, "parameters() size mismatch");
-        check(opt->parameters()[0] == &w && opt->parameters()[1] == &b,
+        AI_CHECK_MSG(opt->parameters().size() == 2, "parameters() size mismatch");
+        AI_CHECK_MSG(opt->parameters()[0] == &w && opt->parameters()[1] == &b,
               "parameters() pointer order mismatch");
         opt->step();
-        check(w.grad.isApprox(Eigen::MatrixXf::Constant(2, 2, 0.5f), 0.0f),
+        AI_CHECK_MSG(w.grad.isApprox(Eigen::MatrixXf::Constant(2, 2, 0.5f), 0.0f),
               "step() must never mutate w.grad");
-        check(b.grad.isApprox(Eigen::MatrixXf::Constant(1, 2, -1.0f), 0.0f),
+        AI_CHECK_MSG(b.grad.isApprox(Eigen::MatrixXf::Constant(1, 2, -1.0f), 0.0f),
               "step() must never mutate b.grad");
     }
 
     opts[0]->set_lr(0.25f);
-    check(approx_equal(opts[0]->lr(), 0.25f, 1e-7f, 0.0f),
+    AI_CHECK_MSG(approx_equal(opts[0]->lr(), 0.25f, 1e-7f, 0.0f),
           "polymorphic set_lr mismatch");
     opts[0]->zero_grad();
-    check(w.grad.isZero(0.0f) && b.grad.isZero(0.0f),
+    AI_CHECK_MSG(w.grad.isZero(0.0f) && b.grad.isZero(0.0f),
           "polymorphic zero_grad() must reset all registered gradients");
 }
 
@@ -173,29 +171,29 @@ void test_sgd_vanilla_exact_steps() {
     ai::Parameter p((Eigen::MatrixXf(2, 2) << 1.0f, -2.0f, 0.5f, 4.0f).finished());
     ai::SGD sgd({&p}, 0.25f);
 
-    check(approx_equal(sgd.lr(), 0.25f, 0.0f, 0.0f), "SGD lr mismatch");
-    check(approx_equal(sgd.momentum(), 0.0f, 0.0f, 0.0f), "SGD default momentum mismatch");
-    check(approx_equal(sgd.weight_decay(), 0.0f, 0.0f, 0.0f), "SGD default weight_decay mismatch");
-    check(!sgd.nesterov(), "SGD default nesterov mismatch");
+    AI_CHECK_MSG(approx_equal(sgd.lr(), 0.25f, 0.0f, 0.0f), "SGD lr mismatch");
+    AI_CHECK_MSG(approx_equal(sgd.momentum(), 0.0f, 0.0f, 0.0f), "SGD default momentum mismatch");
+    AI_CHECK_MSG(approx_equal(sgd.weight_decay(), 0.0f, 0.0f, 0.0f), "SGD default weight_decay mismatch");
+    AI_CHECK_MSG(!sgd.nesterov(), "SGD default nesterov mismatch");
 
     // Step 1
     p.grad << 2.0f, -4.0f, 1.0f, 8.0f;
     sgd.step();
-    check(p.data.isApprox((Eigen::MatrixXf(2, 2) << 0.5f, -1.0f, 0.25f, 2.0f).finished(), 1e-6f),
+    AI_CHECK_MSG(p.data.isApprox((Eigen::MatrixXf(2, 2) << 0.5f, -1.0f, 0.25f, 2.0f).finished(), 1e-6f),
           "vanilla SGD step 1 mismatch");
-    check(p.grad.isApprox((Eigen::MatrixXf(2, 2) << 2.0f, -4.0f, 1.0f, 8.0f).finished(), 0.0f),
+    AI_CHECK_MSG(p.grad.isApprox((Eigen::MatrixXf(2, 2) << 2.0f, -4.0f, 1.0f, 8.0f).finished(), 0.0f),
           "vanilla SGD step 1 must preserve grad");
 
     // Step 2
     p.grad << -1.0f, 2.0f, 3.0f, -4.0f;
     sgd.step();
-    check(p.data.isApprox((Eigen::MatrixXf(2, 2) << 0.75f, -1.5f, -0.5f, 3.0f).finished(), 1e-6f),
+    AI_CHECK_MSG(p.data.isApprox((Eigen::MatrixXf(2, 2) << 0.75f, -1.5f, -0.5f, 3.0f).finished(), 1e-6f),
           "vanilla SGD step 2 mismatch");
 
     // Step 3
     p.grad << 0.5f, -0.5f, -2.0f, 1.0f;
     sgd.step();
-    check(p.data.isApprox((Eigen::MatrixXf(2, 2) << 0.625f, -1.375f, 0.0f, 2.75f).finished(), 1e-6f),
+    AI_CHECK_MSG(p.data.isApprox((Eigen::MatrixXf(2, 2) << 0.625f, -1.375f, 0.0f, 2.75f).finished(), 1e-6f),
           "vanilla SGD step 3 mismatch");
 }
 
@@ -204,22 +202,22 @@ void test_sgd_momentum_and_nesterov_exact_steps() {
     {
         ai::Parameter p((Eigen::MatrixXf(1, 2) << 2.0f, -1.0f).finished());
         ai::SGD sgd({&p}, 0.5f, 0.5f, 0.0f, false);
-        check(approx_equal(sgd.momentum(), 0.5f, 0.0f, 0.0f), "SGD momentum getter mismatch");
-        check(!sgd.nesterov(), "SGD nesterov false getter mismatch");
+        AI_CHECK_MSG(approx_equal(sgd.momentum(), 0.5f, 0.0f, 0.0f), "SGD momentum getter mismatch");
+        AI_CHECK_MSG(!sgd.nesterov(), "SGD nesterov false getter mismatch");
 
         p.grad << 4.0f, -2.0f;
         sgd.step();
-        check(p.data.isApprox((Eigen::MatrixXf(1, 2) << 0.0f, 0.0f).finished(), 1e-6f),
+        AI_CHECK_MSG(p.data.isApprox((Eigen::MatrixXf(1, 2) << 0.0f, 0.0f).finished(), 1e-6f),
               "SGD momentum step 1 mismatch");
 
         p.grad << 2.0f, 1.0f;
         sgd.step();
-        check(p.data.isApprox((Eigen::MatrixXf(1, 2) << -2.0f, 0.0f).finished(), 1e-6f),
+        AI_CHECK_MSG(p.data.isApprox((Eigen::MatrixXf(1, 2) << -2.0f, 0.0f).finished(), 1e-6f),
               "SGD momentum step 2 mismatch");
 
         p.grad << -1.0f, 3.0f;
         sgd.step();
-        check(p.data.isApprox((Eigen::MatrixXf(1, 2) << -2.5f, -1.5f).finished(), 1e-6f),
+        AI_CHECK_MSG(p.data.isApprox((Eigen::MatrixXf(1, 2) << -2.5f, -1.5f).finished(), 1e-6f),
               "SGD momentum step 3 mismatch");
     }
 
@@ -227,21 +225,21 @@ void test_sgd_momentum_and_nesterov_exact_steps() {
     {
         ai::Parameter p((Eigen::MatrixXf(1, 2) << 2.0f, -1.0f).finished());
         ai::SGD sgd({&p}, 0.5f, 0.5f, 0.0f, true);
-        check(sgd.nesterov(), "SGD nesterov true getter mismatch");
+        AI_CHECK_MSG(sgd.nesterov(), "SGD nesterov true getter mismatch");
 
         p.grad << 4.0f, -2.0f;
         sgd.step();
-        check(p.data.isApprox((Eigen::MatrixXf(1, 2) << -1.0f, 0.5f).finished(), 1e-6f),
+        AI_CHECK_MSG(p.data.isApprox((Eigen::MatrixXf(1, 2) << -1.0f, 0.5f).finished(), 1e-6f),
               "SGD Nesterov step 1 mismatch");
 
         p.grad << 2.0f, 1.0f;
         sgd.step();
-        check(p.data.isApprox((Eigen::MatrixXf(1, 2) << -3.0f, 0.0f).finished(), 1e-6f),
+        AI_CHECK_MSG(p.data.isApprox((Eigen::MatrixXf(1, 2) << -3.0f, 0.0f).finished(), 1e-6f),
               "SGD Nesterov step 2 mismatch");
 
         p.grad << -1.0f, 3.0f;
         sgd.step();
-        check(p.data.isApprox((Eigen::MatrixXf(1, 2) << -2.75f, -2.25f).finished(), 1e-6f),
+        AI_CHECK_MSG(p.data.isApprox((Eigen::MatrixXf(1, 2) << -2.75f, -2.25f).finished(), 1e-6f),
               "SGD Nesterov step 3 mismatch");
     }
 }
@@ -252,23 +250,23 @@ void test_sgd_weight_decay_exact_steps() {
         ai::Parameter p((Eigen::MatrixXf(1, 1) << 4.0f).finished());
         p.grad << 1.0f;
         ai::SGD sgd({&p}, 0.5f, 0.0f, 0.25f, false);
-        check(approx_equal(sgd.weight_decay(), 0.25f, 0.0f, 0.0f),
+        AI_CHECK_MSG(approx_equal(sgd.weight_decay(), 0.25f, 0.0f, 0.0f),
               "SGD weight_decay getter mismatch");
 
         sgd.step();
-        check(approx_equal(p.data(0, 0), 3.0f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p.data(0, 0), 3.0f, 1e-6f, 0.0f),
               "SGD weight_decay step 1 mismatch");
-        check(approx_equal(p.grad(0, 0), 1.0f, 0.0f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p.grad(0, 0), 1.0f, 0.0f, 0.0f),
               "SGD weight_decay must not modify p.grad");
 
         sgd.step();
-        check(approx_equal(p.data(0, 0), 2.125f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p.data(0, 0), 2.125f, 1e-6f, 0.0f),
               "SGD weight_decay step 2 mismatch");
-        check(approx_equal(p.grad(0, 0), 1.0f, 0.0f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p.grad(0, 0), 1.0f, 0.0f, 0.0f),
               "SGD weight_decay step 2 must not modify p.grad");
 
         sgd.step();
-        check(approx_equal(p.data(0, 0), 1.359375f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p.data(0, 0), 1.359375f, 1e-6f, 0.0f),
               "SGD weight_decay step 3 mismatch");
     }
 
@@ -279,18 +277,18 @@ void test_sgd_weight_decay_exact_steps() {
 
         p.grad << 1.0f;
         sgd.step();
-        check(approx_equal(p.data(0, 0), 2.5f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p.data(0, 0), 2.5f, 1e-6f, 0.0f),
               "SGD weight_decay + Nesterov step 1 mismatch");
-        check(approx_equal(p.grad(0, 0), 1.0f, 0.0f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p.grad(0, 0), 1.0f, 0.0f, 0.0f),
               "SGD weight_decay + Nesterov must leave p.grad untouched");
 
         sgd.step();
-        check(approx_equal(p.data(0, 0), 1.03125f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p.data(0, 0), 1.03125f, 1e-6f, 0.0f),
               "SGD weight_decay + Nesterov step 2 mismatch");
 
         p.grad << -0.5f;
         sgd.step();
-        check(approx_equal(p.data(0, 0), 0.884765625f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p.data(0, 0), 0.884765625f, 1e-6f, 0.0f),
               "SGD weight_decay + Nesterov step 3 mismatch");
     }
 }
@@ -301,37 +299,37 @@ void test_adam_exact_steps() {
         ai::Parameter p((Eigen::MatrixXf(1, 2) << 2.0f, -1.0f).finished());
         ai::Adam adam({&p}, 0.5f, 0.5f, 0.5f, 1.0f, 0.0f);
 
-        check(adam.step_count() == 0, "Adam initial step_count must be 0");
-        check(approx_equal(adam.beta1(), 0.5f, 0.0f, 0.0f), "Adam beta1 getter mismatch");
-        check(approx_equal(adam.beta2(), 0.5f, 0.0f, 0.0f), "Adam beta2 getter mismatch");
-        check(approx_equal(adam.eps(), 1.0f, 0.0f, 0.0f), "Adam eps getter mismatch");
-        check(approx_equal(adam.weight_decay(), 0.0f, 0.0f, 0.0f), "Adam weight_decay getter mismatch");
+        AI_CHECK_MSG(adam.step_count() == 0, "Adam initial step_count must be 0");
+        AI_CHECK_MSG(approx_equal(adam.beta1(), 0.5f, 0.0f, 0.0f), "Adam beta1 getter mismatch");
+        AI_CHECK_MSG(approx_equal(adam.beta2(), 0.5f, 0.0f, 0.0f), "Adam beta2 getter mismatch");
+        AI_CHECK_MSG(approx_equal(adam.eps(), 1.0f, 0.0f, 0.0f), "Adam eps getter mismatch");
+        AI_CHECK_MSG(approx_equal(adam.weight_decay(), 0.0f, 0.0f, 0.0f), "Adam weight_decay getter mismatch");
 
         // t = 1: m_hat = [2, -2], v_hat = [4, 4], step = 0.5 * [2/3, -2/3]
         p.grad << 2.0f, -2.0f;
         adam.step();
-        check(adam.step_count() == 1, "Adam step_count must be 1");
-        check(approx_equal(p.data(0, 0), 5.0f / 3.0f, 1e-6f, 0.0f), "Adam step 1 col 0 mismatch");
-        check(approx_equal(p.data(0, 1), -2.0f / 3.0f, 1e-6f, 0.0f), "Adam step 1 col 1 mismatch");
-        check(p.grad.isApprox((Eigen::MatrixXf(1, 2) << 2.0f, -2.0f).finished(), 0.0f),
+        AI_CHECK_MSG(adam.step_count() == 1, "Adam step_count must be 1");
+        AI_CHECK_MSG(approx_equal(p.data(0, 0), 5.0f / 3.0f, 1e-6f, 0.0f), "Adam step 1 col 0 mismatch");
+        AI_CHECK_MSG(approx_equal(p.data(0, 1), -2.0f / 3.0f, 1e-6f, 0.0f), "Adam step 1 col 1 mismatch");
+        AI_CHECK_MSG(p.grad.isApprox((Eigen::MatrixXf(1, 2) << 2.0f, -2.0f).finished(), 0.0f),
               "Adam must not mutate p.grad");
 
         // t = 2: m = [1.5, -1.5], v = [3, 3], bc = 0.75 -> m_hat = [2, -2], v_hat = [4, 4]
         adam.step();
-        check(adam.step_count() == 2, "Adam step_count must be 2");
-        check(approx_equal(p.data(0, 0), 4.0f / 3.0f, 1e-6f, 0.0f), "Adam step 2 col 0 mismatch");
-        check(approx_equal(p.data(0, 1), -1.0f / 3.0f, 1e-6f, 0.0f), "Adam step 2 col 1 mismatch");
+        AI_CHECK_MSG(adam.step_count() == 2, "Adam step_count must be 2");
+        AI_CHECK_MSG(approx_equal(p.data(0, 0), 4.0f / 3.0f, 1e-6f, 0.0f), "Adam step 2 col 0 mismatch");
+        AI_CHECK_MSG(approx_equal(p.data(0, 1), -1.0f / 3.0f, 1e-6f, 0.0f), "Adam step 2 col 1 mismatch");
 
         // t = 3: grad = [-1, 1], m = [0.25, -0.25], v = [2, 2], bc = 0.875
         p.grad << -1.0f, 1.0f;
         adam.step();
-        check(adam.step_count() == 3, "Adam step_count must be 3");
+        AI_CHECK_MSG(adam.step_count() == 3, "Adam step_count must be 3");
         const float m_hat = 0.25f / 0.875f;
         const float v_hat = 2.0f / 0.875f;
         const float delta = 0.5f * (m_hat / (std::sqrt(v_hat) + 1.0f));
-        check(approx_equal(p.data(0, 0), (4.0f / 3.0f) - delta, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p.data(0, 0), (4.0f / 3.0f) - delta, 1e-6f, 0.0f),
               "Adam step 3 col 0 mismatch");
-        check(approx_equal(p.data(0, 1), (-1.0f / 3.0f) + delta, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p.data(0, 1), (-1.0f / 3.0f) + delta, 1e-6f, 0.0f),
               "Adam step 3 col 1 mismatch");
     }
 
@@ -359,8 +357,8 @@ void test_adam_exact_steps() {
             p.grad = grads[t];
             adam.step();
             reference_adam_step(ref_data, grads[t], ref, 1e-2f, 0.9f, 0.999f, 1e-8f, 0.1f, false);
-            check(adam.step_count() == t + 1, "Adam coupled step_count mismatch");
-            check(p.data.isApprox(ref_data, 1e-5f),
+            AI_CHECK_MSG(adam.step_count() == t + 1, "Adam coupled step_count mismatch");
+            AI_CHECK_MSG(p.data.isApprox(ref_data, 1e-5f),
                   "Adam coupled L2 step must match double reference");
         }
     }
@@ -372,9 +370,9 @@ void test_adam_exact_steps() {
         ai::Adam adam({&p}, 0.1f, 0.0f, 0.0f, 1.0f, 0.0f);
         adam.step();
         // m_hat = g, v_hat = g^2 -> delta = 0.1 * g / (|g| + 1) = [0.1 * 3/4, -0.1 * 4/5]
-        check(approx_equal(p.data(0, 0), 1.0f - 0.075f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p.data(0, 0), 1.0f - 0.075f, 1e-6f, 0.0f),
               "Adam beta1=beta2=0 col 0 mismatch");
-        check(approx_equal(p.data(0, 1), -2.0f + 0.08f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p.data(0, 1), -2.0f + 0.08f, 1e-6f, 0.0f),
               "Adam beta1=beta2=0 col 1 mismatch");
     }
 
@@ -391,8 +389,8 @@ void test_adam_exact_steps() {
         for (int t = 0; t < 3; ++t) {
             adam.step();
             reference_adam_step(ref_data, p.grad, ref, 0.1f, kBeta1, kBeta2, 1e-8f, 0.0f, false);
-            check(std::isfinite(p.data(0, 0)), "high-beta Adam output must be finite");
-            check(approx_equal(p.data(0, 0), ref_data(0, 0), 1e-5f, 1e-5f),
+            AI_CHECK_MSG(std::isfinite(p.data(0, 0)), "high-beta Adam output must be finite");
+            AI_CHECK_MSG(approx_equal(p.data(0, 0), ref_data(0, 0), 1e-5f, 1e-5f),
                   "high-beta Adam must match double reference without cancellation");
         }
     }
@@ -415,28 +413,28 @@ void test_adamw_exact_steps_and_divergence_from_adam() {
         ai::Adam adam({&p_adam}, kLr, 0.9f, 0.999f, 1e-8f, kWd);
         ai::AdamW adamw({&p_adamw}, kLr, 0.9f, 0.999f, 1e-8f, kWd);
 
-        check(adamw.step_count() == 0, "AdamW initial step_count must be 0");
-        check(approx_equal(adamw.beta1(), 0.9f, 0.0f, 0.0f), "AdamW beta1 getter mismatch");
-        check(approx_equal(adamw.beta2(), 0.999f, 0.0f, 0.0f), "AdamW beta2 getter mismatch");
-        check(approx_equal(adamw.eps(), 1e-8f, 0.0f, 0.0f), "AdamW eps getter mismatch");
-        check(approx_equal(adamw.weight_decay(), kWd, 0.0f, 0.0f), "AdamW weight_decay getter mismatch");
+        AI_CHECK_MSG(adamw.step_count() == 0, "AdamW initial step_count must be 0");
+        AI_CHECK_MSG(approx_equal(adamw.beta1(), 0.9f, 0.0f, 0.0f), "AdamW beta1 getter mismatch");
+        AI_CHECK_MSG(approx_equal(adamw.beta2(), 0.999f, 0.0f, 0.0f), "AdamW beta2 getter mismatch");
+        AI_CHECK_MSG(approx_equal(adamw.eps(), 1e-8f, 0.0f, 0.0f), "AdamW eps getter mismatch");
+        AI_CHECK_MSG(approx_equal(adamw.weight_decay(), kWd, 0.0f, 0.0f), "AdamW weight_decay getter mismatch");
 
         const float factor = 1.0f - kLr * kWd;  // 0.95f
         for (std::size_t t = 1; t <= 3; ++t) {
             adam.step();
             adamw.step();
-            check(adamw.step_count() == t, "AdamW step_count mismatch");
+            AI_CHECK_MSG(adamw.step_count() == t, "AdamW step_count mismatch");
 
             const float pow_f = std::pow(factor, static_cast<float>(t));
-            check(approx_equal(p_adamw.data(0, 0), 2.0f * pow_f, 1e-6f, 0.0f),
+            AI_CHECK_MSG(approx_equal(p_adamw.data(0, 0), 2.0f * pow_f, 1e-6f, 0.0f),
                   "AdamW zero-grad decay col 0 mismatch");
-            check(approx_equal(p_adamw.data(0, 1), -4.0f * pow_f, 1e-6f, 0.0f),
+            AI_CHECK_MSG(approx_equal(p_adamw.data(0, 1), -4.0f * pow_f, 1e-6f, 0.0f),
                   "AdamW zero-grad decay col 1 mismatch");
         }
 
         // After 1st step on [2, -4]: AdamW gives [1.9, -3.8], while Adam takes ~0.1 adaptive step.
         // After 3 steps they must remain distinctly different.
-        check(!p_adam.data.isApprox(p_adamw.data, 1e-3f),
+        AI_CHECK_MSG(!p_adam.data.isApprox(p_adamw.data, 1e-3f),
               "Adam and AdamW must diverge with zero gradients and positive weight decay");
     }
 
@@ -479,11 +477,11 @@ void test_adamw_exact_steps_and_divergence_from_adam() {
             reference_adam_step(ref_adamw_data, grads[t], ref_adamw_state,
                                 kLr, kBeta1, kBeta2, kEps, kWd, true);
 
-            check(p_adam.data.isApprox(ref_adam_data, 1e-5f),
+            AI_CHECK_MSG(p_adam.data.isApprox(ref_adam_data, 1e-5f),
                   "Adam non-zero grad exact step mismatch");
-            check(p_adamw.data.isApprox(ref_adamw_data, 1e-5f),
+            AI_CHECK_MSG(p_adamw.data.isApprox(ref_adamw_data, 1e-5f),
                   "AdamW non-zero grad exact step mismatch");
-            check(!p_adam.data.isApprox(p_adamw.data, 1e-3f),
+            AI_CHECK_MSG(!p_adam.data.isApprox(p_adamw.data, 1e-3f),
                   "Adam and AdamW must diverge with non-zero gradients and weight decay");
         }
     }
@@ -498,25 +496,25 @@ void test_gradient_accumulation_and_zero_grad_state_preservation() {
 
         p.accumulate_grad(Eigen::MatrixXf::Constant(1, 1, 1.0f));
         p.accumulate_grad(Eigen::MatrixXf::Constant(1, 1, 3.0f));
-        check(approx_equal(p.grad(0, 0), 4.0f, 0.0f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p.grad(0, 0), 4.0f, 0.0f, 0.0f),
               "accumulated gradient mismatch before step");
 
         // Step 1 uses accumulated grad = 4.0: v_1 = 4.0, data = 5.0 - 0.5 * 4.0 = 3.0
         sgd.step();
-        check(approx_equal(p.data(0, 0), 3.0f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p.data(0, 0), 3.0f, 1e-6f, 0.0f),
               "SGD accumulated step mismatch");
-        check(approx_equal(p.grad(0, 0), 4.0f, 0.0f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p.grad(0, 0), 4.0f, 0.0f, 0.0f),
               "SGD step must not reset p.grad");
 
         // zero_grad resets p.grad to 0, preserving v_1 = 4.0.
         sgd.zero_grad();
-        check(approx_equal(p.grad(0, 0), 0.0f, 0.0f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p.grad(0, 0), 0.0f, 0.0f, 0.0f),
               "SGD zero_grad must clear p.grad");
 
         // Step 2 with grad == 0 still moves via preserved velocity:
         // v_2 = 0.5 * 4.0 + 0 = 2.0, data = 3.0 - 0.5 * 2.0 = 2.0
         sgd.step();
-        check(approx_equal(p.data(0, 0), 2.0f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p.data(0, 0), 2.0f, 1e-6f, 0.0f),
               "SGD zero_grad must preserve velocity state");
     }
 
@@ -534,34 +532,34 @@ void test_gradient_accumulation_and_zero_grad_state_preservation() {
 
         adam.step();
         adamw.step();
-        check(approx_equal(p_adam.grad(0, 0), 2.0f, 0.0f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p_adam.grad(0, 0), 2.0f, 0.0f, 0.0f),
               "Adam step must not reset grad");
-        check(approx_equal(p_adamw.grad(0, 0), 2.0f, 0.0f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p_adamw.grad(0, 0), 2.0f, 0.0f, 0.0f),
               "AdamW step must not reset grad");
 
         const float after_step1 = 5.0f - (1.0f / 3.0f);
-        check(approx_equal(p_adam.data(0, 0), after_step1, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p_adam.data(0, 0), after_step1, 1e-6f, 0.0f),
               "Adam step 1 after accumulation mismatch");
-        check(approx_equal(p_adamw.data(0, 0), after_step1, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p_adamw.data(0, 0), after_step1, 1e-6f, 0.0f),
               "AdamW step 1 after accumulation mismatch");
 
         adam.zero_grad();
         adamw.zero_grad();
-        check(p_adam.grad.isZero(0.0f) && p_adamw.grad.isZero(0.0f),
+        AI_CHECK_MSG(p_adam.grad.isZero(0.0f) && p_adamw.grad.isZero(0.0f),
               "zero_grad must clear grad");
-        check(adam.step_count() == 1 && adamw.step_count() == 1,
+        AI_CHECK_MSG(adam.step_count() == 1 && adamw.step_count() == 1,
               "zero_grad must preserve step_count");
 
         // Step 2 with grad == 0 uses preserved m_1 = 1.0, v_1 = 2.0, step_count = 2:
         // m_2 = 0.5, v_2 = 1.0, bc = 0.75 -> m_hat = 2/3, v_hat = 4/3
         adam.step();
         adamw.step();
-        check(adam.step_count() == 2 && adamw.step_count() == 2,
+        AI_CHECK_MSG(adam.step_count() == 2 && adamw.step_count() == 2,
               "step_count must increment from preserved count");
         const float expected_delta = 0.5f * ((2.0f / 3.0f) / (std::sqrt(4.0f / 3.0f) + 1.0f));
-        check(approx_equal(p_adam.data(0, 0), after_step1 - expected_delta, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p_adam.data(0, 0), after_step1 - expected_delta, 1e-6f, 0.0f),
               "Adam step 2 after zero_grad must use preserved moments");
-        check(approx_equal(p_adamw.data(0, 0), after_step1 - expected_delta, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p_adamw.data(0, 0), after_step1 - expected_delta, 1e-6f, 0.0f),
               "AdamW step 2 after zero_grad must use preserved moments");
     }
 
@@ -590,20 +588,20 @@ void test_gradient_accumulation_and_zero_grad_state_preservation() {
         (void)mse.forward(net.forward(x2), y2);
         (void)net.backward(mse.backward());
         const Eigen::MatrixXf grad_accumulated = net.parameters()[0]->grad;
-        check(!grad_accumulated.isApprox(grad_after_first, 1e-6f),
+        AI_CHECK_MSG(!grad_accumulated.isApprox(grad_after_first, 1e-6f),
               "second backward() before step() must accumulate gradients");
 
         adam.step();
-        check(net.parameters()[0]->grad.isApprox(grad_accumulated, 0.0f),
+        AI_CHECK_MSG(net.parameters()[0]->grad.isApprox(grad_accumulated, 0.0f),
               "Optimizer::step() on Sequential parameters must not clear gradients");
-        check(adam.step_count() == 1, "Adam step_count must be 1 after accumulated step");
+        AI_CHECK_MSG(adam.step_count() == 1, "Adam step_count must be 1 after accumulated step");
 
         adam.zero_grad();
         for (const ai::Parameter* param : net.parameters()) {
-            check(param->grad.isZero(0.0f),
+            AI_CHECK_MSG(param->grad.isZero(0.0f),
                   "Optimizer::zero_grad() must clear all Sequential gradients");
         }
-        check(adam.step_count() == 1,
+        AI_CHECK_MSG(adam.step_count() == 1,
               "Optimizer::zero_grad() must preserve Sequential optimizer step_count");
     }
 }
@@ -616,21 +614,21 @@ void test_dynamic_set_lr_and_empty_parameter_list() {
         ai::Adam adam({&p}, 0.5f, 0.5f, 0.5f, 1.0f, 0.0f);
 
         adam.step();
-        check(adam.step_count() == 1, "step_count must be 1 before set_lr");
+        AI_CHECK_MSG(adam.step_count() == 1, "step_count must be 1 before set_lr");
         const float after_s1 = p.data(0, 0);
 
         adam.set_lr(0.0f);
-        check(approx_equal(adam.lr(), 0.0f, 0.0f, 0.0f), "set_lr(0.0f) mismatch");
+        AI_CHECK_MSG(approx_equal(adam.lr(), 0.0f, 0.0f, 0.0f), "set_lr(0.0f) mismatch");
         adam.step();
-        check(adam.step_count() == 2, "step_count must advance even with lr == 0");
-        check(approx_equal(p.data(0, 0), after_s1, 0.0f, 0.0f),
+        AI_CHECK_MSG(adam.step_count() == 2, "step_count must advance even with lr == 0");
+        AI_CHECK_MSG(approx_equal(p.data(0, 0), after_s1, 0.0f, 0.0f),
               "step() with lr == 0 must not change parameter data");
 
         adam.set_lr(0.25f);
-        check(approx_equal(adam.lr(), 0.25f, 0.0f, 0.0f), "set_lr(0.25f) mismatch");
+        AI_CHECK_MSG(approx_equal(adam.lr(), 0.25f, 0.0f, 0.0f), "set_lr(0.25f) mismatch");
         adam.step();
-        check(adam.step_count() == 3, "step_count must be 3 after resuming lr");
-        check(p.data(0, 0) < after_s1, "resuming positive lr must update parameter");
+        AI_CHECK_MSG(adam.step_count() == 3, "step_count must be 3 after resuming lr");
+        AI_CHECK_MSG(p.data(0, 0) < after_s1, "resuming positive lr must update parameter");
 
         // Invalid set_lr must throw and preserve previous lr
         const float nan_f = std::numeric_limits<float>::quiet_NaN();
@@ -647,14 +645,14 @@ void test_dynamic_set_lr_and_empty_parameter_list() {
         expect_throws<std::invalid_argument>(
             [&]() { adam.set_lr(-inf_f); },
             "set_lr with -Inf must throw std::invalid_argument");
-        check(approx_equal(adam.lr(), 0.25f, 0.0f, 0.0f),
+        AI_CHECK_MSG(approx_equal(adam.lr(), 0.25f, 0.0f, 0.0f),
               "failed set_lr must preserve previous learning rate");
     }
 
     // Empty parameter list ({}) safe no-op across all optimizers
     {
         ai::ReLU parameterless;
-        check(parameterless.parameters().empty(), "ReLU must have empty parameters()");
+        AI_CHECK_MSG(parameterless.parameters().empty(), "ReLU must have empty parameters()");
 
         ai::SGD sgd_plain(parameterless.parameters(), 0.1f);
         ai::SGD sgd_nesterov({}, 0.1f, 0.9f, 1e-4f, true);
@@ -662,17 +660,17 @@ void test_dynamic_set_lr_and_empty_parameter_list() {
         ai::AdamW adamw({}, 1e-3f, 0.9f, 0.999f, 1e-8f, 0.01f);
 
         for (ai::Optimizer* opt : std::vector<ai::Optimizer*>{&sgd_plain, &sgd_nesterov, &adam, &adamw}) {
-            check(opt->parameters().empty(), "empty optimizer parameters() must be empty");
+            AI_CHECK_MSG(opt->parameters().empty(), "empty optimizer parameters() must be empty");
             opt->zero_grad();
             opt->step();
             opt->set_lr(0.05f);
-            check(approx_equal(opt->lr(), 0.05f, 1e-7f, 0.0f),
+            AI_CHECK_MSG(approx_equal(opt->lr(), 0.05f, 1e-7f, 0.0f),
                   "set_lr on empty optimizer must still work");
             expect_throws<std::invalid_argument>(
                 [&]() { opt->set_lr(-1.0f); },
                 "invalid set_lr on empty optimizer must throw std::invalid_argument");
         }
-        check(adam.step_count() == 0 && adamw.step_count() == 0,
+        AI_CHECK_MSG(adam.step_count() == 0 && adamw.step_count() == 0,
               "step() on empty parameter list must be a true no-op preserving step_count == 0");
     }
 }
@@ -811,11 +809,11 @@ void verify_atomic_step_corruption(FactoryFn&& make_opt,
     expect_throws<std::logic_error>(
         [&]() { opt->step(); },
         label);
-    check(p0.data.isApprox(p0_snapshot, 0.0f),
+    AI_CHECK_MSG(p0.data.isApprox(p0_snapshot, 0.0f),
           "corrupted p1.grad must not mutate p0.data atomically");
-    check(p1.data.isApprox(p1_snapshot, 0.0f),
+    AI_CHECK_MSG(p1.data.isApprox(p1_snapshot, 0.0f),
           "corrupted p1.grad must not mutate p1.data atomically");
-    check(get_step_count(*opt) == step_snapshot,
+    AI_CHECK_MSG(get_step_count(*opt) == step_snapshot,
           "corrupted p1.grad must not advance step_count");
 
     // Case 2: empty p1 externally
@@ -824,9 +822,9 @@ void verify_atomic_step_corruption(FactoryFn&& make_opt,
     expect_throws<std::logic_error>(
         [&]() { opt->step(); },
         label);
-    check(p0.data.isApprox(p0_snapshot, 0.0f),
+    AI_CHECK_MSG(p0.data.isApprox(p0_snapshot, 0.0f),
           "emptied p1 must not mutate p0.data atomically");
-    check(get_step_count(*opt) == step_snapshot,
+    AI_CHECK_MSG(get_step_count(*opt) == step_snapshot,
           "emptied p1 must not advance step_count");
 
     // Case 3: resize both p1.data and p1.grad externally to mismatch original buffer shape
@@ -836,9 +834,9 @@ void verify_atomic_step_corruption(FactoryFn&& make_opt,
         expect_throws<std::logic_error>(
             [&]() { opt->step(); },
             label);
-        check(p0.data.isApprox(p0_snapshot, 0.0f),
+        AI_CHECK_MSG(p0.data.isApprox(p0_snapshot, 0.0f),
               "resized p1 must not mutate p0.data atomically");
-        check(get_step_count(*opt) == step_snapshot,
+        AI_CHECK_MSG(get_step_count(*opt) == step_snapshot,
               "resized p1 must not advance step_count");
     }
 }
@@ -901,7 +899,7 @@ void test_atomic_runtime_corruption_errors() {
         p1.grad = Eigen::MatrixXf::Zero(1, 1);
         p0.grad = Eigen::MatrixXf::Zero(1, 1);
         sgd.step();
-        check(approx_equal(p0.data(0, 0), -1.0f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p0.data(0, 0), -1.0f, 1e-6f, 0.0f),
               "failed step() must not mutate internal velocity buffers");
     }
 
@@ -918,14 +916,14 @@ void test_atomic_runtime_corruption_errors() {
         expect_throws<std::logic_error>(
             [&]() { adam.step(); },
             "expected std::logic_error on corrupted p1.grad in Adam");
-        check(adam.step_count() == 1, "failed Adam step() must preserve step_count");
+        AI_CHECK_MSG(adam.step_count() == 1, "failed Adam step() must preserve step_count");
 
         p1.grad = Eigen::MatrixXf::Zero(1, 1);
         p0.grad = Eigen::MatrixXf::Zero(1, 1);
         adam.step();
-        check(adam.step_count() == 2, "recovered Adam step() must advance to step_count 2");
+        AI_CHECK_MSG(adam.step_count() == 2, "recovered Adam step() must advance to step_count 2");
         const float expected_delta = 0.5f * ((2.0f / 3.0f) / (std::sqrt(4.0f / 3.0f) + 1.0f));
-        check(approx_equal(p0.data(0, 0), (5.0f - 1.0f / 3.0f) - expected_delta, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(p0.data(0, 0), (5.0f - 1.0f / 3.0f) - expected_delta, 1e-6f, 0.0f),
               "failed Adam step() must not mutate internal moment buffers");
     }
 }
@@ -960,9 +958,9 @@ void verify_quadratic_minimization(OptimizerFactory&& make_opt,
         check_all_finite(param.data, label);
     }
     const float final_loss = eval_loss();
-    check(std::isfinite(final_loss), label);
-    check(final_loss < initial_loss * 1e-3f && final_loss < max_final_loss, label);
-    check(param.data.isApprox(target, 5e-2f), label);
+    AI_CHECK_MSG(std::isfinite(final_loss), label);
+    AI_CHECK_MSG(final_loss < initial_loss * 1e-3f && final_loss < max_final_loss, label);
+    AI_CHECK_MSG(param.data.isApprox(target, 5e-2f), label);
 }
 
 void test_quadratic_minimization_integration() {
@@ -1015,21 +1013,21 @@ void verify_sequential_ce_training(OptimizerFactory&& make_opt,
     targets << 0, 0, 1, 1, 2, 2;
 
     const float initial_loss = ce.forward(net.forward(x), targets);
-    check(std::isfinite(initial_loss), label);
+    AI_CHECK_MSG(std::isfinite(initial_loss), label);
 
     float last_loss = initial_loss;
     for (int step = 0; step < steps; ++step) {
         opt->zero_grad();
         const float loss = ce.forward(net.forward(x), targets);
-        check(std::isfinite(loss), label);
+        AI_CHECK_MSG(std::isfinite(loss), label);
         (void)net.backward(ce.backward());
         opt->step();
         last_loss = loss;
     }
 
     const float final_loss = ce.forward(net.forward(x), targets);
-    check(std::isfinite(final_loss), label);
-    check(final_loss < initial_loss * 0.25f && final_loss <= last_loss + 1e-3f, label);
+    AI_CHECK_MSG(std::isfinite(final_loss), label);
+    AI_CHECK_MSG(final_loss < initial_loss * 0.25f && final_loss <= last_loss + 1e-3f, label);
     for (const ai::Parameter* param : net.parameters()) {
         check_all_finite(param->data, label);
         check_all_finite(param->grad, label);

@@ -1,4 +1,5 @@
 #include "ai/activations.hpp"
+#include "test_utils.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -38,13 +39,6 @@ static_assert(check_activation_traits<ai::ELU>());
 static_assert(check_activation_traits<ai::SiLU>());
 static_assert(check_activation_traits<ai::GELU>());
 
-void check(bool condition, const char* message) {
-    if (!condition) {
-        std::cerr << "Test assertion failed: " << message << '\n';
-        std::abort();
-    }
-}
-
 template <typename ExceptionType, typename Fn>
 void expect_throws(Fn&& fn, const char* message) {
     bool threw = false;
@@ -53,7 +47,7 @@ void expect_throws(Fn&& fn, const char* message) {
     } catch (const ExceptionType&) {
         threw = true;
     }
-    check(threw, message);
+    AI_CHECK_MSG(threw, message);
 }
 
 bool approx_equal(float a, float b, float abs_tol, float rel_tol) {
@@ -69,9 +63,9 @@ float weighted_loss(const Eigen::MatrixXf& output, const Eigen::MatrixXf& weight
 template <typename ActivationT>
 void check_polymorphism_and_stateless_params(const char* name) {
     std::unique_ptr<ai::Module> mod = std::make_unique<ActivationT>();
-    check(mod->parameters().empty(), name);
+    AI_CHECK_MSG(mod->parameters().empty(), name);
     mod->zero_grad();
-    check(mod->is_training(), "Module should default to training mode");
+    AI_CHECK_MSG(mod->is_training(), "Module should default to training mode");
 }
 
 void test_polymorphism_and_parameters() {
@@ -90,13 +84,13 @@ void test_constructors_and_getters() {
     const float inf = std::numeric_limits<float>::infinity();
 
     ai::LeakyReLU leaky_default;
-    check(approx_equal(leaky_default.negative_slope(), 0.01f, 1e-7f, 0.0f),
+    AI_CHECK_MSG(approx_equal(leaky_default.negative_slope(), 0.01f, 1e-7f, 0.0f),
           "LeakyReLU default negative_slope must be 0.01f");
     ai::LeakyReLU leaky_zero(0.0f);
-    check(approx_equal(leaky_zero.negative_slope(), 0.0f, 1e-7f, 0.0f),
+    AI_CHECK_MSG(approx_equal(leaky_zero.negative_slope(), 0.0f, 1e-7f, 0.0f),
           "LeakyReLU negative_slope == 0.0f must be accepted");
     ai::LeakyReLU leaky_custom(0.2f);
-    check(approx_equal(leaky_custom.negative_slope(), 0.2f, 1e-7f, 0.0f),
+    AI_CHECK_MSG(approx_equal(leaky_custom.negative_slope(), 0.2f, 1e-7f, 0.0f),
           "LeakyReLU custom negative_slope mismatch");
 
     expect_throws<std::invalid_argument>(
@@ -113,10 +107,10 @@ void test_constructors_and_getters() {
         "LeakyReLU -Inf negative_slope must throw std::invalid_argument");
 
     ai::ELU elu_default;
-    check(approx_equal(elu_default.alpha(), 1.0f, 1e-7f, 0.0f),
+    AI_CHECK_MSG(approx_equal(elu_default.alpha(), 1.0f, 1e-7f, 0.0f),
           "ELU default alpha must be 1.0f");
     ai::ELU elu_custom(1.5f);
-    check(approx_equal(elu_custom.alpha(), 1.5f, 1e-7f, 0.0f),
+    AI_CHECK_MSG(approx_equal(elu_custom.alpha(), 1.5f, 1e-7f, 0.0f),
           "ELU custom alpha mismatch");
 
     expect_throws<std::invalid_argument>(
@@ -136,10 +130,10 @@ void test_constructors_and_getters() {
         "ELU -Inf alpha must throw std::invalid_argument");
 
     ai::GELU gelu_default;
-    check(gelu_default.approximation() == ai::GeluApproximation::Exact,
+    AI_CHECK_MSG(gelu_default.approximation() == ai::GeluApproximation::Exact,
           "GELU default approximation must be Exact");
     ai::GELU gelu_tanh(ai::GeluApproximation::Tanh);
-    check(gelu_tanh.approximation() == ai::GeluApproximation::Tanh,
+    AI_CHECK_MSG(gelu_tanh.approximation() == ai::GeluApproximation::Tanh,
           "GELU Tanh approximation getter mismatch");
     expect_throws<std::invalid_argument>(
         []() { ai::GELU(static_cast<ai::GeluApproximation>(99)); },
@@ -155,7 +149,7 @@ void test_relu_exact_values() {
     expected_y_single << 0.0f, 0.0f, 3.5f;
 
     const Eigen::MatrixXf y_single = relu.forward(x_single);
-    check(y_single.isApprox(expected_y_single, 1e-6f),
+    AI_CHECK_MSG(y_single.isApprox(expected_y_single, 1e-6f),
           "ReLU single-sample forward mismatch");
 
     Eigen::MatrixXf dy_single(1, 3);
@@ -164,7 +158,7 @@ void test_relu_exact_values() {
     expected_dx_single << 0.0f, 0.0f, -1.5f;
 
     const Eigen::MatrixXf dx_single = relu.backward(dy_single);
-    check(dx_single.isApprox(expected_dx_single, 1e-6f),
+    AI_CHECK_MSG(dx_single.isApprox(expected_dx_single, 1e-6f),
           "ReLU single-sample backward mismatch");
 
     Eigen::MatrixXf x_batch(2, 2);
@@ -175,7 +169,7 @@ void test_relu_exact_values() {
                         0.5f, 0.0f;
 
     const Eigen::MatrixXf y_batch = relu.forward(x_batch);
-    check(y_batch.isApprox(expected_y_batch, 1e-6f),
+    AI_CHECK_MSG(y_batch.isApprox(expected_y_batch, 1e-6f),
           "ReLU multi-sample forward mismatch");
 
     Eigen::MatrixXf dy_batch(2, 2);
@@ -186,7 +180,7 @@ void test_relu_exact_values() {
                          1.5f,  0.0f;
 
     const Eigen::MatrixXf dx_batch = relu.backward(dy_batch);
-    check(dx_batch.isApprox(expected_dx_batch, 1e-6f),
+    AI_CHECK_MSG(dx_batch.isApprox(expected_dx_batch, 1e-6f),
           "ReLU multi-sample backward mismatch");
 }
 
@@ -201,7 +195,7 @@ void test_sigmoid_exact_values_and_stability() {
     }
 
     const Eigen::MatrixXf y_single = sigmoid.forward(x_single);
-    check(y_single.isApprox(expected_y_single, 1e-6f),
+    AI_CHECK_MSG(y_single.isApprox(expected_y_single, 1e-6f),
           "Sigmoid single-sample forward mismatch");
 
     Eigen::MatrixXf dy_single(1, 3);
@@ -213,7 +207,7 @@ void test_sigmoid_exact_values_and_stability() {
     }
 
     const Eigen::MatrixXf dx_single = sigmoid.backward(dy_single);
-    check(dx_single.isApprox(expected_dx_single, 1e-6f),
+    AI_CHECK_MSG(dx_single.isApprox(expected_dx_single, 1e-6f),
           "Sigmoid single-sample backward mismatch");
 
     Eigen::MatrixXf x_batch(2, 2);
@@ -227,7 +221,7 @@ void test_sigmoid_exact_values_and_stability() {
     }
 
     const Eigen::MatrixXf y_batch = sigmoid.forward(x_batch);
-    check(y_batch.isApprox(expected_y_batch, 1e-6f),
+    AI_CHECK_MSG(y_batch.isApprox(expected_y_batch, 1e-6f),
           "Sigmoid multi-sample forward mismatch");
 
     Eigen::MatrixXf dy_batch(2, 2);
@@ -242,7 +236,7 @@ void test_sigmoid_exact_values_and_stability() {
     }
 
     const Eigen::MatrixXf dx_batch = sigmoid.backward(dy_batch);
-    check(dx_batch.isApprox(expected_dx_batch, 1e-6f),
+    AI_CHECK_MSG(dx_batch.isApprox(expected_dx_batch, 1e-6f),
           "Sigmoid multi-sample backward mismatch");
 
     Eigen::MatrixXf x_extreme(2, 3);
@@ -252,30 +246,30 @@ void test_sigmoid_exact_values_and_stability() {
     for (Eigen::Index r = 0; r < y_extreme.rows(); ++r) {
         for (Eigen::Index c = 0; c < y_extreme.cols(); ++c) {
             const float v = y_extreme(r, c);
-            check(std::isfinite(v), "Sigmoid extreme forward output must be finite");
-            check(v >= 0.0f && v <= 1.0f, "Sigmoid output must stay in [0, 1]");
+            AI_CHECK_MSG(std::isfinite(v), "Sigmoid extreme forward output must be finite");
+            AI_CHECK_MSG(v >= 0.0f && v <= 1.0f, "Sigmoid output must stay in [0, 1]");
         }
     }
-    check(approx_equal(y_extreme(0, 0), 0.0f, 1e-7f, 0.0f),
+    AI_CHECK_MSG(approx_equal(y_extreme(0, 0), 0.0f, 1e-7f, 0.0f),
           "Sigmoid(-1000) must be 0");
-    check(approx_equal(y_extreme(0, 1), 0.5f, 1e-6f, 0.0f),
+    AI_CHECK_MSG(approx_equal(y_extreme(0, 1), 0.5f, 1e-6f, 0.0f),
           "Sigmoid(0) must be 0.5");
-    check(approx_equal(y_extreme(0, 2), 1.0f, 1e-7f, 0.0f),
+    AI_CHECK_MSG(approx_equal(y_extreme(0, 2), 1.0f, 1e-7f, 0.0f),
           "Sigmoid(+1000) must be 1");
 
     const Eigen::MatrixXf dy_extreme = Eigen::MatrixXf::Ones(2, 3);
     const Eigen::MatrixXf dx_extreme = sigmoid.backward(dy_extreme);
     for (Eigen::Index r = 0; r < dx_extreme.rows(); ++r) {
         for (Eigen::Index c = 0; c < dx_extreme.cols(); ++c) {
-            check(std::isfinite(dx_extreme(r, c)),
+            AI_CHECK_MSG(std::isfinite(dx_extreme(r, c)),
                   "Sigmoid extreme backward output must be finite");
         }
     }
-    check(approx_equal(dx_extreme(0, 0), 0.0f, 1e-7f, 0.0f),
+    AI_CHECK_MSG(approx_equal(dx_extreme(0, 0), 0.0f, 1e-7f, 0.0f),
           "Sigmoid backward at -1000 must be 0");
-    check(approx_equal(dx_extreme(0, 1), 0.25f, 1e-6f, 0.0f),
+    AI_CHECK_MSG(approx_equal(dx_extreme(0, 1), 0.25f, 1e-6f, 0.0f),
           "Sigmoid backward at 0 must be 0.25");
-    check(approx_equal(dx_extreme(0, 2), 0.0f, 1e-7f, 0.0f),
+    AI_CHECK_MSG(approx_equal(dx_extreme(0, 2), 0.0f, 1e-7f, 0.0f),
           "Sigmoid backward at +1000 must be 0");
 }
 
@@ -290,7 +284,7 @@ void test_tanh_exact_values() {
     }
 
     const Eigen::MatrixXf y_single = tanh_act.forward(x_single);
-    check(y_single.isApprox(expected_y_single, 1e-6f),
+    AI_CHECK_MSG(y_single.isApprox(expected_y_single, 1e-6f),
           "Tanh single-sample forward mismatch");
 
     Eigen::MatrixXf dy_single(1, 3);
@@ -302,7 +296,7 @@ void test_tanh_exact_values() {
     }
 
     const Eigen::MatrixXf dx_single = tanh_act.backward(dy_single);
-    check(dx_single.isApprox(expected_dx_single, 1e-6f),
+    AI_CHECK_MSG(dx_single.isApprox(expected_dx_single, 1e-6f),
           "Tanh single-sample backward mismatch");
 
     Eigen::MatrixXf x_batch(2, 2);
@@ -316,7 +310,7 @@ void test_tanh_exact_values() {
     }
 
     const Eigen::MatrixXf y_batch = tanh_act.forward(x_batch);
-    check(y_batch.isApprox(expected_y_batch, 1e-6f),
+    AI_CHECK_MSG(y_batch.isApprox(expected_y_batch, 1e-6f),
           "Tanh multi-sample forward mismatch");
 
     Eigen::MatrixXf dy_batch(2, 2);
@@ -331,7 +325,7 @@ void test_tanh_exact_values() {
     }
 
     const Eigen::MatrixXf dx_batch = tanh_act.backward(dy_batch);
-    check(dx_batch.isApprox(expected_dx_batch, 1e-6f),
+    AI_CHECK_MSG(dx_batch.isApprox(expected_dx_batch, 1e-6f),
           "Tanh multi-sample backward mismatch");
 }
 
@@ -341,27 +335,27 @@ void test_identity_exact_values() {
     Eigen::MatrixXf x_single(1, 3);
     x_single << -3.25f, 0.0f, 7.5f;
     const Eigen::MatrixXf y_single = identity.forward(x_single);
-    check(y_single.isApprox(x_single, 0.0f),
+    AI_CHECK_MSG(y_single.isApprox(x_single, 0.0f),
           "Identity single-sample forward mismatch");
 
     Eigen::MatrixXf dy_single(1, 3);
     dy_single << 1.5f, -2.25f, 0.5f;
     const Eigen::MatrixXf dx_single = identity.backward(dy_single);
-    check(dx_single.isApprox(dy_single, 0.0f),
+    AI_CHECK_MSG(dx_single.isApprox(dy_single, 0.0f),
           "Identity single-sample backward mismatch");
 
     Eigen::MatrixXf x_batch(2, 2);
     x_batch << 1.0f, -2.0f,
                3.0f, -4.0f;
     const Eigen::MatrixXf y_batch = identity.forward(x_batch);
-    check(y_batch.isApprox(x_batch, 0.0f),
+    AI_CHECK_MSG(y_batch.isApprox(x_batch, 0.0f),
           "Identity multi-sample forward mismatch");
 
     Eigen::MatrixXf dy_batch(2, 2);
     dy_batch << 0.5f, 1.5f,
                -2.5f, 3.5f;
     const Eigen::MatrixXf dx_batch = identity.backward(dy_batch);
-    check(dx_batch.isApprox(dy_batch, 0.0f),
+    AI_CHECK_MSG(dx_batch.isApprox(dy_batch, 0.0f),
           "Identity multi-sample backward mismatch");
 }
 
@@ -372,14 +366,14 @@ void test_leaky_relu_exact_values() {
     x_single << -2.5f, 0.0f, 3.0f;
     Eigen::MatrixXf expected_y_single(1, 3);
     expected_y_single << -0.5f, 0.0f, 3.0f;
-    check(leaky.forward(x_single).isApprox(expected_y_single, 1e-6f),
+    AI_CHECK_MSG(leaky.forward(x_single).isApprox(expected_y_single, 1e-6f),
           "LeakyReLU single-sample forward mismatch");
 
     Eigen::MatrixXf dy_single(1, 3);
     dy_single << 4.0f, 5.0f, -1.5f;
     Eigen::MatrixXf expected_dx_single(1, 3);
     expected_dx_single << 0.8f, 1.0f, -1.5f;
-    check(leaky.backward(dy_single).isApprox(expected_dx_single, 1e-6f),
+    AI_CHECK_MSG(leaky.backward(dy_single).isApprox(expected_dx_single, 1e-6f),
           "LeakyReLU single-sample backward mismatch");
 
     Eigen::MatrixXf x_batch(2, 2);
@@ -388,7 +382,7 @@ void test_leaky_relu_exact_values() {
     Eigen::MatrixXf expected_y_batch(2, 2);
     expected_y_batch << -0.2f, 2.0f,
                          0.5f, -0.6f;
-    check(leaky.forward(x_batch).isApprox(expected_y_batch, 1e-6f),
+    AI_CHECK_MSG(leaky.forward(x_batch).isApprox(expected_y_batch, 1e-6f),
           "LeakyReLU multi-sample forward mismatch");
 
     Eigen::MatrixXf dy_batch(2, 2);
@@ -397,7 +391,7 @@ void test_leaky_relu_exact_values() {
     Eigen::MatrixXf expected_dx_batch(2, 2);
     expected_dx_batch << 0.4f, -3.0f,
                          1.5f,  1.0f;
-    check(leaky.backward(dy_batch).isApprox(expected_dx_batch, 1e-6f),
+    AI_CHECK_MSG(leaky.backward(dy_batch).isApprox(expected_dx_batch, 1e-6f),
           "LeakyReLU multi-sample backward mismatch");
 }
 
@@ -409,14 +403,14 @@ void test_elu_exact_values_and_stability() {
     x_single << -1.0f, 0.0f, 2.0f;
     Eigen::MatrixXf expected_y_single(1, 3);
     expected_y_single << kAlpha * (std::exp(-1.0f) - 1.0f), 0.0f, 2.0f;
-    check(elu.forward(x_single).isApprox(expected_y_single, 1e-6f),
+    AI_CHECK_MSG(elu.forward(x_single).isApprox(expected_y_single, 1e-6f),
           "ELU single-sample forward mismatch");
 
     Eigen::MatrixXf dy_single(1, 3);
     dy_single << 2.0f, -3.0f, 1.5f;
     Eigen::MatrixXf expected_dx_single(1, 3);
     expected_dx_single << 2.0f * (expected_y_single(0, 0) + kAlpha), -3.0f * kAlpha, 1.5f;
-    check(elu.backward(dy_single).isApprox(expected_dx_single, 1e-6f),
+    AI_CHECK_MSG(elu.backward(dy_single).isApprox(expected_dx_single, 1e-6f),
           "ELU single-sample backward mismatch");
 
     Eigen::MatrixXf x_batch(2, 2);
@@ -425,7 +419,7 @@ void test_elu_exact_values_and_stability() {
     Eigen::MatrixXf expected_y_batch(2, 2);
     expected_y_batch << kAlpha * (std::exp(-2.0f) - 1.0f), 0.5f,
                         1.5f, kAlpha * (std::exp(-0.5f) - 1.0f);
-    check(elu.forward(x_batch).isApprox(expected_y_batch, 1e-6f),
+    AI_CHECK_MSG(elu.forward(x_batch).isApprox(expected_y_batch, 1e-6f),
           "ELU multi-sample forward mismatch");
 
     Eigen::MatrixXf dy_batch(2, 2);
@@ -434,7 +428,7 @@ void test_elu_exact_values_and_stability() {
     Eigen::MatrixXf expected_dx_batch(2, 2);
     expected_dx_batch << -1.0f * (expected_y_batch(0, 0) + kAlpha), 2.0f,
                           0.5f, -4.0f * (expected_y_batch(1, 1) + kAlpha);
-    check(elu.backward(dy_batch).isApprox(expected_dx_batch, 1e-6f),
+    AI_CHECK_MSG(elu.backward(dy_batch).isApprox(expected_dx_batch, 1e-6f),
           "ELU multi-sample backward mismatch");
 
     Eigen::MatrixXf x_extreme(2, 3);
@@ -443,27 +437,27 @@ void test_elu_exact_values_and_stability() {
     const Eigen::MatrixXf y_extreme = elu.forward(x_extreme);
     for (Eigen::Index r = 0; r < y_extreme.rows(); ++r) {
         for (Eigen::Index c = 0; c < y_extreme.cols(); ++c) {
-            check(std::isfinite(y_extreme(r, c)),
+            AI_CHECK_MSG(std::isfinite(y_extreme(r, c)),
                   "ELU extreme forward output must be finite");
         }
     }
-    check(approx_equal(y_extreme(0, 0), -kAlpha, 1e-6f, 0.0f),
+    AI_CHECK_MSG(approx_equal(y_extreme(0, 0), -kAlpha, 1e-6f, 0.0f),
           "ELU(-1000) must equal -alpha");
-    check(approx_equal(y_extreme(0, 2), 1000.0f, 1e-5f, 1e-6f),
+    AI_CHECK_MSG(approx_equal(y_extreme(0, 2), 1000.0f, 1e-5f, 1e-6f),
           "ELU(+1000) must equal 1000");
 
     const Eigen::MatrixXf dx_extreme = elu.backward(Eigen::MatrixXf::Ones(2, 3));
     for (Eigen::Index r = 0; r < dx_extreme.rows(); ++r) {
         for (Eigen::Index c = 0; c < dx_extreme.cols(); ++c) {
-            check(std::isfinite(dx_extreme(r, c)),
+            AI_CHECK_MSG(std::isfinite(dx_extreme(r, c)),
                   "ELU extreme backward output must be finite");
         }
     }
-    check(approx_equal(dx_extreme(0, 0), 0.0f, 1e-6f, 0.0f),
+    AI_CHECK_MSG(approx_equal(dx_extreme(0, 0), 0.0f, 1e-6f, 0.0f),
           "ELU backward at -1000 must be 0");
-    check(approx_equal(dx_extreme(0, 1), kAlpha, 1e-6f, 0.0f),
+    AI_CHECK_MSG(approx_equal(dx_extreme(0, 1), kAlpha, 1e-6f, 0.0f),
           "ELU backward at 0 must be alpha");
-    check(approx_equal(dx_extreme(0, 2), 1.0f, 1e-6f, 0.0f),
+    AI_CHECK_MSG(approx_equal(dx_extreme(0, 2), 1.0f, 1e-6f, 0.0f),
           "ELU backward at +1000 must be 1");
 }
 
@@ -488,9 +482,9 @@ void test_silu_exact_values_and_stability() {
         expected_dx_single(0, c) = dy_single(0, c) * (s + x * s * (1.0f - s));
     }
 
-    check(silu.forward(x_single).isApprox(expected_y_single, 1e-6f),
+    AI_CHECK_MSG(silu.forward(x_single).isApprox(expected_y_single, 1e-6f),
           "SiLU single-sample forward mismatch");
-    check(silu.backward(dy_single).isApprox(expected_dx_single, 1e-6f),
+    AI_CHECK_MSG(silu.backward(dy_single).isApprox(expected_dx_single, 1e-6f),
           "SiLU single-sample backward mismatch");
 
     Eigen::MatrixXf x_batch(2, 2);
@@ -510,9 +504,9 @@ void test_silu_exact_values_and_stability() {
         }
     }
 
-    check(silu.forward(x_batch).isApprox(expected_y_batch, 1e-6f),
+    AI_CHECK_MSG(silu.forward(x_batch).isApprox(expected_y_batch, 1e-6f),
           "SiLU multi-sample forward mismatch");
-    check(silu.backward(dy_batch).isApprox(expected_dx_batch, 1e-6f),
+    AI_CHECK_MSG(silu.backward(dy_batch).isApprox(expected_dx_batch, 1e-6f),
           "SiLU multi-sample backward mismatch");
 
     Eigen::MatrixXf x_extreme(2, 3);
@@ -521,29 +515,29 @@ void test_silu_exact_values_and_stability() {
     const Eigen::MatrixXf y_extreme = silu.forward(x_extreme);
     for (Eigen::Index r = 0; r < y_extreme.rows(); ++r) {
         for (Eigen::Index c = 0; c < y_extreme.cols(); ++c) {
-            check(std::isfinite(y_extreme(r, c)),
+            AI_CHECK_MSG(std::isfinite(y_extreme(r, c)),
                   "SiLU extreme forward output must be finite");
         }
     }
-    check(approx_equal(y_extreme(0, 0), 0.0f, 1e-7f, 0.0f),
+    AI_CHECK_MSG(approx_equal(y_extreme(0, 0), 0.0f, 1e-7f, 0.0f),
           "SiLU(-1000) must be 0");
-    check(approx_equal(y_extreme(0, 1), 0.0f, 1e-7f, 0.0f),
+    AI_CHECK_MSG(approx_equal(y_extreme(0, 1), 0.0f, 1e-7f, 0.0f),
           "SiLU(0) must be 0");
-    check(approx_equal(y_extreme(0, 2), 1000.0f, 1e-5f, 1e-6f),
+    AI_CHECK_MSG(approx_equal(y_extreme(0, 2), 1000.0f, 1e-5f, 1e-6f),
           "SiLU(+1000) must be 1000");
 
     const Eigen::MatrixXf dx_extreme = silu.backward(Eigen::MatrixXf::Ones(2, 3));
     for (Eigen::Index r = 0; r < dx_extreme.rows(); ++r) {
         for (Eigen::Index c = 0; c < dx_extreme.cols(); ++c) {
-            check(std::isfinite(dx_extreme(r, c)),
+            AI_CHECK_MSG(std::isfinite(dx_extreme(r, c)),
                   "SiLU extreme backward output must be finite");
         }
     }
-    check(approx_equal(dx_extreme(0, 0), 0.0f, 1e-7f, 0.0f),
+    AI_CHECK_MSG(approx_equal(dx_extreme(0, 0), 0.0f, 1e-7f, 0.0f),
           "SiLU backward at -1000 must be 0");
-    check(approx_equal(dx_extreme(0, 1), 0.5f, 1e-6f, 0.0f),
+    AI_CHECK_MSG(approx_equal(dx_extreme(0, 1), 0.5f, 1e-6f, 0.0f),
           "SiLU backward at 0 must be 0.5");
-    check(approx_equal(dx_extreme(0, 2), 1.0f, 1e-6f, 0.0f),
+    AI_CHECK_MSG(approx_equal(dx_extreme(0, 2), 1.0f, 1e-6f, 0.0f),
           "SiLU backward at +1000 must be 1");
 }
 
@@ -577,33 +571,33 @@ void test_gelu_exact_values_and_stability() {
             }
         }
 
-        check(gelu.forward(x_batch).isApprox(expected_y, 1e-6f),
+        AI_CHECK_MSG(gelu.forward(x_batch).isApprox(expected_y, 1e-6f),
               "GELU(Exact) forward mismatch");
-        check(gelu.backward(dy_batch).isApprox(expected_dx, 1e-6f),
+        AI_CHECK_MSG(gelu.backward(dy_batch).isApprox(expected_dx, 1e-6f),
               "GELU(Exact) backward mismatch");
 
         Eigen::MatrixXf x_extreme(1, 3);
         x_extreme << -1000.0f, 0.0f, 1000.0f;
         const Eigen::MatrixXf y_extreme = gelu.forward(x_extreme);
         for (Eigen::Index c = 0; c < 3; ++c) {
-            check(std::isfinite(y_extreme(0, c)),
+            AI_CHECK_MSG(std::isfinite(y_extreme(0, c)),
                   "GELU(Exact) extreme forward output must be finite");
         }
-        check(approx_equal(y_extreme(0, 0), 0.0f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(y_extreme(0, 0), 0.0f, 1e-6f, 0.0f),
               "GELU(Exact)(-1000) must be 0");
-        check(approx_equal(y_extreme(0, 2), 1000.0f, 1e-5f, 1e-6f),
+        AI_CHECK_MSG(approx_equal(y_extreme(0, 2), 1000.0f, 1e-5f, 1e-6f),
               "GELU(Exact)(+1000) must be 1000");
 
         const Eigen::MatrixXf dx_extreme = gelu.backward(Eigen::MatrixXf::Ones(1, 3));
         for (Eigen::Index c = 0; c < 3; ++c) {
-            check(std::isfinite(dx_extreme(0, c)),
+            AI_CHECK_MSG(std::isfinite(dx_extreme(0, c)),
                   "GELU(Exact) extreme backward output must be finite");
         }
-        check(approx_equal(dx_extreme(0, 0), 0.0f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(dx_extreme(0, 0), 0.0f, 1e-6f, 0.0f),
               "GELU(Exact) backward at -1000 must be 0");
-        check(approx_equal(dx_extreme(0, 1), 0.5f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(dx_extreme(0, 1), 0.5f, 1e-6f, 0.0f),
               "GELU(Exact) backward at 0 must be 0.5");
-        check(approx_equal(dx_extreme(0, 2), 1.0f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(dx_extreme(0, 2), 1.0f, 1e-6f, 0.0f),
               "GELU(Exact) backward at +1000 must be 1");
     }
 
@@ -633,33 +627,33 @@ void test_gelu_exact_values_and_stability() {
             }
         }
 
-        check(gelu.forward(x_batch).isApprox(expected_y, 1e-6f),
+        AI_CHECK_MSG(gelu.forward(x_batch).isApprox(expected_y, 1e-6f),
               "GELU(Tanh) forward mismatch");
-        check(gelu.backward(dy_batch).isApprox(expected_dx, 1e-6f),
+        AI_CHECK_MSG(gelu.backward(dy_batch).isApprox(expected_dx, 1e-6f),
               "GELU(Tanh) backward mismatch");
 
         Eigen::MatrixXf x_extreme(1, 3);
         x_extreme << -1000.0f, 0.0f, 1000.0f;
         const Eigen::MatrixXf y_extreme = gelu.forward(x_extreme);
         for (Eigen::Index c = 0; c < 3; ++c) {
-            check(std::isfinite(y_extreme(0, c)),
+            AI_CHECK_MSG(std::isfinite(y_extreme(0, c)),
                   "GELU(Tanh) extreme forward output must be finite");
         }
-        check(approx_equal(y_extreme(0, 0), 0.0f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(y_extreme(0, 0), 0.0f, 1e-6f, 0.0f),
               "GELU(Tanh)(-1000) must be 0");
-        check(approx_equal(y_extreme(0, 2), 1000.0f, 1e-5f, 1e-6f),
+        AI_CHECK_MSG(approx_equal(y_extreme(0, 2), 1000.0f, 1e-5f, 1e-6f),
               "GELU(Tanh)(+1000) must be 1000");
 
         const Eigen::MatrixXf dx_extreme = gelu.backward(Eigen::MatrixXf::Ones(1, 3));
         for (Eigen::Index c = 0; c < 3; ++c) {
-            check(std::isfinite(dx_extreme(0, c)),
+            AI_CHECK_MSG(std::isfinite(dx_extreme(0, c)),
                   "GELU(Tanh) extreme backward output must be finite");
         }
-        check(approx_equal(dx_extreme(0, 0), 0.0f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(dx_extreme(0, 0), 0.0f, 1e-6f, 0.0f),
               "GELU(Tanh) backward at -1000 must be 0");
-        check(approx_equal(dx_extreme(0, 1), 0.5f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(dx_extreme(0, 1), 0.5f, 1e-6f, 0.0f),
               "GELU(Tanh) backward at 0 must be 0.5");
-        check(approx_equal(dx_extreme(0, 2), 1.0f, 1e-6f, 0.0f),
+        AI_CHECK_MSG(approx_equal(dx_extreme(0, 2), 1.0f, 1e-6f, 0.0f),
               "GELU(Tanh) backward at +1000 must be 1");
     }
 }
@@ -668,21 +662,21 @@ template <typename ActivationT>
 void check_dynamic_shape_transitions(ActivationT& act) {
     const Eigen::MatrixXf x1 = Eigen::MatrixXf::Constant(1, 4, 0.5f);
     const Eigen::MatrixXf y1 = act.forward(x1);
-    check(y1.rows() == 1 && y1.cols() == 4, "Dynamic shape step 1 forward mismatch");
+    AI_CHECK_MSG(y1.rows() == 1 && y1.cols() == 4, "Dynamic shape step 1 forward mismatch");
     const Eigen::MatrixXf dx1 = act.backward(Eigen::MatrixXf::Ones(1, 4));
-    check(dx1.rows() == 1 && dx1.cols() == 4, "Dynamic shape step 1 backward mismatch");
+    AI_CHECK_MSG(dx1.rows() == 1 && dx1.cols() == 4, "Dynamic shape step 1 backward mismatch");
 
     const Eigen::MatrixXf x2 = Eigen::MatrixXf::Constant(3, 2, -0.4f);
     const Eigen::MatrixXf y2 = act.forward(x2);
-    check(y2.rows() == 3 && y2.cols() == 2, "Dynamic shape step 2 forward mismatch");
+    AI_CHECK_MSG(y2.rows() == 3 && y2.cols() == 2, "Dynamic shape step 2 forward mismatch");
     const Eigen::MatrixXf dx2 = act.backward(Eigen::MatrixXf::Ones(3, 2));
-    check(dx2.rows() == 3 && dx2.cols() == 2, "Dynamic shape step 2 backward mismatch");
+    AI_CHECK_MSG(dx2.rows() == 3 && dx2.cols() == 2, "Dynamic shape step 2 backward mismatch");
 
     const Eigen::MatrixXf x3 = Eigen::MatrixXf::Constant(2, 5, 0.8f);
     const Eigen::MatrixXf y3 = act.forward(x3);
-    check(y3.rows() == 2 && y3.cols() == 5, "Dynamic shape step 3 forward mismatch");
+    AI_CHECK_MSG(y3.rows() == 2 && y3.cols() == 5, "Dynamic shape step 3 forward mismatch");
     const Eigen::MatrixXf dx3 = act.backward(Eigen::MatrixXf::Ones(2, 5));
-    check(dx3.rows() == 2 && dx3.cols() == 5, "Dynamic shape step 3 backward mismatch");
+    AI_CHECK_MSG(dx3.rows() == 2 && dx3.cols() == 5, "Dynamic shape step 3 backward mismatch");
 }
 
 template <typename ActivationT>
@@ -717,7 +711,7 @@ void check_finite_diff_instance(ActivationT& act, const Eigen::MatrixXf& x, cons
                  0.40f,  0.20f, -0.55f, -0.10f;
 
     const Eigen::MatrixXf y = act.forward(x);
-    check(y.rows() == x.rows() && y.cols() == x.cols(),
+    AI_CHECK_MSG(y.rows() == x.rows() && y.cols() == x.cols(),
           "finite-difference forward shape mismatch");
     const Eigen::MatrixXf analytic_dx = act.backward(upstream);
 
@@ -730,7 +724,7 @@ void check_finite_diff_instance(ActivationT& act, const Eigen::MatrixXf& x, cons
             const float l_plus = weighted_loss(act.forward(x_plus), upstream);
             const float l_minus = weighted_loss(act.forward(x_minus), upstream);
             const float num_grad = (l_plus - l_minus) / (2.0f * kEps);
-            check(approx_equal(analytic_dx(r, c), num_grad, kAbsTol, kRelTol), label);
+            AI_CHECK_MSG(approx_equal(analytic_dx(r, c), num_grad, kAbsTol, kRelTol), label);
         }
     }
 }
@@ -797,7 +791,7 @@ void check_errors_for() {
 
     const Eigen::MatrixXf valid_x = Eigen::MatrixXf::Ones(2, 3);
     const Eigen::MatrixXf valid_y = act.forward(valid_x);
-    check(valid_y.rows() == 2 && valid_y.cols() == 3,
+    AI_CHECK_MSG(valid_y.rows() == 2 && valid_y.cols() == 3,
           "valid forward() shape mismatch");
 
     expect_throws<std::invalid_argument>(
@@ -805,7 +799,7 @@ void check_errors_for() {
         "invalid forward() after valid forward() must throw std::invalid_argument");
 
     const Eigen::MatrixXf valid_dx = act.backward(Eigen::MatrixXf::Ones(2, 3));
-    check(valid_dx.rows() == 2 && valid_dx.cols() == 3,
+    AI_CHECK_MSG(valid_dx.rows() == 2 && valid_dx.cols() == 3,
           "cached state must survive failed forward()");
 
     expect_throws<std::invalid_argument>(

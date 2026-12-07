@@ -8,6 +8,7 @@
 #include "ai/optimizers.hpp"
 #include "ai/regularization.hpp"
 #include "ai/sequential.hpp"
+#include "test_utils.hpp"
 
 #include <Eigen/Dense>
 #include <cmath>
@@ -24,13 +25,6 @@
 
 namespace {
 
-void check(bool condition, const char* message) {
-    if (!condition) {
-        std::cerr << "Test assertion failed: " << message << '\n';
-        std::abort();
-    }
-}
-
 template <typename ExceptionType, typename Fn>
 void expect_throws(Fn&& fn, const char* message) {
     bool threw = false;
@@ -39,7 +33,7 @@ void expect_throws(Fn&& fn, const char* message) {
     } catch (const ExceptionType&) {
         threw = true;
     }
-    check(threw, message);
+    AI_CHECK_MSG(threw, message);
 }
 
 bool approx_equal(float a, float b, float abs_tol = 1e-6f) {
@@ -87,81 +81,81 @@ void test_cli_defaults_and_parsing() {
     // 1. Default configuration.
     {
         const ai::mlp::CLIConfig cfg = parse_vector({"ai_mlp"});
-        check(!cfg.show_help, "Default show_help must be false");
-        check(cfg.data_dir == std::filesystem::path("data"), "Default data_dir mismatch");
-        check(!cfg.train_images_path.has_value(), "Default train_images_path must be empty");
-        check(!cfg.train_labels_path.has_value(), "Default train_labels_path must be empty");
-        check(!cfg.test_images_path.has_value(), "Default test_images_path must be empty");
-        check(!cfg.test_labels_path.has_value(), "Default test_labels_path must be empty");
+        AI_CHECK_MSG(!cfg.show_help, "Default show_help must be false");
+        AI_CHECK_MSG(cfg.data_dir == std::filesystem::path("data"), "Default data_dir mismatch");
+        AI_CHECK_MSG(!cfg.train_images_path.has_value(), "Default train_images_path must be empty");
+        AI_CHECK_MSG(!cfg.train_labels_path.has_value(), "Default train_labels_path must be empty");
+        AI_CHECK_MSG(!cfg.test_images_path.has_value(), "Default test_images_path must be empty");
+        AI_CHECK_MSG(!cfg.test_labels_path.has_value(), "Default test_labels_path must be empty");
 
-        check(cfg.mlp.input_dim == 784, "Default mlp.input_dim must be 784");
-        check(cfg.mlp.num_classes == 10, "Default mlp.num_classes must be 10");
-        check(cfg.mlp.hidden_dims == std::vector<Eigen::Index>({256, 128}),
+        AI_CHECK_MSG(cfg.mlp.input_dim == 784, "Default mlp.input_dim must be 784");
+        AI_CHECK_MSG(cfg.mlp.num_classes == 10, "Default mlp.num_classes must be 10");
+        AI_CHECK_MSG(cfg.mlp.hidden_dims == std::vector<Eigen::Index>({256, 128}),
               "Default mlp.hidden_dims must be {256, 128}");
-        check(cfg.mlp.activation == ai::mlp::ActivationType::ReLU,
+        AI_CHECK_MSG(cfg.mlp.activation == ai::mlp::ActivationType::ReLU,
               "Default mlp.activation must be ReLU");
-        check(approx_equal(cfg.mlp.dropout, 0.0f), "Default mlp.dropout must be 0.0f");
-        check(cfg.mlp.seed == 42U, "Default mlp.seed must be 42");
+        AI_CHECK_MSG(approx_equal(cfg.mlp.dropout, 0.0f), "Default mlp.dropout must be 0.0f");
+        AI_CHECK_MSG(cfg.mlp.seed == 42U, "Default mlp.seed must be 42");
 
-        check(cfg.optimizer.type == ai::mlp::OptimizerType::AdamW,
+        AI_CHECK_MSG(cfg.optimizer.type == ai::mlp::OptimizerType::AdamW,
               "Default optimizer.type must be AdamW");
-        check(approx_equal(cfg.optimizer.lr, 1e-3f), "Default optimizer.lr must be 1e-3f");
-        check(approx_equal(cfg.optimizer.momentum, 0.0f), "Default momentum must be 0");
-        check(approx_equal(cfg.optimizer.weight_decay, 0.0f), "Default weight_decay must be 0");
-        check(!cfg.optimizer.nesterov, "Default nesterov must be false");
-        check(approx_equal(cfg.optimizer.beta1, 0.9f), "Default beta1 must be 0.9");
-        check(approx_equal(cfg.optimizer.beta2, 0.999f), "Default beta2 must be 0.999");
-        check(approx_equal(cfg.optimizer.eps, 1e-8f, 1e-12f), "Default eps must be 1e-8");
+        AI_CHECK_MSG(approx_equal(cfg.optimizer.lr, 1e-3f), "Default optimizer.lr must be 1e-3f");
+        AI_CHECK_MSG(approx_equal(cfg.optimizer.momentum, 0.0f), "Default momentum must be 0");
+        AI_CHECK_MSG(approx_equal(cfg.optimizer.weight_decay, 0.0f), "Default weight_decay must be 0");
+        AI_CHECK_MSG(!cfg.optimizer.nesterov, "Default nesterov must be false");
+        AI_CHECK_MSG(approx_equal(cfg.optimizer.beta1, 0.9f), "Default beta1 must be 0.9");
+        AI_CHECK_MSG(approx_equal(cfg.optimizer.beta2, 0.999f), "Default beta2 must be 0.999");
+        AI_CHECK_MSG(approx_equal(cfg.optimizer.eps, 1e-8f, 1e-12f), "Default eps must be 1e-8");
 
-        check(cfg.train.batch_size == 64, "Default batch_size must be 64");
-        check(cfg.train.epochs == 10, "Default epochs must be 10");
-        check(cfg.train.seed == 42U, "Default train.seed must be 42");
-        check(cfg.train.shuffle, "Default shuffle must be true");
-        check(!cfg.train.drop_last, "Default drop_last must be false");
-        check(!cfg.max_train_samples.has_value(), "Default max_train_samples must be nullopt");
-        check(!cfg.max_test_samples.has_value(), "Default max_test_samples must be nullopt");
-        check(!cfg.num_classes.has_value(), "Default num_classes must be nullopt");
+        AI_CHECK_MSG(cfg.train.batch_size == 64, "Default batch_size must be 64");
+        AI_CHECK_MSG(cfg.train.epochs == 10, "Default epochs must be 10");
+        AI_CHECK_MSG(cfg.train.seed == 42U, "Default train.seed must be 42");
+        AI_CHECK_MSG(cfg.train.shuffle, "Default shuffle must be true");
+        AI_CHECK_MSG(!cfg.train.drop_last, "Default drop_last must be false");
+        AI_CHECK_MSG(!cfg.max_train_samples.has_value(), "Default max_train_samples must be nullopt");
+        AI_CHECK_MSG(!cfg.max_test_samples.has_value(), "Default max_test_samples must be nullopt");
+        AI_CHECK_MSG(!cfg.num_classes.has_value(), "Default num_classes must be nullopt");
 
         const ai::mlp::DatasetPaths paths = ai::mlp::resolve_dataset_paths(cfg);
-        check(paths.train_images == std::filesystem::path("data") / "train-images-idx3-ubyte",
+        AI_CHECK_MSG(paths.train_images == std::filesystem::path("data") / "train-images-idx3-ubyte",
               "Resolved default train_images path mismatch");
-        check(paths.train_labels == std::filesystem::path("data") / "train-labels-idx1-ubyte",
+        AI_CHECK_MSG(paths.train_labels == std::filesystem::path("data") / "train-labels-idx1-ubyte",
               "Resolved default train_labels path mismatch");
-        check(paths.test_images == std::filesystem::path("data") / "t10k-images-idx3-ubyte",
+        AI_CHECK_MSG(paths.test_images == std::filesystem::path("data") / "t10k-images-idx3-ubyte",
               "Resolved default test_images path mismatch");
-        check(paths.test_labels == std::filesystem::path("data") / "t10k-labels-idx1-ubyte",
+        AI_CHECK_MSG(paths.test_labels == std::filesystem::path("data") / "t10k-labels-idx1-ubyte",
               "Resolved default test_labels path mismatch");
     }
 
     // 2. Smart SGD default lr and explicit --lr override in both orders.
     {
         const auto sgd_default = parse_vector({"ai_mlp", "--optimizer", "sgd"});
-        check(sgd_default.optimizer.type == ai::mlp::OptimizerType::SGD,
+        AI_CHECK_MSG(sgd_default.optimizer.type == ai::mlp::OptimizerType::SGD,
               "Optimizer should be SGD");
-        check(approx_equal(sgd_default.optimizer.lr, 0.05f),
+        AI_CHECK_MSG(approx_equal(sgd_default.optimizer.lr, 0.05f),
               "SGD without explicit --lr must default to 0.05f");
 
         const auto sgd_explicit_after =
             parse_vector({"ai_mlp", "--optimizer", "sgd", "--lr", "0.01"});
-        check(approx_equal(sgd_explicit_after.optimizer.lr, 0.01f),
+        AI_CHECK_MSG(approx_equal(sgd_explicit_after.optimizer.lr, 0.01f),
               "Explicit --lr after --optimizer sgd must override smart default");
 
         const auto sgd_explicit_before =
             parse_vector({"ai_mlp", "--lr", "0.02", "--optimizer", "sgd"});
-        check(approx_equal(sgd_explicit_before.optimizer.lr, 0.02f),
+        AI_CHECK_MSG(approx_equal(sgd_explicit_before.optimizer.lr, 0.02f),
               "Explicit --lr before --optimizer sgd must override smart default");
 
         const auto adam_default = parse_vector({"ai_mlp", "--optimizer", "adam"});
-        check(adam_default.optimizer.type == ai::mlp::OptimizerType::Adam,
+        AI_CHECK_MSG(adam_default.optimizer.type == ai::mlp::OptimizerType::Adam,
               "Optimizer should be Adam");
-        check(approx_equal(adam_default.optimizer.lr, 1e-3f),
+        AI_CHECK_MSG(approx_equal(adam_default.optimizer.lr, 1e-3f),
               "Adam default lr must remain 1e-3f");
     }
 
     // 3. Parsing --hidden, all activations, full options, and --help.
     {
         const auto linear_cfg = parse_vector({"ai_mlp", "--hidden", "none"});
-        check(linear_cfg.mlp.hidden_dims.empty(), "--hidden none must produce empty hidden_dims");
+        AI_CHECK_MSG(linear_cfg.mlp.hidden_dims.empty(), "--hidden none must produce empty hidden_dims");
 
         const auto multi_cfg = parse_vector({
             "ai_mlp",
@@ -188,37 +182,37 @@ void test_cli_defaults_and_parsing() {
             "--no-shuffle",
             "--drop-last"
         });
-        check(multi_cfg.data_dir == std::filesystem::path("custom_data"), "data_dir mismatch");
-        check(multi_cfg.mlp.hidden_dims == std::vector<Eigen::Index>({128, 64, 32}),
+        AI_CHECK_MSG(multi_cfg.data_dir == std::filesystem::path("custom_data"), "data_dir mismatch");
+        AI_CHECK_MSG(multi_cfg.mlp.hidden_dims == std::vector<Eigen::Index>({128, 64, 32}),
               "hidden_dims 128,64,32 mismatch");
-        check(multi_cfg.mlp.activation == ai::mlp::ActivationType::GELU, "activation gelu mismatch");
-        check(approx_equal(multi_cfg.mlp.dropout, 0.25f), "dropout mismatch");
-        check(multi_cfg.optimizer.nesterov, "nesterov mismatch");
-        check(approx_equal(multi_cfg.optimizer.weight_decay, 0.01f), "weight_decay mismatch");
-        check(approx_equal(multi_cfg.optimizer.beta1, 0.85f), "beta1 mismatch");
-        check(approx_equal(multi_cfg.optimizer.beta2, 0.99f), "beta2 mismatch");
-        check(approx_equal(multi_cfg.optimizer.eps, 1e-6f, 1e-10f), "eps mismatch");
-        check(multi_cfg.train.batch_size == 32, "batch_size mismatch");
-        check(multi_cfg.train.epochs == 7, "epochs mismatch");
-        check(multi_cfg.mlp.seed == 777U && multi_cfg.train.seed == 777U,
+        AI_CHECK_MSG(multi_cfg.mlp.activation == ai::mlp::ActivationType::GELU, "activation gelu mismatch");
+        AI_CHECK_MSG(approx_equal(multi_cfg.mlp.dropout, 0.25f), "dropout mismatch");
+        AI_CHECK_MSG(multi_cfg.optimizer.nesterov, "nesterov mismatch");
+        AI_CHECK_MSG(approx_equal(multi_cfg.optimizer.weight_decay, 0.01f), "weight_decay mismatch");
+        AI_CHECK_MSG(approx_equal(multi_cfg.optimizer.beta1, 0.85f), "beta1 mismatch");
+        AI_CHECK_MSG(approx_equal(multi_cfg.optimizer.beta2, 0.99f), "beta2 mismatch");
+        AI_CHECK_MSG(approx_equal(multi_cfg.optimizer.eps, 1e-6f, 1e-10f), "eps mismatch");
+        AI_CHECK_MSG(multi_cfg.train.batch_size == 32, "batch_size mismatch");
+        AI_CHECK_MSG(multi_cfg.train.epochs == 7, "epochs mismatch");
+        AI_CHECK_MSG(multi_cfg.mlp.seed == 777U && multi_cfg.train.seed == 777U,
               "--seed must set both mlp.seed and train.seed");
-        check(multi_cfg.max_train_samples == 1000, "max_train_samples mismatch");
-        check(multi_cfg.max_test_samples == 200, "max_test_samples mismatch");
-        check(multi_cfg.num_classes == 26 && multi_cfg.mlp.num_classes == 26,
+        AI_CHECK_MSG(multi_cfg.max_train_samples == 1000, "max_train_samples mismatch");
+        AI_CHECK_MSG(multi_cfg.max_test_samples == 200, "max_test_samples mismatch");
+        AI_CHECK_MSG(multi_cfg.num_classes == 26 && multi_cfg.mlp.num_classes == 26,
               "--num-classes must set both CLIConfig::num_classes and mlp.num_classes");
-        check(!multi_cfg.train.shuffle, "--no-shuffle must disable shuffle");
-        check(multi_cfg.train.drop_last, "--drop-last must enable drop_last");
+        AI_CHECK_MSG(!multi_cfg.train.shuffle, "--no-shuffle must disable shuffle");
+        AI_CHECK_MSG(multi_cfg.train.drop_last, "--drop-last must enable drop_last");
 
         const ai::mlp::DatasetPaths resolved = ai::mlp::resolve_dataset_paths(multi_cfg);
-        check(resolved.train_images == std::filesystem::path("tr_img.idx"),
+        AI_CHECK_MSG(resolved.train_images == std::filesystem::path("tr_img.idx"),
               "Explicit train_images path must override data_dir");
-        check(resolved.train_labels ==
+        AI_CHECK_MSG(resolved.train_labels ==
                   std::filesystem::path("custom_data") / "train-labels-idx1-ubyte",
               "Omitted train_labels must resolve inside custom data_dir");
-        check(resolved.test_images ==
+        AI_CHECK_MSG(resolved.test_images ==
                   std::filesystem::path("custom_data") / "t10k-images-idx3-ubyte",
               "Omitted test_images must resolve inside custom data_dir");
-        check(resolved.test_labels == std::filesystem::path("te_lbl.idx"),
+        AI_CHECK_MSG(resolved.test_labels == std::filesystem::path("te_lbl.idx"),
               "Explicit test_labels path must override data_dir");
     }
 
@@ -238,14 +232,14 @@ void test_cli_defaults_and_parsing() {
         };
         for (const auto& c : cases) {
             const auto cfg = parse_vector({"ai_mlp", "--activation", c.name});
-            check(cfg.mlp.activation == c.expected, "Activation string parse mismatch");
+            AI_CHECK_MSG(cfg.mlp.activation == c.expected, "Activation string parse mismatch");
         }
 
         const auto help_long = parse_vector({"ai_mlp", "--help"});
         const auto help_short = parse_vector({"ai_mlp", "-h"});
-        check(help_long.show_help && help_short.show_help, "--help and -h must set show_help");
+        AI_CHECK_MSG(help_long.show_help && help_short.show_help, "--help and -h must set show_help");
         const std::string usage = ai::mlp::usage_text("ai_mlp");
-        check(usage.find("--hidden") != std::string::npos &&
+        AI_CHECK_MSG(usage.find("--hidden") != std::string::npos &&
                   usage.find("--optimizer") != std::string::npos,
               "usage_text must document CLI flags");
     }
@@ -299,19 +293,19 @@ void test_cli_validation_errors() {
 
 void test_model_and_optimizer_factories() {
     // 1. recommended_init mapping.
-    check(ai::mlp::recommended_init(ai::mlp::ActivationType::ReLU) == ai::InitStrategy::He,
+    AI_CHECK_MSG(ai::mlp::recommended_init(ai::mlp::ActivationType::ReLU) == ai::InitStrategy::He,
           "ReLU must recommend He");
-    check(ai::mlp::recommended_init(ai::mlp::ActivationType::LeakyReLU) == ai::InitStrategy::He,
+    AI_CHECK_MSG(ai::mlp::recommended_init(ai::mlp::ActivationType::LeakyReLU) == ai::InitStrategy::He,
           "LeakyReLU must recommend He");
-    check(ai::mlp::recommended_init(ai::mlp::ActivationType::ELU) == ai::InitStrategy::He,
+    AI_CHECK_MSG(ai::mlp::recommended_init(ai::mlp::ActivationType::ELU) == ai::InitStrategy::He,
           "ELU must recommend He");
-    check(ai::mlp::recommended_init(ai::mlp::ActivationType::SiLU) == ai::InitStrategy::He,
+    AI_CHECK_MSG(ai::mlp::recommended_init(ai::mlp::ActivationType::SiLU) == ai::InitStrategy::He,
           "SiLU must recommend He");
-    check(ai::mlp::recommended_init(ai::mlp::ActivationType::GELU) == ai::InitStrategy::He,
+    AI_CHECK_MSG(ai::mlp::recommended_init(ai::mlp::ActivationType::GELU) == ai::InitStrategy::He,
           "GELU must recommend He");
-    check(ai::mlp::recommended_init(ai::mlp::ActivationType::Sigmoid) == ai::InitStrategy::Xavier,
+    AI_CHECK_MSG(ai::mlp::recommended_init(ai::mlp::ActivationType::Sigmoid) == ai::InitStrategy::Xavier,
           "Sigmoid must recommend Xavier");
-    check(ai::mlp::recommended_init(ai::mlp::ActivationType::Tanh) == ai::InitStrategy::Xavier,
+    AI_CHECK_MSG(ai::mlp::recommended_init(ai::mlp::ActivationType::Tanh) == ai::InitStrategy::Xavier,
           "Tanh must recommend Xavier");
 
     // 2. Linear baseline (0 hidden layers): no Dropout added even if dropout > 0.
@@ -322,10 +316,10 @@ void test_model_and_optimizer_factories() {
         cfg.hidden_dims = {};
         cfg.dropout = 0.3f;
         const auto model = ai::mlp::build_mlp(cfg);
-        check(model->size() == 1, "Linear baseline must contain only 1 Linear layer");
+        AI_CHECK_MSG(model->size() == 1, "Linear baseline must contain only 1 Linear layer");
         const auto* out_lin = dynamic_cast<const ai::Linear*>(&model->at(0));
-        check(out_lin != nullptr, "Layer 0 must be Linear");
-        check(out_lin->in_features() == 8 && out_lin->out_features() == 4,
+        AI_CHECK_MSG(out_lin != nullptr, "Layer 0 must be Linear");
+        AI_CHECK_MSG(out_lin->in_features() == 8 && out_lin->out_features() == 4,
               "Linear baseline dimensions mismatch");
     }
 
@@ -338,12 +332,12 @@ void test_model_and_optimizer_factories() {
         cfg.activation = ai::mlp::ActivationType::GELU;
         cfg.dropout = 0.0f;
         const auto model = ai::mlp::build_mlp(cfg);
-        check(model->size() == 3, "1-hidden MLP without dropout must have 3 modules");
-        check(dynamic_cast<const ai::Linear*>(&model->at(0)) != nullptr, "Expected Linear at 0");
+        AI_CHECK_MSG(model->size() == 3, "1-hidden MLP without dropout must have 3 modules");
+        AI_CHECK_MSG(dynamic_cast<const ai::Linear*>(&model->at(0)) != nullptr, "Expected Linear at 0");
         const auto* gelu = dynamic_cast<const ai::GELU*>(&model->at(1));
-        check(gelu != nullptr && gelu->approximation() == ai::GeluApproximation::Exact,
+        AI_CHECK_MSG(gelu != nullptr && gelu->approximation() == ai::GeluApproximation::Exact,
               "Expected exact GELU at 1");
-        check(dynamic_cast<const ai::Linear*>(&model->at(2)) != nullptr, "Expected Linear at 2");
+        AI_CHECK_MSG(dynamic_cast<const ai::Linear*>(&model->at(2)) != nullptr, "Expected Linear at 2");
     }
 
     // 4. Multi-hidden with dropout > 0.0f and distinct layer seeds.
@@ -351,33 +345,47 @@ void test_model_and_optimizer_factories() {
         ai::mlp::MLPConfig cfg;
         cfg.input_dim = 10;
         cfg.num_classes = 5;
-        cfg.hidden_dims = {16, 16};
+        cfg.hidden_dims = {16, 16, 16};
         cfg.activation = ai::mlp::ActivationType::SiLU;
         cfg.dropout = 0.2f;
         cfg.seed = 99U;
 
         const auto m1 = ai::mlp::build_mlp(cfg);
         const auto m2 = ai::mlp::build_mlp(cfg);
-        check(m1->size() == 7, "2-hidden MLP with dropout must have 7 modules");
-        check(dynamic_cast<const ai::Linear*>(&m1->at(0)) != nullptr, "Expected Linear at 0");
-        check(dynamic_cast<const ai::SiLU*>(&m1->at(1)) != nullptr, "Expected SiLU at 1");
+        AI_CHECK_MSG(m1->size() == 10, "3-hidden MLP with dropout must have 10 modules");
+        AI_CHECK_MSG(dynamic_cast<const ai::Linear*>(&m1->at(0)) != nullptr, "Expected Linear at 0");
+        AI_CHECK_MSG(dynamic_cast<const ai::SiLU*>(&m1->at(1)) != nullptr, "Expected SiLU at 1");
         const auto* d1 = dynamic_cast<const ai::Dropout*>(&m1->at(2));
-        check(d1 != nullptr && approx_equal(d1->p(), 0.2f), "Expected Dropout(0.2) at 2");
-        check(dynamic_cast<const ai::Linear*>(&m1->at(3)) != nullptr, "Expected Linear at 3");
-        check(dynamic_cast<const ai::SiLU*>(&m1->at(4)) != nullptr, "Expected SiLU at 4");
+        AI_CHECK_MSG(d1 != nullptr && approx_equal(d1->p(), 0.2f), "Expected Dropout(0.2) at 2");
+        AI_CHECK_MSG(dynamic_cast<const ai::Linear*>(&m1->at(3)) != nullptr, "Expected Linear at 3");
+        AI_CHECK_MSG(dynamic_cast<const ai::SiLU*>(&m1->at(4)) != nullptr, "Expected SiLU at 4");
         const auto* d2 = dynamic_cast<const ai::Dropout*>(&m1->at(5));
-        check(d2 != nullptr && approx_equal(d2->p(), 0.2f), "Expected Dropout(0.2) at 5");
-        check(dynamic_cast<const ai::Linear*>(&m1->at(6)) != nullptr, "Expected output Linear at 6");
+        AI_CHECK_MSG(d2 != nullptr && approx_equal(d2->p(), 0.2f), "Expected Dropout(0.2) at 5");
+        AI_CHECK_MSG(dynamic_cast<const ai::Linear*>(&m1->at(6)) != nullptr, "Expected Linear at 6");
+        AI_CHECK_MSG(dynamic_cast<const ai::SiLU*>(&m1->at(7)) != nullptr, "Expected SiLU at 7");
+        const auto* d3 = dynamic_cast<const ai::Dropout*>(&m1->at(8));
+        AI_CHECK_MSG(d3 != nullptr && approx_equal(d3->p(), 0.2f), "Expected Dropout(0.2) at 8");
+        AI_CHECK_MSG(dynamic_cast<const ai::Linear*>(&m1->at(9)) != nullptr, "Expected output Linear at 9");
 
         // Distinct seeds across same-shape hidden layers.
-        const auto* l0 = dynamic_cast<const ai::Linear*>(&m1->at(0));
         const auto* l3 = dynamic_cast<const ai::Linear*>(&m1->at(3));
-        check(!l0->weight().data.isApprox(l3->weight().data),
+        const auto* l6 = dynamic_cast<const ai::Linear*>(&m1->at(6));
+        AI_CHECK_MSG(l3 != nullptr && l6 != nullptr, "Expected Linear layers at 3 and 6");
+        AI_CHECK_MSG(l3->weight().rows() == l6->weight().rows() &&
+                  l3->weight().cols() == l6->weight().cols(),
+              "Same-shape hidden layers must share identical weight dimensions");
+        AI_CHECK_MSG(l3->weight().rows() == 16 && l3->weight().cols() == 16,
+              "Hidden layers at 3 and 6 must have (16, 16) weight matrices");
+        AI_CHECK_MSG(!l3->weight().data.isApprox(l6->weight().data),
               "Different layers must receive distinct deterministic seeds");
 
         // Exact reproducibility for identical seed.
         const Eigen::MatrixXf x = Eigen::MatrixXf::Ones(4, 10);
-        check(m1->forward(x).isApprox(m2->forward(x), 0.0f),
+        const Eigen::MatrixXf y1_train = m1->forward(x);
+        const Eigen::MatrixXf y2_train = m2->forward(x);
+        AI_CHECK_MSG(y1_train.rows() == y2_train.rows() && y1_train.cols() == y2_train.cols(),
+              "Identical MLPConfig forward outputs must have matching dimensions");
+        AI_CHECK_MSG(y1_train.isApprox(y2_train, 0.0f),
               "Identical MLPConfig must produce bitwise reproducible forward passes");
 
         // Divergence for different seed.
@@ -385,7 +393,11 @@ void test_model_and_optimizer_factories() {
         const auto m3 = ai::mlp::build_mlp(cfg);
         m1->set_training(false);
         m3->set_training(false);
-        check(!m1->forward(x).isApprox(m3->forward(x)),
+        const Eigen::MatrixXf y1_eval = m1->forward(x);
+        const Eigen::MatrixXf y3_eval = m3->forward(x);
+        AI_CHECK_MSG(y1_eval.rows() == y3_eval.rows() && y1_eval.cols() == y3_eval.cols(),
+              "Different-seed MLP forward outputs must have matching dimensions");
+        AI_CHECK_MSG(!y1_eval.isApprox(y3_eval),
               "Different seeds must yield distinct initializations");
     }
 
@@ -407,7 +419,7 @@ void test_model_and_optimizer_factories() {
             cfg.hidden_dims = {8};
             cfg.activation = act;
             const auto model = ai::mlp::build_mlp(cfg);
-            check(model->forward(Eigen::MatrixXf::Ones(3, 4)).cols() == 2,
+            AI_CHECK_MSG(model->forward(Eigen::MatrixXf::Ones(3, 4)).cols() == 2,
                   "Built MLP forward output shape mismatch");
         }
     }
@@ -466,7 +478,7 @@ void test_model_and_optimizer_factories() {
         sgd_cfg.nesterov = true;
         const auto sgd_opt = ai::mlp::build_optimizer(sgd_cfg, model->parameters());
         const auto* sgd = dynamic_cast<const ai::SGD*>(sgd_opt.get());
-        check(sgd != nullptr && approx_equal(sgd->lr(), 0.05f) &&
+        AI_CHECK_MSG(sgd != nullptr && approx_equal(sgd->lr(), 0.05f) &&
                   approx_equal(sgd->momentum(), 0.9f) && sgd->nesterov(),
               "build_optimizer SGD mismatch");
 
@@ -479,14 +491,14 @@ void test_model_and_optimizer_factories() {
         adam_cfg.weight_decay = 1e-3f;
         const auto adam_opt = ai::mlp::build_optimizer(adam_cfg, model->parameters());
         const auto* adam = dynamic_cast<const ai::Adam*>(adam_opt.get());
-        check(adam != nullptr && approx_equal(adam->lr(), 2e-3f) &&
+        AI_CHECK_MSG(adam != nullptr && approx_equal(adam->lr(), 2e-3f) &&
                   approx_equal(adam->beta1(), 0.8f),
               "build_optimizer Adam mismatch");
 
         ai::mlp::OptimizerConfig adamw_cfg;
         adamw_cfg.type = ai::mlp::OptimizerType::AdamW;
         const auto adamw_opt = ai::mlp::build_optimizer(adamw_cfg, model->parameters());
-        check(dynamic_cast<const ai::AdamW*>(adamw_opt.get()) != nullptr,
+        AI_CHECK_MSG(dynamic_cast<const ai::AdamW*>(adamw_opt.get()) != nullptr,
               "build_optimizer AdamW mismatch");
 
         ai::mlp::OptimizerConfig bad_opt;
@@ -576,22 +588,22 @@ void test_trainer_validation_and_lifecycle() {
             *model, *opt, train_ds, cfg, &val_ds, nullptr,
             [&](const ai::mlp::EpochMetrics& m) {
                 seen_epochs.push_back(m.epoch);
-                check(model->is_training(),
+                AI_CHECK_MSG(model->is_training(),
                       "Model training mode must be restored to true after val evaluation");
-                check(m.val_metrics.has_value(), "val_metrics must be populated when val_ds != null");
-                check(m.elapsed_seconds >= 0.0, "elapsed_seconds must be non-negative");
+                AI_CHECK_MSG(m.val_metrics.has_value(), "val_metrics must be populated when val_ds != null");
+                AI_CHECK_MSG(m.elapsed_seconds >= 0.0, "elapsed_seconds must be non-negative");
             });
 
-        check(seen_epochs == std::vector<int>({1, 2, 3}),
+        AI_CHECK_MSG(seen_epochs == std::vector<int>({1, 2, 3}),
               "EpochCallback must be invoked once per epoch with 1-based indices");
-        check(summary.history.size() == 3, "history size must equal epochs");
-        check(!summary.test_metrics.has_value(),
+        AI_CHECK_MSG(summary.history.size() == 3, "history size must equal epochs");
+        AI_CHECK_MSG(!summary.test_metrics.has_value(),
               "test_metrics must be nullopt when test_dataset == nullptr");
-        check(model->is_training(), "Model must remain in training mode after train_mlp");
+        AI_CHECK_MSG(model->is_training(), "Model must remain in training mode after train_mlp");
 
         const ai::mlp::TrainSummary no_val_summary =
             ai::mlp::train_mlp(*model, *opt, train_ds, cfg);
-        check(!no_val_summary.history[0].val_metrics.has_value(),
+        AI_CHECK_MSG(!no_val_summary.history[0].val_metrics.has_value(),
               "val_metrics must be nullopt when val_dataset == nullptr");
     }
 }
@@ -626,16 +638,16 @@ void test_trainer_convergence_and_determinism() {
         const ai::mlp::TrainSummary s1 =
             ai::mlp::train_mlp(*m1, *o1, train_ds, train_cfg, &val_ds, &test_ds);
 
-        check(s1.history.size() == 45, "Expected 45 history entries");
-        check(std::isfinite(s1.history.back().train_loss), "Final train_loss must be finite");
-        check(s1.history.back().train_loss < s1.history.front().train_loss * 0.3f,
+        AI_CHECK_MSG(s1.history.size() == 45, "Expected 45 history entries");
+        AI_CHECK_MSG(std::isfinite(s1.history.back().train_loss), "Final train_loss must be finite");
+        AI_CHECK_MSG(s1.history.back().train_loss < s1.history.front().train_loss * 0.3f,
               "AdamW train_loss must drop substantially on concentric rings");
-        check(s1.history.back().val_metrics.has_value() &&
+        AI_CHECK_MSG(s1.history.back().val_metrics.has_value() &&
                   s1.history.back().val_metrics->accuracy > 0.90f,
               "AdamW validation accuracy must exceed 0.90");
-        check(s1.test_metrics.has_value() && s1.test_metrics->accuracy > 0.90f,
+        AI_CHECK_MSG(s1.test_metrics.has_value() && s1.test_metrics->accuracy > 0.90f,
               "AdamW test accuracy must exceed 0.90");
-        check(s1.test_metrics->total_samples == test_ds.size(),
+        AI_CHECK_MSG(s1.test_metrics->total_samples == test_ds.size(),
               "test_metrics total_samples mismatch");
 
         auto m2 = ai::mlp::build_mlp(mlp_cfg);
@@ -643,7 +655,7 @@ void test_trainer_convergence_and_determinism() {
         const ai::mlp::TrainSummary s2 =
             ai::mlp::train_mlp(*m2, *o2, train_ds, train_cfg, &val_ds, &test_ds);
 
-        check(s1.history.back().train_loss == s2.history.back().train_loss &&
+        AI_CHECK_MSG(s1.history.back().train_loss == s2.history.back().train_loss &&
                   s1.test_metrics->loss == s2.test_metrics->loss &&
                   s1.test_metrics->correct_samples == s2.test_metrics->correct_samples,
               "Training with identical seeds must be bitwise deterministic");
@@ -675,11 +687,11 @@ void test_trainer_convergence_and_determinism() {
         const ai::mlp::TrainSummary summary =
             ai::mlp::train_mlp(*model, *opt, train_ds, train_cfg, &val_ds, &test_ds);
 
-        check(summary.history.back().train_loss < summary.history.front().train_loss * 0.4f,
+        AI_CHECK_MSG(summary.history.back().train_loss < summary.history.front().train_loss * 0.4f,
               "SGD+Nesterov+Dropout train_loss must drop substantially");
-        check(summary.test_metrics.has_value() && summary.test_metrics->accuracy > 0.90f,
+        AI_CHECK_MSG(summary.test_metrics.has_value() && summary.test_metrics->accuracy > 0.90f,
               "SGD+Nesterov+Dropout test accuracy must exceed 0.90");
-        check(model->is_training(), "Training mode must be preserved after test evaluation");
+        AI_CHECK_MSG(model->is_training(), "Training mode must be preserved after test evaluation");
     }
 }
 
