@@ -4,9 +4,11 @@ add_library(ai_core STATIC
     src/data.cpp
     src/linear.cpp
     src/losses.cpp
+    src/metrics.cpp
     src/module.cpp
     src/optimizers.cpp
     src/parameter.cpp
+    src/regularization.cpp
     src/sequential.cpp
     src/softmax.cpp
 )
