@@ -1,0 +1,14 @@
+---
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  performance-*,
+  readability-redundant-*,
+  modernize-use-nullptr,
+  modernize-use-override,
+  cppcoreguidelines-narrowing-conversions
+WarningsAsErrors: ''
+HeaderFilterRegex: '^(core/include|models/01_mlp)/.*'
+FormatStyle: file
+...
