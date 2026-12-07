@@ -12,6 +12,7 @@ RECURSIVE              = YES
 EXTRACT_ALL            = NO
 HIDE_UNDOC_MEMBERS     = NO
 HIDE_UNDOC_CLASSES     = NO
+HAVE_DOT               = NO
 
 QUIET                  = YES
 WARN_IF_UNDOCUMENTED   = YES
