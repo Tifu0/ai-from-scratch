@@ -1,4 +1,5 @@
 #include "ai/metrics.hpp"
+#include "classification_epoch.hpp"
 #include "validation.hpp"
 
 #include <stdexcept>
@@ -42,43 +43,8 @@ EvaluationResult evaluate_impl(Module& model, DataLoader& loader, LossFn& loss_f
     }
 
     TrainingModeGuard mode_guard(model);
-    loader.reset();
-
-    double total_loss = 0.0;
-    Eigen::Index total_samples = 0;
-    Eigen::Index correct_samples = 0;
-    const Reduction reduction = loss_fn.reduction();
-
-    while (loader.has_next()) {
-        const Batch batch = loader.next();
-        const Eigen::MatrixXf logits = model.forward(batch.inputs);
-        const float batch_loss = loss_fn.forward(logits, batch.targets);
-        const Eigen::Index batch_samples = batch.inputs.rows();
-
-        if (reduction == Reduction::Mean) {
-            total_loss += static_cast<double>(batch_loss) * static_cast<double>(batch_samples);
-        } else {
-            total_loss += static_cast<double>(batch_loss);
-        }
-
-        correct_samples += count_correct(logits, batch.targets);
-        total_samples += batch_samples;
-    }
-
-    if (total_samples <= 0) {
-        throw std::logic_error("evaluate processed zero samples from loader");
-    }
-
-    const float mean_loss = static_cast<float>(total_loss / static_cast<double>(total_samples));
-    const float global_accuracy =
-        static_cast<float>(correct_samples) / static_cast<float>(total_samples);
-
-    return EvaluationResult{
-        mean_loss,
-        global_accuracy,
-        total_samples,
-        correct_samples,
-    };
+    return detail::run_classification_epoch(
+        model, loader, loss_fn, /*reset_loader=*/true, "evaluate", nullptr);
 }
 
 }  // namespace
