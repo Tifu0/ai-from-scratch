@@ -27,14 +27,17 @@ NLLLoss::NLLLoss(Reduction reduction)
 
 float NLLLoss::forward_unchecked(const Eigen::MatrixXf& log_probs, const Eigen::VectorXi& targets) {
     const Eigen::Index batch_size = log_probs.rows();
-    float loss_sum = 0.0f;
+    double loss_sum = 0.0;
     for (Eigen::Index i = 0; i < batch_size; ++i) {
-        loss_sum -= log_probs(i, static_cast<Eigen::Index>(targets(i)));
+        loss_sum -= static_cast<double>(log_probs(i, static_cast<Eigen::Index>(targets(i))));
     }
 
     cached_targets_ = targets;
     cached_cols_ = log_probs.cols();
-    return loss_sum * reduction_scale(reduction_, batch_size);
+    const double result = (reduction_ == Reduction::Mean)
+                              ? (loss_sum / static_cast<double>(batch_size))
+                              : loss_sum;
+    return static_cast<float>(result);
 }
 
 float NLLLoss::forward(const Eigen::MatrixXf& log_probs, const Eigen::VectorXi& targets) {
@@ -94,8 +97,11 @@ float MSELoss::forward(const Eigen::MatrixXf& predictions, const Eigen::MatrixXf
     }
 
     cached_diff_ = predictions - targets;
-    const float sq_sum = cached_diff_.array().square().sum();
-    return sq_sum * reduction_scale(reduction_, cached_diff_.size());
+    const double sq_sum = cached_diff_.cast<double>().array().square().sum();
+    const double result = (reduction_ == Reduction::Mean)
+                              ? (sq_sum / static_cast<double>(cached_diff_.size()))
+                              : sq_sum;
+    return static_cast<float>(result);
 }
 
 Eigen::MatrixXf MSELoss::backward() const {

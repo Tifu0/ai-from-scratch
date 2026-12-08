@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <type_traits>
@@ -281,6 +282,16 @@ void check_finite_diff_for(const Eigen::MatrixXf& x,
 }
 
 void test_finite_difference_gradients() {
+    // C = 1 checks
+    Eigen::MatrixXf x_c1(2, 1);
+    x_c1 << -1.25f, 2.50f;
+    Eigen::MatrixXf u_c1(2, 1);
+    u_c1 << 0.75f, -0.45f;
+    check_finite_diff_for<ai::Softmax>(
+        x_c1, u_c1, "finite-difference mismatch for Softmax (C=1)");
+    check_finite_diff_for<ai::LogSoftmax>(
+        x_c1, u_c1, "finite-difference mismatch for LogSoftmax (C=1)");
+
     // B = 1 checks
     Eigen::MatrixXf x_single(1, 4);
     x_single << 0.40f, -0.35f, 1.15f, -0.80f;
@@ -357,6 +368,43 @@ void check_errors_for() {
         "backward() col mismatch must throw std::invalid_argument");
 }
 
+void test_nan_and_inf_policy() {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+
+    auto check_module = [&](ai::Module& mod, const char* label) {
+        // NaN in row 0 (first and non-first column) must poison row 0 while leaving row 1 finite.
+        Eigen::MatrixXf x_nan(2, 3);
+        x_nan << 5.0f, nan, -1.0f,
+                 0.2f, 0.8f, -0.4f;
+        const Eigen::MatrixXf y_nan = mod.forward(x_nan);
+        for (Eigen::Index c = 0; c < 3; ++c) {
+            AI_CHECK_MSG(std::isnan(y_nan(0, c)), label);
+            AI_CHECK_MSG(std::isfinite(y_nan(1, c)), label);
+        }
+        const Eigen::MatrixXf dx_nan = mod.backward(Eigen::MatrixXf::Ones(2, 3));
+        for (Eigen::Index c = 0; c < 3; ++c) {
+            AI_CHECK_MSG(std::isnan(dx_nan(0, c)), label);
+            AI_CHECK_MSG(std::isfinite(dx_nan(1, c)), label);
+        }
+
+        // +Inf in row 0 triggers Inf - Inf -> NaN while row 1 remains finite.
+        Eigen::MatrixXf x_inf(2, 3);
+        x_inf << 1.0f, inf, -2.0f,
+                 0.1f, 0.2f, 0.3f;
+        const Eigen::MatrixXf y_inf = mod.forward(x_inf);
+        for (Eigen::Index c = 0; c < 3; ++c) {
+            AI_CHECK_MSG(std::isnan(y_inf(0, c)), label);
+            AI_CHECK_MSG(std::isfinite(y_inf(1, c)), label);
+        }
+    };
+
+    ai::Softmax sm;
+    ai::LogSoftmax lsm;
+    check_module(sm, "Softmax NaN/Inf policy mismatch");
+    check_module(lsm, "LogSoftmax NaN/Inf policy mismatch");
+}
+
 void test_error_handling() {
     check_errors_for<ai::Softmax>();
     check_errors_for<ai::LogSoftmax>();
@@ -371,6 +419,7 @@ int main() {
     test_shift_invariance_and_extreme_stability();
     test_dynamic_shape_transitions();
     test_finite_difference_gradients();
+    test_nan_and_inf_policy();
     test_error_handling();
 
     std::cout << "Softmax tests passed.\n";

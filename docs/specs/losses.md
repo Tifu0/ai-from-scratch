@@ -59,7 +59,7 @@ Namespace: `ai` | Types: `enum class Reduction`, `class NLLLoss`, `class CrossEn
 ## 4. Mathematical Formulation & Numerical Invariants
 - **`NLLLoss`:**
   - Let $\text{scale} = \frac{1}{B}$ for `Reduction::Mean` and $\text{scale} = 1$ for `Reduction::Sum`.
-  - Forward pass:
+  - Forward pass (accumulated in 64-bit `double` precision across all $B$ samples before applying `double` reduction scaling and casting to `float` to prevent float32 summation drift on large batches):
     $$L = -\text{scale} \sum_{i=0}^{B-1} \text{log\_probs}_{i, y_i}$$
   - Backward pass with respect to `log_probs`:
     $$(d\text{log\_probs})_{i, j} = \begin{cases} -\text{scale} & \text{if } j = y_i \\ 0 & \text{otherwise} \end{cases}$$
@@ -72,11 +72,15 @@ Namespace: `ai` | Types: `enum class Reduction`, `class NLLLoss`, `class CrossEn
   - For $C = 1$, `LogSoftmax` yields $0$, so `CrossEntropyLoss::forward` returns `0.0f` and `CrossEntropyLoss::backward` returns an all-zero `(B, 1)` matrix.
 - **`MSELoss`:**
   - Let $\Delta = \hat{Y} - Y \in \mathbb{R}^{B \times D}$, and let $\text{scale} = \frac{1}{B \cdot D}$ for `Reduction::Mean` and $\text{scale} = 1$ for `Reduction::Sum`.
-  - Forward pass:
+  - Forward pass (casting $\Delta$ to 64-bit `double` to accumulate squared errors without float32 summation drift on large tensors before applying `double` scaling and casting to `float`):
     $$L = \text{scale} \sum_{i=0}^{B-1} \sum_{j=0}^{D-1} \Delta_{i, j}^2$$
   - Backward pass with respect to predictions $\hat{Y}$:
     $$d\hat{Y} = 2 \cdot \text{scale} \cdot (\hat{Y} - Y)$$
   - All `MSELoss` computations use vectorized Eigen matrix/array expressions without per-sample loops; `NLLLoss::backward` initializes a zero `(B, C)` matrix via Eigen and scatters only the $B$ active target entries.
+- **`NaN` / `±Inf` policy:**
+  - `forward()` and `backward()` assume finite runtime inputs and do not perform full-matrix `std::isfinite` / `isNaN` validation scans on hot paths (unlike `ai::count_correct()`, which explicitly rejects `NaN` logits with `std::invalid_argument`).
+  - `NaN` values in `MSELoss` predictions/targets, `CrossEntropyLoss` logits (via `LogSoftmax`'s deterministic per-row `NaN` propagation), or selected target entries `log_probs(i, targets(i))` of `NLLLoss` propagate as `NaN` in the returned loss and backward gradients.
+  - `±Inf` inputs propagate per IEEE-754 arithmetic (`NLLLoss` yields `+Inf` for `-Inf` target log-probability; `MSELoss` yields `+Inf`; `CrossEntropyLoss` yields `NaN` on `+Inf` or all-`-Inf` logit rows via `LogSoftmax` `Inf - Inf`).
 
 ## 5. Error Handling & Edge Cases
 - **Invalid `Reduction` enum:** Passing an out-of-range enumerator value (e.g., via `static_cast<Reduction>(99)`) to any loss constructor throws `std::invalid_argument`.
@@ -90,7 +94,7 @@ Namespace: `ai` | Types: `enum class Reduction`, `class NLLLoss`, `class CrossEn
 - **Unit tests (`tests/test_losses.cpp`, registered in `tests/CMakeLists.txt` as `losses`):**
   - `static_assert` checks confirming non-copyable, non-movable semantics and non-inheritance from `ai::Module` for `NLLLoss`, `CrossEntropyLoss`, and `MSELoss`.
   - Exact analytical forward/backward checks for `Reduction::Mean` and `Reduction::Sum` across `B = 1`, `B > 1`, and `C = 1` / `D = 1`.
-  - Extreme-logit numerical stability and row-shift invariance checks (`+1e4f`, `-1e4f`) for `CrossEntropyLoss` without `NaN` or `Inf`.
+  - Extreme-logit numerical stability and row-shift invariance checks (`+1e4f`, `-1e4f`) for `CrossEntropyLoss` without `NaN` or `Inf`, large-batch `double`-accumulation precision checks for `NLLLoss` and `MSELoss` where float32 accumulation drifts, and explicit `NaN` / `±Inf` propagation checks.
   - Exact numerical equivalence between `CrossEntropyLoss` and manually chained `LogSoftmax` + `NLLLoss`.
   - Dynamic `(B, C)` / `(B, D)` shape changes across consecutive calls.
   - Exhaustive error-handling checks: invalid `Reduction`, empty matrices, `targets.size() != B`, negative or `>= C` class indices, `MSELoss` shape mismatch, `backward()` before `forward()` (`std::logic_error`), and state preservation after a failed `forward()`.
