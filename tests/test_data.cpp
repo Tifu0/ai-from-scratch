@@ -27,6 +27,10 @@
 #include <utility>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 namespace {
 
 static_assert(std::is_abstract_v<ai::Dataset>,
@@ -771,6 +775,47 @@ void test_mnist_loader_error_handling() {
     expect_throws<std::runtime_error>(
         [&]() { (void)ai::MNISTLoader::load(four_imgs, valid_lbl, true, 2); },
         "MNISTLoader::load with N_images != N_labels must throw even with smaller max_samples");
+
+    // Allocation product overflow guard (AUD-020): total_payload_bytes > SIZE_MAX / sizeof(float).
+    // 2^30 * 2^16 * 2^16 = 2^62 bytes fits in uint64_t / size_t / streamsize on 64-bit,
+    // but 2^62 * sizeof(float) overflows SIZE_MAX (and on 32-bit exceeds SIZE_MAX directly).
+    const auto overflow_img = tmp.file("overflow_alloc.idx3-ubyte");
+    write_idx_images_file(overflow_img, 0x00000803u, 0x40000000u, 0x00010000u, 0x00010000u, {});
+    bool threw_limit = false;
+    try {
+        (void)ai::MNISTLoader::load_images(overflow_img);
+    } catch (const std::runtime_error& ex) {
+        const std::string msg(ex.what());
+        threw_limit = (msg.find("exceed platform limits") != std::string::npos);
+    }
+    AI_CHECK_MSG(threw_limit,
+          "load_images with total_payload_bytes > SIZE_MAX / sizeof(float) must fail platform-limit check");
+
+    // Non-regular file rejection (AUD-020): character device on Windows / FIFO on POSIX.
+    {
+        std::filesystem::path non_regular;
+        bool ready = false;
+#ifdef _WIN32
+        non_regular = std::filesystem::path("NUL");
+        std::error_code ec;
+        ready = std::filesystem::exists(non_regular, ec) &&
+                !std::filesystem::is_regular_file(non_regular, ec);
+#else
+        non_regular = tmp.file("named_pipe.idx3-ubyte");
+        ready = (::mkfifo(non_regular.c_str(), 0600) == 0);
+#endif
+        if (ready) {
+            bool threw_non_regular = false;
+            try {
+                (void)ai::MNISTLoader::load_images(non_regular);
+            } catch (const std::runtime_error& ex) {
+                const std::string msg(ex.what());
+                threw_non_regular = (msg.find("not a regular file") != std::string::npos);
+            }
+            AI_CHECK_MSG(threw_non_regular,
+                  "load_images on non-regular file must throw std::runtime_error mentioning not a regular file");
+        }
+    }
 }
 
 void test_end_to_end_dataloader_training_integration() {

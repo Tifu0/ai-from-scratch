@@ -46,9 +46,14 @@ IdxFileHandle open_and_validate_idx(const std::filesystem::path& path,
                                     std::uint32_t expected_magic,
                                     bool has_2d_dims) {
     std::error_code ec;
-    if (std::filesystem::is_directory(path, ec)) {
+    const std::filesystem::file_status file_stat = std::filesystem::status(path, ec);
+    if (ec || !std::filesystem::exists(file_stat)) {
         throw std::runtime_error(
-            "MNISTLoader path is a directory, expected IDX file '" + path.string() + "'");
+            "MNISTLoader failed to open file '" + path.string() + "'");
+    }
+    if (!std::filesystem::is_regular_file(file_stat)) {
+        throw std::runtime_error(
+            "MNISTLoader path is not a regular file, expected IDX file '" + path.string() + "'");
     }
 
     std::ifstream stream(path, std::ios::binary);
@@ -112,11 +117,15 @@ IdxFileHandle open_and_validate_idx(const std::filesystem::path& path,
     }
 
     const std::uint64_t total_payload_bytes = count_u64 * item_bytes_u64;
+    const std::uint64_t decoded_element_bytes =
+        has_2d_dims ? static_cast<std::uint64_t>(sizeof(float))
+                    : static_cast<std::uint64_t>(sizeof(int));
     const std::uint64_t max_index = static_cast<std::uint64_t>(std::numeric_limits<Eigen::Index>::max());
     const std::uint64_t max_size = static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max());
     const std::uint64_t max_stream = static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max());
     if (count_u64 > max_index || item_bytes_u64 > max_index ||
-        total_payload_bytes > max_size || total_payload_bytes > max_stream) {
+        total_payload_bytes > max_size / decoded_element_bytes ||
+        total_payload_bytes > max_stream) {
         throw std::runtime_error(
             "MNISTLoader IDX dimensions exceed platform limits in '" + path.string() + "'");
     }
