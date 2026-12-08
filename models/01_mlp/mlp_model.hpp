@@ -1,10 +1,11 @@
 /**
  * @file mlp_model.hpp
- * @brief Declarative configuration and factory functions for Stage 1 MLP models and optimizers.
+ * @brief Stage 1 MLP topology configuration and builder delegating generic factories to ai_core.
  */
 
 #pragma once
 
+#include "ai/factories.hpp"
 #include "ai/init.hpp"
 #include "ai/optimizers.hpp"
 #include "ai/sequential.hpp"
@@ -12,32 +13,28 @@
 #include <Eigen/Core>
 #include <cstdint>
 #include <memory>
-#include <string_view>
 #include <vector>
 
 namespace ai::mlp {
 
 /**
- * @brief Supported hidden-layer activation functions for configurable MLPs.
+ * @brief Supported hidden-layer activation functions (re-exported from ai_core).
  */
-enum class ActivationType {
-    ReLU,       ///< Rectified Linear Unit: max(0, x).
-    LeakyReLU,  ///< Leaky ReLU with default negative slope 0.01.
-    ELU,        ///< Exponential Linear Unit with default alpha 1.0.
-    Sigmoid,    ///< Numerically stable logistic sigmoid.
-    Tanh,       ///< Hyperbolic tangent.
-    SiLU,       ///< Sigmoid Linear Unit (Swish, beta = 1).
-    GELU        ///< Gaussian Error Linear Unit (exact error-function formulation).
-};
+using ActivationType = ai::ActivationType;
 
 /**
- * @brief Supported decoupled parameter optimizers for Stage 1 MLP training.
+ * @brief Supported decoupled parameter optimizers (re-exported from ai_core).
  */
-enum class OptimizerType {
-    SGD,    ///< Stochastic Gradient Descent with optional momentum, Nesterov, and L2 decay.
-    Adam,   ///< Adaptive Moment Estimation with coupled L2 weight decay.
-    AdamW   ///< Adaptive Moment Estimation with decoupled weight decay.
-};
+using OptimizerType = ai::OptimizerType;
+
+/**
+ * @brief Hyperparameter configuration for building an ai::Optimizer (re-exported from ai_core).
+ */
+using OptimizerConfig = ai::OptimizerConfig;
+
+using ai::build_optimizer;
+using ai::recommended_init;
+using ai::to_string;
 
 /**
  * @brief Architectural and initialization configuration for an MLP built with build_mlp().
@@ -52,46 +49,11 @@ struct MLPConfig {
 };
 
 /**
- * @brief Hyperparameter configuration for constructing an ai::Optimizer via build_optimizer().
- */
-struct OptimizerConfig {
-    OptimizerType type{OptimizerType::AdamW};  ///< Concrete optimizer family to instantiate.
-    float lr{1e-3f};                           ///< Learning rate (must be finite and >= 0.0f).
-    float momentum{0.0f};                      ///< SGD momentum coefficient (finite and >= 0.0f).
-    float weight_decay{0.0f};                  ///< L2 / decoupled weight-decay coefficient (>= 0.0f).
-    bool nesterov{false};                      ///< Enables Nesterov accelerated momentum for SGD.
-    float beta1{0.9f};                         ///< Adam/AdamW first-moment decay rate in [0.0f, 1.0f).
-    float beta2{0.999f};                       ///< Adam/AdamW second-moment decay rate in [0.0f, 1.0f).
-    float eps{1e-8f};                          ///< Adam/AdamW denominator stability constant (> 0.0f).
-};
-
-/**
- * @brief Returns the recommended weight initialization strategy for a given activation.
- * @param activation Hidden activation function selected for the network.
- * @return ai::InitStrategy::He for ReLU/LeakyReLU/ELU/SiLU/GELU; ai::InitStrategy::Xavier for Sigmoid/Tanh.
- */
-[[nodiscard]] ai::InitStrategy recommended_init(ActivationType activation) noexcept;
-
-/**
- * @brief Returns a canonical lowercase name for an ActivationType enumerator.
- * @param activation Activation enumerator to format.
- * @return String view naming the activation, or "unknown" if invalid.
- */
-[[nodiscard]] std::string_view to_string(ActivationType activation) noexcept;
-
-/**
- * @brief Returns a canonical lowercase name for an OptimizerType enumerator.
- * @param optimizer Optimizer enumerator to format.
- * @return String view naming the optimizer, or "unknown" if invalid.
- */
-[[nodiscard]] std::string_view to_string(OptimizerType optimizer) noexcept;
-
-/**
  * @brief Builds a configurable Sequential MLP producing raw class logits.
  *
  * For each hidden width h in config.hidden_dims, appends:
- *   1. ai::Linear(prev_dim, h, recommended_init(config.activation), layer_seed)
- *   2. Selected activation module (using ai::GeluApproximation::Exact for GELU)
+ *   1. ai::Linear(prev_dim, h, ai::recommended_init(config.activation), layer_seed)
+ *   2. ai::make_activation(config.activation)
  *   3. ai::Dropout(config.dropout, dropout_seed) if config.dropout > 0.0f
  * Finally appends an output ai::Linear(prev_dim, config.num_classes, ai::InitStrategy::Xavier, out_seed)
  * without trailing Softmax so outputs pair directly with ai::CrossEntropyLoss.
@@ -102,16 +64,5 @@ struct OptimizerConfig {
  *         dropout is non-finite or outside [0.0f, 1.0f), or activation is invalid.
  */
 [[nodiscard]] std::unique_ptr<ai::Sequential> build_mlp(const MLPConfig& config);
-
-/**
- * @brief Builds a decoupled ai::Optimizer bound to the provided parameter pointers.
- * @param config Optimizer family and hyperparameter configuration.
- * @param parameters Non-owning Parameter pointers exposed by the target model.
- * @return Owning unique_ptr to ai::SGD, ai::Adam, or ai::AdamW.
- * @throws std::invalid_argument If config.type is invalid or any hyperparameter/parameter entry
- *         fails underlying optimizer validation.
- */
-[[nodiscard]] std::unique_ptr<ai::Optimizer> build_optimizer(const OptimizerConfig& config,
-                                               std::vector<ai::Parameter*> parameters);
 
 }  // namespace ai::mlp
