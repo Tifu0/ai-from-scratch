@@ -23,7 +23,7 @@ Namespace: `ai` | Types: `enum class InitStrategy`, `class Linear : public Modul
   - Inherits non-copyable, non-movable semantics from `ai::Module`, preserving stable addresses for `weight_` and `bias_` across external optimizers.
 - **Overridden `Module` interface:**
   - `forward(const Eigen::MatrixXf& input) -> Eigen::MatrixXf`: validates `input` shape `(B, D_in)`, stores `input` in `cached_input_`, and returns the batched affine output `Y` of shape `(B, D_out)`.
-  - `backward(const Eigen::MatrixXf& grad_output) -> Eigen::MatrixXf`: validates that a prior `forward` call cached `input` and that `grad_output` matches `(B, D_out)`; accumulates `dW` into `weight_` and (when `use_bias` is `true`) `db` into `bias_` via `Parameter::accumulate_grad`, and returns `dX` of shape `(B, D_in)`.
+  - `backward(const Eigen::MatrixXf& grad_output) -> Eigen::MatrixXf`: validates that a prior `forward` call cached `input`, that `grad_output` matches `(B, D_out)`, and atomically pre-validates both `weight_` and (when `use_bias` is `true`) `bias_` parameter invariants before mutating any gradient; then accumulates `dW` directly into `weight_.grad` and (when `use_bias` is `true`) `db` directly into `bias_.grad` via `Parameter::accumulate_grad_noalias` without temporary matrix allocations, and returns `dX` of shape `(B, D_in)`.
   - `parameters() -> std::vector<Parameter*>`: returns `{&weight_, &bias_}` when `has_bias()` is `true`, or `{&weight_}` when `has_bias()` is `false`.
 - **Const inspection getters (`const noexcept`):**
   - `in_features() -> Eigen::Index`: returns `D_in`.
@@ -48,8 +48,8 @@ Namespace: `ai` | Types: `enum class InitStrategy`, `class Linear : public Modul
   - With bias: $Y = X W^T + \mathbf{1}_B b$, evaluated via Eigen rowwise vector addition of `b.row(0)` to each row of $X W^T$.
 - **Backward pass (vectorized across mini-batch `B`, no per-sample loops):**
   - Given $dY \in \mathbb{R}^{B \times D_{\text{out}}}$ and cached $X \in \mathbb{R}^{B \times D_{\text{in}}}$:
-  - Weight gradient: $dW = dY^T X \in \mathbb{R}^{D_{\text{out}} \times D_{\text{in}}}$, accumulated into `weight_` via `weight_.accumulate_grad(dW)`.
-  - Bias gradient (when `has_bias()` is `true`): $db = \mathbf{1}_B^T dY = \text{colwise\_sum}(dY) \in \mathbb{R}^{1 \times D_{\text{out}}}$, accumulated into `bias_` via `bias_.accumulate_grad(db)`.
+  - Weight gradient: $dW = dY^T X \in \mathbb{R}^{D_{\text{out}} \times D_{\text{in}}}$, accumulated directly into `weight_.grad` via `weight_.accumulate_grad_noalias(...)` without temporary heap matrix allocation.
+  - Bias gradient (when `has_bias()` is `true`): $db = \mathbf{1}_B^T dY = \text{colwise\_sum}(dY) \in \mathbb{R}^{1 \times D_{\text{out}}}$, accumulated directly into `bias_.grad` via `bias_.accumulate_grad_noalias(...)` without temporary heap matrix allocation.
   - Input gradient: $dX = dY W \in \mathbb{R}^{B \times D_{\text{in}}}$, returned to the caller.
   - **Batch-averaging convention:** `Linear` computes unscaled sums across the batch in `dW` and `db`; any $1/B$ loss normalization is carried inside `dY` from the upstream loss module.
 - **Initialization & RNG:**
@@ -69,6 +69,7 @@ Namespace: `ai` | Types: `enum class InitStrategy`, `class Linear : public Modul
 - **Input feature mismatch in `forward`:** Throws `std::invalid_argument` if `input.cols() != in_features()`.
 - **`backward` before `forward`:** Throws `std::logic_error` if `cached_input_` is empty (no prior successful `forward()` call).
 - **Gradient shape mismatch in `backward`:** Throws `std::invalid_argument` if `grad_output.rows() != cached_input_.rows()` or `grad_output.cols() != out_features()` (including empty `grad_output`).
+- **Corrupted parameter invariants in `backward` (atomic failure):** Throws `std::logic_error` before modifying `weight_.grad` or `bias_.grad` if either `weight_` or (when `use_bias == true`) `bias_` is empty, fails `shapes_match()`, or no longer matches its expected `(D_out, D_in)` / `(1, D_out)` dimensions, leaving all gradients intact.
 - **Bias disabled (`use_bias == false`):** `bias_` remains empty `(0, 0)`, `parameters()` returns `{&weight_}`, `forward()` skips bias addition, and `backward()` skips bias gradient accumulation.
 
 ## 6. Verification Plan (Spec-TDD)
@@ -77,7 +78,7 @@ Namespace: `ai` | Types: `enum class InitStrategy`, `class Linear : public Modul
   - RNG determinism (same seed matches bitwise; different seeds differ), zero-initialized bias, and empirical variance sanity checks for both `InitStrategy::He` and `InitStrategy::Xavier`.
   - Analytical `forward` outputs for single-sample and multi-sample batches (`B > 1`), with and without bias, and consecutive calls with differing batch sizes.
   - Analytical `backward` outputs (`dX`), `weight_.grad`, `bias_.grad`, multi-step gradient accumulation across consecutive `backward()` calls, and `zero_grad()` reset.
-  - Error paths: `in_features <= 0`, `out_features <= 0`, empty batch `forward`, wrong `input.cols()`, `backward()` before `forward()`, and mismatched `grad_output` rows or columns.
+  - Error paths: `in_features <= 0`, `out_features <= 0`, empty batch `forward`, wrong `input.cols()`, `backward()` before `forward()`, mismatched `grad_output` rows or columns, and atomic gradient preservation when `weight_` or `bias_` shapes are externally corrupted prior to `backward()`.
 - **Finite-difference gradient checks:**
   - Evaluate scalar objective $L(X, W, b) = \sum_{i,j} Y_{i,j} U_{i,j}$ with fixed non-uniform upstream matrix $U$ (so `dY = U`) across both `use_bias = true` and `use_bias = false`.
   - Perturb every entry of `X`, `W`, and `b` using central finite differences ($\varepsilon = 10^{-3}$) and assert agreement between analytic and numerical gradients within relative tolerance `1e-3` and absolute tolerance `1e-4` (32-bit float precision).

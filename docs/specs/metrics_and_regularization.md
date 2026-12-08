@@ -21,12 +21,13 @@ Namespace: `ai`
 ### 2.1 `core/include/ai/regularization.hpp`
 - **`class Dropout final : public Module`:**
   - Inherits non-copyable, non-movable semantics from `ai::Module`, returns an empty `parameters()` vector, leaves `zero_grad()` as a no-op, and starts in training mode (`is_training() == true`).
-  - Constructor `Dropout(float p, std::uint32_t seed)`: requires an explicit RNG seed for `std::mt19937`; validates `std::isfinite(p)` and `0.0f <= p && p < 1.0f` (throwing `std::invalid_argument` otherwise, preventing division by zero in `1.0f / (1.0f - p)`).
+  - Constructor `Dropout(float p, std::uint32_t seed)`: requires an explicit RNG seed for a deterministic 32-bit integer PRNG (PCG32) for reproducible masks across platforms without `std::bernoulli_distribution` overhead; validates `std::isfinite(p)` and `0.0f <= p && p < 1.0f` (throwing `std::invalid_argument` otherwise, preventing division by zero in `1.0f / (1.0f - p)`).
   - Accessor `float p() const noexcept`: returns the configured drop probability `p`.
+  - Accessor `const Eigen::MatrixXf& cached_mask() const noexcept`: returns read-only access to the internal scaled mask buffer.
   - `Eigen::MatrixXf forward(const Eigen::MatrixXf& input) override`:
     - Validates `input.rows() > 0 && input.cols() > 0` before mutating internal state.
-    - When `!is_training()` or `p == 0.0f`: does not advance `rng_`, records the `(B, D)` shape and `last_forward_was_training_ = false`, and returns `input` unchanged (exact identity).
-    - When `is_training() && p > 0.0f`: samples a Bernoulli keep mask of shape `(B, D)` via `std::mt19937` and `std::bernoulli_distribution(1.0 - static_cast<double>(p))` scaled by `1.0f / (1.0f - p)`, caches the scaled mask, `(B, D)` dimensions, and `last_forward_was_training_ = true`, and returns the elementwise product with `input`.
+    - When `!is_training()` or `p == 0.0f`: does not advance the RNG state, preserves any previously allocated `cached_mask_` buffer capacity, records the `(B, D)` shape and `last_forward_was_training_ = false`, and returns `input` unchanged (exact identity).
+    - When `is_training() && p > 0.0f`: resizes `cached_mask_` to `(B, D)` in place (reusing storage without heap reallocation when `(B, D)` matches the existing buffer shape), draws one 32-bit unsigned integer per element from the seeded PRNG and compares against the `uint64_t` keep threshold for `1.0 - p` to populate `0.0f` or `1.0f / (1.0f - p)`, records `(B, D)` and `last_forward_was_training_ = true`, and returns the elementwise product with `input`.
   - `Eigen::MatrixXf backward(const Eigen::MatrixXf& grad_output) override`:
     - Throws `std::logic_error` if no prior `forward()` succeeded.
     - Throws `std::invalid_argument` if `grad_output` shape differs from the last successful `forward()` shape `(B, D)`.
@@ -88,7 +89,7 @@ Namespace: `ai`
   - `static_assert` type traits (`Dropout` derives from `ai::Module`, non-copyable/non-movable), empty `parameters()`, `zero_grad()` no-op, and polymorphic `std::unique_ptr<ai::Module>` usage.
   - Invalid `p` validation (`p < 0`, `p == 1`, `p > 1`, `NaN`, `+Inf`, `-Inf`).
   - Exact identity for `p == 0.0f` and evaluation mode (`set_training(false)`), including verification that evaluation `forward()` does not advance `rng_`.
-  - Training mode (`0 < p < 1`): bitwise reproducibility with identical `seed`, divergence with distinct `seed`, exact `0` / `x / (1 - p)` scaling in `forward` and `backward`, large-sample unbiasedness check (`(1000, 100)` ones matrix), `backward()` consistency when `set_training()` changes between `forward()` and `backward()`, dynamic shape changes, and error paths preserving prior state.
+  - Training mode (`0 < p < 1`): bitwise reproducibility with identical `seed`, divergence with distinct `seed`, exact `0` / `x / (1 - p)` scaling in `forward` and `backward`, statistical retention-rate (`1 - p`) and unbiasedness checks across multiple `p` values, zero-reallocation buffer reuse (`cached_mask().data()` unchanged across repeated same-shape `forward()` calls and eval/train transitions), `backward()` consistency when `set_training()` changes between `forward()` and `backward()`, dynamic shape changes, and error paths preserving prior state.
   - Central finite-difference gradient checks (`eps = 1e-3f`) on `Dropout` standalone (re-seeding fresh instances per perturbation to hold the Bernoulli mask fixed) and inside `ai::Sequential` (`Linear -> ReLU -> Dropout -> Linear` + `CrossEntropyLoss`).
 - **Unit & integration tests (`tests/test_metrics.cpp`, registered as `metrics`):**
   - `count_correct` and `accuracy`: 0%, partial, and 100% accuracy; deterministic lowest-index tie-breaking; equivalence between raw logits and `LogSoftmax`; `B = 1` and `C = 1` edge cases; and all invalid input checks (`empty`, `NaN`, length mismatch, negative and `>= C` targets).

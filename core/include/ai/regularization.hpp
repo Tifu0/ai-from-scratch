@@ -9,7 +9,6 @@
 
 #include <Eigen/Core>
 #include <cstdint>
-#include <random>
 
 namespace ai {
 
@@ -29,7 +28,7 @@ public:
     /**
      * @brief Constructs a Dropout layer with explicit drop probability and RNG seed.
      * @param p Probability of zeroing each activation; must be finite and in [0.0f, 1.0f).
-     * @param seed Explicit RNG seed passed to std::mt19937 for reproducible masks.
+     * @param seed Explicit RNG seed passed to the internal 32-bit PRNG for reproducible masks.
      * @throws std::invalid_argument If p is non-finite (NaN/Inf), < 0.0f, or >= 1.0f.
      */
     Dropout(float p, std::uint32_t seed);
@@ -39,6 +38,12 @@ public:
      * @return Drop probability p in [0.0f, 1.0f).
      */
     [[nodiscard]] float p() const noexcept;
+
+    /**
+     * @brief Returns read-only access to the internal scaled mask buffer.
+     * @return Const reference to the cached mask matrix.
+     */
+    [[nodiscard]] const Eigen::MatrixXf& cached_mask() const noexcept;
 
     /**
      * @brief Applies inverted dropout in training mode or identity in evaluation mode.
@@ -60,7 +65,8 @@ public:
 
 private:
     float p_;
-    std::mt19937 rng_;
+    std::uint64_t rng_state_{0};
+    std::uint64_t rng_inc_{0};
     Eigen::MatrixXf cached_mask_;
     Eigen::Index last_rows_{0};
     Eigen::Index last_cols_{0};

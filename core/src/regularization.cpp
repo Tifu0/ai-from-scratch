@@ -1,12 +1,15 @@
 #include "ai/regularization.hpp"
 
+#include <bit>
 #include <cmath>
 #include <stdexcept>
-#include <utility>
 
 namespace ai {
 
 namespace {
+
+constexpr std::uint64_t kPcgMultiplier = 6364136223846793005ULL;
+constexpr double kTwoPow32 = 4294967296.0;
 
 float validate_dropout_p(float p) {
     if (!std::isfinite(p) || p < 0.0f || p >= 1.0f) {
@@ -15,14 +18,32 @@ float validate_dropout_p(float p) {
     return p;
 }
 
+std::uint32_t pcg32_next(std::uint64_t& state, std::uint64_t inc) noexcept {
+    const std::uint64_t oldstate = state;
+    state = oldstate * kPcgMultiplier + inc;
+    const std::uint32_t xorshifted =
+        static_cast<std::uint32_t>(((oldstate >> 18U) ^ oldstate) >> 27U);
+    const std::uint32_t rot = static_cast<std::uint32_t>(oldstate >> 59U);
+    return std::rotr(xorshifted, static_cast<int>(rot));
+}
+
 }  // namespace
 
 Dropout::Dropout(float p, std::uint32_t seed)
     : p_(validate_dropout_p(p)),
-      rng_(seed) {}
+      rng_state_(0ULL),
+      rng_inc_((static_cast<std::uint64_t>(seed) << 1U) | 1ULL) {
+    (void)pcg32_next(rng_state_, rng_inc_);
+    rng_state_ += static_cast<std::uint64_t>(seed);
+    (void)pcg32_next(rng_state_, rng_inc_);
+}
 
 float Dropout::p() const noexcept {
     return p_;
+}
+
+const Eigen::MatrixXf& Dropout::cached_mask() const noexcept {
+    return cached_mask_;
 }
 
 Eigen::MatrixXf Dropout::forward(const Eigen::MatrixXf& input) {
@@ -34,23 +55,27 @@ Eigen::MatrixXf Dropout::forward(const Eigen::MatrixXf& input) {
         last_rows_ = input.rows();
         last_cols_ = input.cols();
         last_forward_was_training_ = false;
-        cached_mask_.resize(0, 0);
         return input;
     }
 
     const Eigen::Index rows = input.rows();
     const Eigen::Index cols = input.cols();
     const float scale = 1.0f / (1.0f - p_);
-    std::bernoulli_distribution keep_dist(1.0 - static_cast<double>(p_));
+    const double keep_prob = 1.0 - static_cast<double>(p_);
+    const auto threshold = static_cast<std::uint64_t>(std::llround(keep_prob * kTwoPow32));
 
-    Eigen::MatrixXf mask(rows, cols);
-    float* mask_data = mask.data();
-    const Eigen::Index total = mask.size();
+    cached_mask_.resize(rows, cols);
+    float* mask_data = cached_mask_.data();
+    const Eigen::Index total = cached_mask_.size();
+    std::uint64_t state = rng_state_;
+    const std::uint64_t inc = rng_inc_;
     for (Eigen::Index i = 0; i < total; ++i) {
-        mask_data[i] = keep_dist(rng_) ? scale : 0.0f;
+        mask_data[i] = (static_cast<std::uint64_t>(pcg32_next(state, inc)) < threshold)
+                           ? scale
+                           : 0.0f;
     }
+    rng_state_ = state;
 
-    cached_mask_ = std::move(mask);
     last_rows_ = rows;
     last_cols_ = cols;
     last_forward_was_training_ = true;

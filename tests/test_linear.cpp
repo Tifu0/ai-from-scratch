@@ -229,6 +229,26 @@ void test_batched_forward_backward_and_accumulation() {
     AI_CHECK_MSG(layer.bias().grad.isApprox(expected_db_total, 1e-5f),
           "accumulated bias grad across calls mismatch");
 
+    // Third forward/backward call (B = 1) without zero_grad() verifying multi-step accumulation.
+    Eigen::MatrixXf x3(1, 2);
+    x3 << -1.5f, 2.5f;
+    const Eigen::MatrixXf y3 = layer.forward(x3);
+    AI_CHECK_MSG(y3.rows() == 1 && y3.cols() == 3,
+          "third consecutive forward with varying batch size failed");
+
+    Eigen::MatrixXf dy3(1, 3);
+    dy3 << 0.75f, -1.25f, 0.5f;
+    const Eigen::MatrixXf dx3 = layer.backward(dy3);
+    AI_CHECK_MSG(dx3.isApprox(dy3 * w, 1e-6f),
+          "third batched backward dx mismatch");
+
+    const Eigen::MatrixXf expected_dw_3 = expected_dw_total + dy3.transpose() * x3;
+    const Eigen::MatrixXf expected_db_3 = expected_db_total + dy3.colwise().sum();
+    AI_CHECK_MSG(layer.weight().grad.isApprox(expected_dw_3, 1e-5f),
+          "multi-step accumulated weight grad after 3 calls mismatch");
+    AI_CHECK_MSG(layer.bias().grad.isApprox(expected_db_3, 1e-5f),
+          "multi-step accumulated bias grad after 3 calls mismatch");
+
     layer.zero_grad();
     AI_CHECK_MSG(layer.weight().grad.isZero(0.0f), "zero_grad must zero weight grad");
     AI_CHECK_MSG(layer.bias().grad.isZero(0.0f), "zero_grad must zero bias grad");
@@ -357,12 +377,73 @@ void test_error_handling() {
 
 }  // namespace
 
+void test_backward_atomicity_on_corrupted_parameters() {
+    // 1. Corrupted bias_.grad shape mismatch must leave weight_.grad untouched.
+    {
+        ai::Linear layer(2, 3, ai::InitStrategy::Xavier, 31U, true);
+        std::vector<ai::Parameter*> params = layer.parameters();
+        const Eigen::MatrixXf x = Eigen::MatrixXf::Ones(2, 2);
+        const Eigen::MatrixXf dy = Eigen::MatrixXf::Constant(2, 3, 0.5f);
+        (void)layer.forward(x);
+        (void)layer.backward(dy);
+
+        const Eigen::MatrixXf saved_weight_grad = layer.weight().grad;
+        params[1]->grad = Eigen::MatrixXf::Ones(2, 2);  // Corrupt bias grad shape.
+
+        expect_throws<std::logic_error>(
+            [&]() { (void)layer.backward(dy); },
+            "backward() with mismatched bias_.grad shape must throw std::logic_error");
+        AI_CHECK_MSG(layer.weight().grad.isApprox(saved_weight_grad, 0.0f),
+              "weight_.grad must remain untouched when bias_.grad shape is corrupted");
+    }
+
+    // 2. Resized bias_ (data + grad matching each other, wrong shape for Linear) must be atomic.
+    {
+        ai::Linear layer(2, 3, ai::InitStrategy::Xavier, 37U, true);
+        std::vector<ai::Parameter*> params = layer.parameters();
+        const Eigen::MatrixXf x = Eigen::MatrixXf::Ones(2, 2);
+        const Eigen::MatrixXf dy = Eigen::MatrixXf::Constant(2, 3, 0.5f);
+        (void)layer.forward(x);
+        (void)layer.backward(dy);
+
+        const Eigen::MatrixXf saved_weight_grad = layer.weight().grad;
+        params[1]->data = Eigen::MatrixXf::Zero(2, 3);
+        params[1]->grad = Eigen::MatrixXf::Zero(2, 3);
+
+        expect_throws<std::logic_error>(
+            [&]() { (void)layer.backward(dy); },
+            "backward() with wrong bias_ dimensions must throw std::logic_error");
+        AI_CHECK_MSG(layer.weight().grad.isApprox(saved_weight_grad, 0.0f),
+              "weight_.grad must remain untouched when bias_ dimensions are corrupted");
+    }
+
+    // 3. Corrupted weight_.grad shape mismatch must leave bias_.grad untouched.
+    {
+        ai::Linear layer(2, 3, ai::InitStrategy::Xavier, 41U, true);
+        std::vector<ai::Parameter*> params = layer.parameters();
+        const Eigen::MatrixXf x = Eigen::MatrixXf::Ones(2, 2);
+        const Eigen::MatrixXf dy = Eigen::MatrixXf::Constant(2, 3, 0.5f);
+        (void)layer.forward(x);
+        (void)layer.backward(dy);
+
+        const Eigen::MatrixXf saved_bias_grad = layer.bias().grad;
+        params[0]->grad = Eigen::MatrixXf::Ones(1, 1);  // Corrupt weight grad shape.
+
+        expect_throws<std::logic_error>(
+            [&]() { (void)layer.backward(dy); },
+            "backward() with mismatched weight_.grad shape must throw std::logic_error");
+        AI_CHECK_MSG(layer.bias().grad.isApprox(saved_bias_grad, 0.0f),
+              "bias_.grad must remain untouched when weight_.grad shape is corrupted");
+    }
+}
+
 int main() {
     test_shapes_parameters_and_polymorphism();
     test_initialization_reproducibility_and_variance();
     test_batched_forward_backward_and_accumulation();
     test_finite_difference_gradients();
     test_error_handling();
+    test_backward_atomicity_on_corrupted_parameters();
 
     std::cout << "Linear tests passed.\n";
     return 0;

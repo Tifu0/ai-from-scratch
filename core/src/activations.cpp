@@ -1,10 +1,10 @@
 #include "ai/activations.hpp"
+#include "validation.hpp"
 
 #include <unsupported/Eigen/SpecialFunctions>
 
 #include <cmath>
 #include <stdexcept>
-#include <string>
 
 namespace ai {
 
@@ -15,33 +15,12 @@ constexpr float kInvSqrt2Pi = 0.39894228040143267794f;
 constexpr float kSqrt2OverPi = 0.79788456080286535588f;
 constexpr float kGeluTanhCoeff = 0.044715f;
 
-void validate_forward_input(const Eigen::MatrixXf& input, const char* module_name) {
-    if (input.rows() == 0 || input.cols() == 0) {
-        throw std::invalid_argument(
-            std::string(module_name) + "::forward input must have non-zero rows and columns");
-    }
-}
-
-void validate_backward_input(Eigen::Index cached_rows,
-                             Eigen::Index cached_cols,
-                             const Eigen::MatrixXf& grad_output,
-                             const char* module_name) {
-    if (cached_rows == 0 || cached_cols == 0) {
-        throw std::logic_error(
-            std::string(module_name) + "::backward called before forward");
-    }
-    if (grad_output.rows() != cached_rows || grad_output.cols() != cached_cols) {
-        throw std::invalid_argument(
-            std::string(module_name) + "::backward grad_output shape does not match forward output");
-    }
-}
-
-Eigen::ArrayXXf stable_sigmoid_array(const Eigen::ArrayXXf& x) {
+void write_stable_sigmoid(const Eigen::MatrixXf& input, Eigen::MatrixXf& out) {
     // Using exp(-|x|) keeps exponentials <= 1 in both branches and prevents SIMD lane NaNs.
-    const Eigen::ArrayXXf exp_neg_abs = (-x.abs()).exp();
-    const Eigen::ArrayXXf pos = 1.0f / (1.0f + exp_neg_abs);
-    const Eigen::ArrayXXf neg = exp_neg_abs / (1.0f + exp_neg_abs);
-    return (x >= 0.0f).select(pos, neg);
+    const auto x = input.array();
+    out.resize(input.rows(), input.cols());
+    out.array() = (-x.abs()).exp();
+    out.array() = (x >= 0.0f).select(1.0f, out.array()) / (1.0f + out.array());
 }
 
 float validate_leaky_slope(float negative_slope) {
@@ -72,48 +51,48 @@ GeluApproximation validate_gelu_approximation(GeluApproximation approximation) {
 }  // namespace
 
 Eigen::MatrixXf ReLU::forward(const Eigen::MatrixXf& input) {
-    validate_forward_input(input, "ReLU");
+    detail::validate_forward_input(input, "ReLU");
     cached_input_ = input;
     return input.cwiseMax(0.0f);
 }
 
 Eigen::MatrixXf ReLU::backward(const Eigen::MatrixXf& grad_output) {
-    validate_backward_input(cached_input_.rows(), cached_input_.cols(), grad_output, "ReLU");
+    detail::validate_backward_input(cached_input_.rows(), cached_input_.cols(), grad_output, "ReLU");
     return (cached_input_.array() > 0.0f).select(grad_output.array(), 0.0f).matrix();
 }
 
 Eigen::MatrixXf Sigmoid::forward(const Eigen::MatrixXf& input) {
-    validate_forward_input(input, "Sigmoid");
-    cached_output_ = stable_sigmoid_array(input.array()).matrix();
+    detail::validate_forward_input(input, "Sigmoid");
+    write_stable_sigmoid(input, cached_output_);
     return cached_output_;
 }
 
 Eigen::MatrixXf Sigmoid::backward(const Eigen::MatrixXf& grad_output) {
-    validate_backward_input(cached_output_.rows(), cached_output_.cols(), grad_output, "Sigmoid");
+    detail::validate_backward_input(cached_output_.rows(), cached_output_.cols(), grad_output, "Sigmoid");
     return (grad_output.array() * cached_output_.array() * (1.0f - cached_output_.array()))
         .matrix();
 }
 
 Eigen::MatrixXf Tanh::forward(const Eigen::MatrixXf& input) {
-    validate_forward_input(input, "Tanh");
+    detail::validate_forward_input(input, "Tanh");
     cached_output_ = input.array().tanh().matrix();
     return cached_output_;
 }
 
 Eigen::MatrixXf Tanh::backward(const Eigen::MatrixXf& grad_output) {
-    validate_backward_input(cached_output_.rows(), cached_output_.cols(), grad_output, "Tanh");
+    detail::validate_backward_input(cached_output_.rows(), cached_output_.cols(), grad_output, "Tanh");
     return (grad_output.array() * (1.0f - cached_output_.array().square())).matrix();
 }
 
 Eigen::MatrixXf Identity::forward(const Eigen::MatrixXf& input) {
-    validate_forward_input(input, "Identity");
+    detail::validate_forward_input(input, "Identity");
     cached_rows_ = input.rows();
     cached_cols_ = input.cols();
     return input;
 }
 
 Eigen::MatrixXf Identity::backward(const Eigen::MatrixXf& grad_output) {
-    validate_backward_input(cached_rows_, cached_cols_, grad_output, "Identity");
+    detail::validate_backward_input(cached_rows_, cached_cols_, grad_output, "Identity");
     return grad_output;
 }
 
@@ -121,16 +100,16 @@ LeakyReLU::LeakyReLU(float negative_slope)
     : negative_slope_(validate_leaky_slope(negative_slope)) {}
 
 Eigen::MatrixXf LeakyReLU::forward(const Eigen::MatrixXf& input) {
-    validate_forward_input(input, "LeakyReLU");
+    detail::validate_forward_input(input, "LeakyReLU");
     cached_input_ = input;
-    const Eigen::ArrayXXf x = input.array();
+    const auto x = input.array();
     return (x > 0.0f).select(x, negative_slope_ * x).matrix();
 }
 
 Eigen::MatrixXf LeakyReLU::backward(const Eigen::MatrixXf& grad_output) {
-    validate_backward_input(
+    detail::validate_backward_input(
         cached_input_.rows(), cached_input_.cols(), grad_output, "LeakyReLU");
-    const Eigen::ArrayXXf dy = grad_output.array();
+    const auto dy = grad_output.array();
     return (cached_input_.array() > 0.0f).select(dy, negative_slope_ * dy).matrix();
 }
 
@@ -142,19 +121,18 @@ ELU::ELU(float alpha)
     : alpha_(validate_elu_alpha(alpha)) {}
 
 Eigen::MatrixXf ELU::forward(const Eigen::MatrixXf& input) {
-    validate_forward_input(input, "ELU");
-    const Eigen::ArrayXXf x = input.array();
+    detail::validate_forward_input(input, "ELU");
+    const auto x = input.array();
     // Clamping the exponent argument at 0 prevents transient exp(+x) overflow in SIMD lanes.
-    const Eigen::ArrayXXf neg_branch = alpha_ * (x.min(0.0f).exp() - 1.0f);
-    cached_output_ = (x > 0.0f).select(x, neg_branch).matrix();
+    cached_output_ = (x > 0.0f).select(x, alpha_ * (x.min(0.0f).exp() - 1.0f)).matrix();
     return cached_output_;
 }
 
 Eigen::MatrixXf ELU::backward(const Eigen::MatrixXf& grad_output) {
-    validate_backward_input(
+    detail::validate_backward_input(
         cached_output_.rows(), cached_output_.cols(), grad_output, "ELU");
-    const Eigen::ArrayXXf y = cached_output_.array();
-    const Eigen::ArrayXXf dy = grad_output.array();
+    const auto y = cached_output_.array();
+    const auto dy = grad_output.array();
     // Since alpha > 0, x > 0 is strictly equivalent to y > 0.
     return (y > 0.0f).select(dy, dy * (y + alpha_)).matrix();
 }
@@ -164,54 +142,47 @@ float ELU::alpha() const noexcept {
 }
 
 Eigen::MatrixXf SiLU::forward(const Eigen::MatrixXf& input) {
-    validate_forward_input(input, "SiLU");
-    const Eigen::ArrayXXf s = stable_sigmoid_array(input.array());
+    detail::validate_forward_input(input, "SiLU");
     cached_input_ = input;
-    cached_sigmoid_ = s.matrix();
-    return (input.array() * s).matrix();
+    write_stable_sigmoid(input, cached_sigmoid_);
+    return (input.array() * cached_sigmoid_.array()).matrix();
 }
 
 Eigen::MatrixXf SiLU::backward(const Eigen::MatrixXf& grad_output) {
-    validate_backward_input(
+    detail::validate_backward_input(
         cached_input_.rows(), cached_input_.cols(), grad_output, "SiLU");
-    const Eigen::ArrayXXf x = cached_input_.array();
-    const Eigen::ArrayXXf s = cached_sigmoid_.array();
-    const Eigen::ArrayXXf deriv = s + x * s * (1.0f - s);
-    return (grad_output.array() * deriv).matrix();
+    const auto x = cached_input_.array();
+    const auto s = cached_sigmoid_.array();
+    return (grad_output.array() * (s + x * s * (1.0f - s))).matrix();
 }
 
 GELU::GELU(GeluApproximation approximation)
     : approximation_(validate_gelu_approximation(approximation)) {}
 
 Eigen::MatrixXf GELU::forward(const Eigen::MatrixXf& input) {
-    validate_forward_input(input, "GELU");
+    detail::validate_forward_input(input, "GELU");
     cached_input_ = input;
-    const Eigen::ArrayXXf x = input.array();
+    const auto x = input.array();
     if (approximation_ == GeluApproximation::Exact) {
-        const Eigen::ArrayXXf cdf = 0.5f * (1.0f + (x * kInvSqrt2).erf());
-        return (x * cdf).matrix();
+        return (0.5f * x * (1.0f + (x * kInvSqrt2).erf())).matrix();
     }
-    const Eigen::ArrayXXf u = kSqrt2OverPi * (x + kGeluTanhCoeff * x.cube());
-    const Eigen::ArrayXXf t = u.tanh();
-    return (0.5f * x * (1.0f + t)).matrix();
+    return (0.5f * x * (1.0f + (kSqrt2OverPi * (x + kGeluTanhCoeff * x.cube())).tanh())).matrix();
 }
 
 Eigen::MatrixXf GELU::backward(const Eigen::MatrixXf& grad_output) {
-    validate_backward_input(
+    detail::validate_backward_input(
         cached_input_.rows(), cached_input_.cols(), grad_output, "GELU");
-    const Eigen::ArrayXXf x = cached_input_.array();
-    const Eigen::ArrayXXf dy = grad_output.array();
+    const auto x = cached_input_.array();
+    const auto dy = grad_output.array();
     if (approximation_ == GeluApproximation::Exact) {
-        const Eigen::ArrayXXf cdf = 0.5f * (1.0f + (x * kInvSqrt2).erf());
-        const Eigen::ArrayXXf pdf = kInvSqrt2Pi * (-0.5f * x.square()).exp();
-        return (dy * (cdf + x * pdf)).matrix();
+        return (dy * (0.5f * (1.0f + (x * kInvSqrt2).erf()) +
+                      (kInvSqrt2Pi * x) * (-0.5f * x.square()).exp()))
+            .matrix();
     }
-    const Eigen::ArrayXXf x_sq = x.square();
-    const Eigen::ArrayXXf u = kSqrt2OverPi * (x + kGeluTanhCoeff * x * x_sq);
-    const Eigen::ArrayXXf t = u.tanh();
-    const Eigen::ArrayXXf du_dx = kSqrt2OverPi * (1.0f + 3.0f * kGeluTanhCoeff * x_sq);
-    const Eigen::ArrayXXf deriv = 0.5f * (1.0f + t) + 0.5f * x * (1.0f - t.square()) * du_dx;
-    return (dy * deriv).matrix();
+    const auto x_sq = x.square();
+    const Eigen::ArrayXXf t = (kSqrt2OverPi * (x + kGeluTanhCoeff * x * x_sq)).tanh();
+    const auto du_dx = kSqrt2OverPi * (1.0f + 3.0f * kGeluTanhCoeff * x_sq);
+    return (dy * (0.5f * (1.0f + t) + 0.5f * x * (1.0f - t.square()) * du_dx)).matrix();
 }
 
 GeluApproximation GELU::approximation() const noexcept {

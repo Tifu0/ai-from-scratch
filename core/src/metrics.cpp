@@ -1,4 +1,5 @@
 #include "ai/metrics.hpp"
+#include "validation.hpp"
 
 #include <stdexcept>
 
@@ -83,20 +84,9 @@ EvaluationResult evaluate_impl(Module& model, DataLoader& loader, LossFn& loss_f
 }  // namespace
 
 Eigen::Index count_correct(const Eigen::MatrixXf& logits, const Eigen::VectorXi& targets) {
-    if (logits.rows() == 0 || logits.cols() == 0) {
-        throw std::invalid_argument("count_correct logits must have non-zero rows and columns");
-    }
+    detail::validate_classification_inputs(logits, targets, "count_correct");
     if (logits.array().isNaN().any()) {
         throw std::invalid_argument("count_correct logits must not contain NaN values");
-    }
-    if (targets.size() != logits.rows()) {
-        throw std::invalid_argument("count_correct targets size must match logits row count");
-    }
-
-    const auto target_indices = targets.array().cast<Eigen::Index>();
-    if ((target_indices < 0).any() || (target_indices >= logits.cols()).any()) {
-        throw std::invalid_argument(
-            "count_correct target class index out of range [0, C - 1]");
     }
 
     Eigen::Index correct = 0;

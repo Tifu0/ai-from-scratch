@@ -28,7 +28,7 @@ Namespace: `ai` | Type: `class Sequential : public Module`
   - `at(std::size_t index) -> Module&` and `at(std::size_t index) const -> const Module&`: bounds-checked element access; throws `std::out_of_range` if `index >= size()`.
   - `operator[](std::size_t index) -> Module&` and `operator[](std::size_t index) const -> const Module&`: unchecked direct indexed access assuming `index < size()`.
 - **Overridden `Module` interface:**
-  - `forward(const Eigen::MatrixXf& input) -> Eigen::MatrixXf`: requires non-empty container and non-empty 2D input (`rows() > 0 && cols() > 0`), sequentially applies each child `forward()` from index `0` to `size() - 1` without redundant container-level matrix copies, and records `(last_output_rows_, last_output_cols_)` only after the entire chain succeeds.
+  - `forward(const Eigen::MatrixXf& input) -> Eigen::MatrixXf`: requires non-empty container and non-empty 2D input (`rows() > 0 && cols() > 0`), sequentially applies each child `forward()` from index `0` to `size() - 1` without redundant container-level matrix copies, and records `(last_output_rows_, last_output_cols_)` only after the entire chain succeeds (providing the basic exception guarantee).
   - `backward(const Eigen::MatrixXf& grad_output) -> Eigen::MatrixXf`: requires non-empty container, a prior completed `forward()` call, and exact shape agreement with `(last_output_rows_, last_output_cols_)`; sequentially propagates `grad_output` in reverse order from index `size() - 1` down to `0` and returns the gradient with respect to the container input.
   - `parameters() -> std::vector<Parameter*>`: collects and concatenates `Parameter*` pointers from children in index order `0 .. size() - 1`, validating that no child returns a `nullptr` entry. Inherited `Module::zero_grad()` clears gradients across all collected parameters.
   - `set_training(bool training) -> void`: updates `Module::set_training(training)` and propagates `set_training(training)` to every child module in order (including nested `Sequential` instances).
@@ -48,7 +48,7 @@ Namespace: `ai` | Type: `class Sequential : public Module`
 - **Backward chain rule:** Given upstream gradient $\frac{\partial L}{\partial Y}$, reverse-order backpropagation evaluates $\frac{\partial L}{\partial X_i} = J_{f_i}^T \frac{\partial L}{\partial X_{i+1}}$ for $i = N-1, \dots, 0$ while accumulating each child's local parameter gradients $\frac{\partial L}{\partial \theta_i}$.
 - **Numerical stability & state invariants:**
   - `Sequential` introduces no numerical approximations or extra floating-point operations beyond calling its child modules in exact forward and reverse order.
-  - If an exception is thrown during `forward()`, `(last_output_rows_, last_output_cols_)` is not left reflecting a partial/invalid run (`0, 0` until a full `forward()` chain completes).
+  - **Basic exception guarantee (`forward()`):** If child module $k$ throws during `forward()`, earlier children $0 \dots k-1$ may have already updated their internal forward caches, while `(last_output_rows_, last_output_cols_)` remains `(0, 0)` until a full `forward()` chain completes, blocking subsequent `backward()` calls on inconsistent partial state.
   - **Training mode invariant:** Every child module owned by `Sequential` (including modules added while `is_training() == false` and nested `Sequential` containers) always shares the container's training flag unless mutated externally.
 
 ## 5. Error Handling & Edge Cases
@@ -57,7 +57,7 @@ Namespace: `ai` | Type: `class Sequential : public Module`
 - **Out-of-bounds inspection:** `at(index)` (mutable and `const`) throws `std::out_of_range` if `index >= size()`.
 - **Empty container execution:** `forward()` and `backward()` throw `std::logic_error` when `empty()` is `true`. `parameters()` returns an empty vector and `zero_grad()` is a safe no-op when empty.
 - **Empty input matrix in `forward()`:** Throws `std::invalid_argument` if `input.rows() == 0` or `input.cols() == 0`.
-- **Child shape errors in `forward()`:** Propagates any exception thrown by a child module without recording output dimensions.
+- **Child shape errors in `forward()`:** Propagates any exception thrown by a child module under the basic exception guarantee, keeping `(last_output_rows_, last_output_cols_)` cleared at `(0, 0)` so `backward()` throws `std::logic_error` until a subsequent `forward()` succeeds.
 - **`backward()` before `forward()`:** Throws `std::logic_error` if no prior `forward()` call has completed successfully.
 - **Gradient shape mismatch in `backward()`:** Throws `std::invalid_argument` if `grad_output.rows() != last_output_rows_` or `grad_output.cols() != last_output_cols_` (including empty matrices).
 - **Null parameter pointer from child:** `parameters()` throws `std::logic_error` if any child module returns a `nullptr` entry in its parameter list.

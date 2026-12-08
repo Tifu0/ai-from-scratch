@@ -1,4 +1,5 @@
 #include "ai/losses.hpp"
+#include "validation.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -15,24 +16,6 @@ Reduction validate_reduction(Reduction reduction, const char* class_name) {
     return reduction;
 }
 
-void validate_classification_inputs(const Eigen::MatrixXf& matrix,
-                                    const Eigen::VectorXi& targets,
-                                    const char* caller_name) {
-    if (matrix.rows() == 0 || matrix.cols() == 0) {
-        throw std::invalid_argument(
-            std::string(caller_name) + " input matrix must have non-zero rows and columns");
-    }
-    if (targets.size() != matrix.rows()) {
-        throw std::invalid_argument(
-            std::string(caller_name) + " targets size must match input batch size");
-    }
-    const auto target_indices = targets.array().cast<Eigen::Index>();
-    if ((target_indices < 0).any() || (target_indices >= matrix.cols()).any()) {
-        throw std::invalid_argument(
-            std::string(caller_name) + " target class index out of range [0, C - 1]");
-    }
-}
-
 float reduction_scale(Reduction reduction, Eigen::Index count) noexcept {
     return reduction == Reduction::Mean ? 1.0f / static_cast<float>(count) : 1.0f;
 }
@@ -42,9 +25,7 @@ float reduction_scale(Reduction reduction, Eigen::Index count) noexcept {
 NLLLoss::NLLLoss(Reduction reduction)
     : reduction_(validate_reduction(reduction, "NLLLoss")) {}
 
-float NLLLoss::forward(const Eigen::MatrixXf& log_probs, const Eigen::VectorXi& targets) {
-    validate_classification_inputs(log_probs, targets, "NLLLoss::forward");
-
+float NLLLoss::forward_unchecked(const Eigen::MatrixXf& log_probs, const Eigen::VectorXi& targets) {
     const Eigen::Index batch_size = log_probs.rows();
     float loss_sum = 0.0f;
     for (Eigen::Index i = 0; i < batch_size; ++i) {
@@ -54,6 +35,11 @@ float NLLLoss::forward(const Eigen::MatrixXf& log_probs, const Eigen::VectorXi& 
     cached_targets_ = targets;
     cached_cols_ = log_probs.cols();
     return loss_sum * reduction_scale(reduction_, batch_size);
+}
+
+float NLLLoss::forward(const Eigen::MatrixXf& log_probs, const Eigen::VectorXi& targets) {
+    detail::validate_classification_inputs(log_probs, targets, "NLLLoss::forward");
+    return forward_unchecked(log_probs, targets);
 }
 
 Eigen::MatrixXf NLLLoss::backward() const {
@@ -80,9 +66,9 @@ CrossEntropyLoss::CrossEntropyLoss(Reduction reduction)
 
 float CrossEntropyLoss::forward(const Eigen::MatrixXf& logits, const Eigen::VectorXi& targets) {
     // Validate both inputs before mutating log_softmax_ so failures preserve prior state.
-    validate_classification_inputs(logits, targets, "CrossEntropyLoss::forward");
-    const Eigen::MatrixXf log_probs = log_softmax_.forward(logits);
-    return nll_loss_.forward(log_probs, targets);
+    detail::validate_classification_inputs(logits, targets, "CrossEntropyLoss::forward");
+    const Eigen::MatrixXf log_probs = log_softmax_.forward_unchecked(logits);
+    return nll_loss_.forward_unchecked(log_probs, targets);
 }
 
 Eigen::MatrixXf CrossEntropyLoss::backward() {

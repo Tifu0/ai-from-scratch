@@ -69,6 +69,33 @@ void test_zero_grad_and_accumulate() {
     Eigen::MatrixXf expected = g1 + g2;
     AI_CHECK_MSG(param.grad.isApprox(expected, 1e-6f), "accumulated grad mismatch");
 
+    // Accumulate an Eigen expression directly without constructing a temporary MatrixXf.
+    param.accumulate_grad(g1 + g2);
+    AI_CHECK_MSG(param.grad.isApprox(2.0f * expected, 1e-6f),
+          "expression accumulate_grad mismatch");
+
+    // Accumulate a matrix product via accumulate_grad_noalias.
+    Eigen::MatrixXf a(3, 2);
+    a << 1.0f, -0.5f,
+         2.0f,  1.5f,
+        -1.0f,  0.5f;
+    Eigen::MatrixXf b(3, 2);
+    b << 0.5f,  1.0f,
+        -1.0f,  2.0f,
+         1.5f, -0.5f;
+    param.zero_grad();
+    param.accumulate_grad_noalias(a.transpose() * b);
+    const Eigen::MatrixXf expected_prod = a.transpose() * b;
+    AI_CHECK_MSG(param.grad.isApprox(expected_prod, 1e-6f),
+          "accumulate_grad_noalias GEMM mismatch");
+
+    // Accumulate a rowwise/colwise reduction expression (1 x 2).
+    ai::Parameter bias_param(1, 2);
+    bias_param.accumulate_grad_noalias(a.colwise().sum());
+    const Eigen::MatrixXf expected_colsum = a.colwise().sum();
+    AI_CHECK_MSG(bias_param.grad.isApprox(expected_colsum, 1e-6f),
+          "accumulate_grad_noalias colwise sum mismatch");
+
     param.zero_grad();
     AI_CHECK_MSG(param.grad.isZero(0.0f), "zero_grad should clear grad");
     AI_CHECK_MSG(param.shapes_match(), "zero_grad should preserve shape match");
@@ -103,6 +130,18 @@ void test_error_handling() {
     Eigen::MatrixXf right_delta = Eigen::MatrixXf::Ones(2, 3);
     expect_throws<std::logic_error>(
         [&]() { param.accumulate_grad(right_delta); }, "broken internal shape invariant must throw");
+    expect_throws<std::invalid_argument>(
+        [&]() { empty_param.accumulate_grad_noalias(delta); },
+        "accumulate_grad_noalias on empty param must throw");
+    expect_throws<std::invalid_argument>(
+        [&]() {
+            ai::Parameter p(2, 3);
+            p.accumulate_grad_noalias(wrong_delta);
+        },
+        "accumulate_grad_noalias delta shape mismatch must throw");
+    expect_throws<std::logic_error>(
+        [&]() { param.accumulate_grad_noalias(right_delta); },
+        "accumulate_grad_noalias broken internal shape invariant must throw");
 }
 
 }  // namespace

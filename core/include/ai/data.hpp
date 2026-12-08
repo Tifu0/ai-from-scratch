@@ -8,11 +8,16 @@
 #include <Eigen/Core>
 #include <cstdint>
 #include <filesystem>
+#include <initializer_list>
 #include <optional>
 #include <random>
+#include <span>
 #include <vector>
 
 namespace ai {
+
+/// Row-major float32 matrix type used for sample-contiguous dataset storage.
+using RowMajorMatrixXf = Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
 
 /**
  * @brief Mini-batch pair holding batched feature rows and integer class targets.
@@ -54,12 +59,23 @@ public:
 
     /**
      * @brief Extracts a mini-batch corresponding to the requested sample indices.
-     * @param indices Non-empty list of zero-based sample indices in [0, size() - 1].
+     * @param indices Non-empty span of zero-based sample indices in [0, size() - 1].
      * @return Batch with inputs of shape (indices.size(), feature_dim()) and matching targets.
      * @throws std::invalid_argument If indices is empty.
      * @throws std::out_of_range If any index lies outside [0, size() - 1].
      */
-    [[nodiscard]] virtual Batch get_batch(const std::vector<Eigen::Index>& indices) const = 0;
+    [[nodiscard]] virtual Batch get_batch(std::span<const Eigen::Index> indices) const = 0;
+
+    /**
+     * @brief Convenience overload forwarding a braced index list to get_batch(std::span).
+     * @param indices Braced list of zero-based sample indices in [0, size() - 1].
+     * @return Batch with inputs of shape (indices.size(), feature_dim()) and matching targets.
+     * @throws std::invalid_argument If indices is empty.
+     * @throws std::out_of_range If any index lies outside [0, size() - 1].
+     */
+    [[nodiscard]] Batch get_batch(std::initializer_list<Eigen::Index> indices) const {
+        return get_batch(std::span<const Eigen::Index>(indices.begin(), indices.size()));
+    }
 
 protected:
     /**
@@ -79,11 +95,11 @@ class TensorDataset final : public Dataset {
 public:
     /**
      * @brief Constructs a TensorDataset taking ownership of inputs and targets.
-     * @param inputs Feature matrix of shape (N, D) with N > 0 and D > 0.
+     * @param inputs Row-major feature matrix of shape (N, D) with N > 0 and D > 0.
      * @param targets Integer target vector of length N.
      * @throws std::invalid_argument If inputs has zero rows or columns, or targets.size() != inputs.rows().
      */
-    TensorDataset(Eigen::MatrixXf inputs, Eigen::VectorXi targets);
+    TensorDataset(RowMajorMatrixXf inputs, Eigen::VectorXi targets);
 
     TensorDataset(const TensorDataset&) = delete;
     TensorDataset& operator=(const TensorDataset&) = delete;
@@ -118,20 +134,22 @@ public:
      */
     [[nodiscard]] Eigen::Index feature_dim() const noexcept override;
 
+    using Dataset::get_batch;
+
     /**
      * @brief Gathers a mini-batch of rows and targets for the specified sample indices.
-     * @param indices Non-empty sample index list with entries in [0, size() - 1].
+     * @param indices Non-empty sample index span with entries in [0, size() - 1].
      * @return Batch containing copied rows (B, D) and targets (B).
      * @throws std::invalid_argument If indices is empty.
      * @throws std::out_of_range If any index is negative or >= size().
      */
-    [[nodiscard]] Batch get_batch(const std::vector<Eigen::Index>& indices) const override;
+    [[nodiscard]] Batch get_batch(std::span<const Eigen::Index> indices) const override;
 
     /**
-     * @brief Returns read-only access to the underlying (N, D) feature matrix.
-     * @return Const reference to the stored inputs matrix.
+     * @brief Returns read-only access to the underlying row-major (N, D) feature matrix.
+     * @return Const reference to the stored row-major inputs matrix.
      */
-    [[nodiscard]] const Eigen::MatrixXf& inputs() const noexcept;
+    [[nodiscard]] const RowMajorMatrixXf& inputs() const noexcept;
 
     /**
      * @brief Returns read-only access to the underlying length-N target vector.
@@ -140,7 +158,7 @@ public:
     [[nodiscard]] const Eigen::VectorXi& targets() const noexcept;
 
 private:
-    Eigen::MatrixXf inputs_;
+    RowMajorMatrixXf inputs_;
     Eigen::VectorXi targets_;
 };
 

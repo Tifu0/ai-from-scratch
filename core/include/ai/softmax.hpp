@@ -42,6 +42,8 @@ private:
     Eigen::MatrixXf cached_output_;
 };
 
+class CrossEntropyLoss;
+
 /**
  * @brief Batched row-wise LogSoftmax normalization layer.
  *
@@ -69,6 +71,10 @@ public:
     Eigen::MatrixXf backward(const Eigen::MatrixXf& grad_output) override;
 
 private:
+    friend class CrossEntropyLoss;
+
+    Eigen::MatrixXf forward_unchecked(const Eigen::MatrixXf& input);
+
     Eigen::MatrixXf cached_output_;
 };
 
