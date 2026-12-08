@@ -459,6 +459,17 @@ void test_elu_exact_values_and_stability() {
           "ELU backward at 0 must be alpha");
     AI_CHECK_MSG(approx_equal(dx_extreme(0, 2), 1.0f, 1e-6f, 0.0f),
           "ELU backward at +1000 must be 1");
+
+    // Near-zero negative precision (AUD-013): exp(x) - 1 cancels near 0^- whereas expm1 preserves it.
+    Eigen::MatrixXf x_near_zero(1, 3);
+    x_near_zero << -1e-8f, -1e-7f, -1e-10f;
+    const Eigen::MatrixXf y_near_zero = elu.forward(x_near_zero);
+    for (Eigen::Index c = 0; c < x_near_zero.cols(); ++c) {
+        const float expected = static_cast<float>(
+            static_cast<double>(kAlpha) * std::expm1(static_cast<double>(x_near_zero(0, c))));
+        AI_CHECK_MSG(approx_equal(y_near_zero(0, c), expected, 1e-15f, 1e-6f),
+              "ELU near 0^- must match double expm1 precision without cancellation");
+    }
 }
 
 void test_silu_exact_values_and_stability() {
@@ -655,7 +666,95 @@ void test_gelu_exact_values_and_stability() {
               "GELU(Tanh) backward at 0 must be 0.5");
         AI_CHECK_MSG(approx_equal(dx_extreme(0, 2), 1.0f, 1e-6f, 0.0f),
               "GELU(Tanh) backward at +1000 must be 1");
+
+        // Extreme magnitude 0 * Inf guard (AUD-013): |x| = 1e20f / 1e30f overflows x^2 to +Inf.
+        Eigen::MatrixXf x_huge(1, 4);
+        x_huge << -1e30f, -1e20f, 1e20f, 1e30f;
+        Eigen::MatrixXf dy_huge(1, 4);
+        dy_huge << 2.5f, -3.0f, 1.5f, -4.0f;
+        (void)gelu.forward(x_huge);
+        const Eigen::MatrixXf dx_huge = gelu.backward(dy_huge);
+        for (Eigen::Index c = 0; c < dx_huge.cols(); ++c) {
+            AI_CHECK_MSG(std::isfinite(dx_huge(0, c)),
+                  "GELU(Tanh) backward at |x| >= 1e20 must remain finite (no 0 * Inf NaN)");
+        }
+        AI_CHECK_MSG(approx_equal(dx_huge(0, 0), 0.0f, 1e-6f, 0.0f),
+              "GELU(Tanh) backward at -1e30 must be 0");
+        AI_CHECK_MSG(approx_equal(dx_huge(0, 1), 0.0f, 1e-6f, 0.0f),
+              "GELU(Tanh) backward at -1e20 must be 0");
+        AI_CHECK_MSG(approx_equal(dx_huge(0, 2), 1.5f, 1e-6f, 0.0f),
+              "GELU(Tanh) backward at +1e20 must equal dy");
+        AI_CHECK_MSG(approx_equal(dx_huge(0, 3), -4.0f, 1e-6f, 0.0f),
+              "GELU(Tanh) backward at +1e30 must equal dy");
     }
+}
+
+void test_nan_and_inf_policy() {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+
+    auto verify_nan_propagation = [&](ai::Module& mod, const char* name, bool backward_depends_on_x = true) {
+        Eigen::MatrixXf x_nan(1, 2);
+        x_nan << nan, 0.5f;
+        const Eigen::MatrixXf y_nan = mod.forward(x_nan);
+        AI_CHECK_MSG(std::isnan(y_nan(0, 0)) && std::isfinite(y_nan(0, 1)), name);
+
+        Eigen::MatrixXf dy_valid = Eigen::MatrixXf::Ones(1, 2);
+        const Eigen::MatrixXf dx_from_xnan = mod.backward(dy_valid);
+        if (backward_depends_on_x) {
+            AI_CHECK_MSG(std::isnan(dx_from_xnan(0, 0)) && std::isfinite(dx_from_xnan(0, 1)), name);
+        } else {
+            AI_CHECK_MSG(dx_from_xnan.isApprox(dy_valid, 0.0f), name);
+        }
+
+        Eigen::MatrixXf x_fin(1, 2);
+        x_fin << 0.5f, -0.5f;
+        (void)mod.forward(x_fin);
+        Eigen::MatrixXf dy_nan(1, 2);
+        dy_nan << nan, 1.0f;
+        const Eigen::MatrixXf dx_from_dynan = mod.backward(dy_nan);
+        AI_CHECK_MSG(std::isnan(dx_from_dynan(0, 0)) && std::isfinite(dx_from_dynan(0, 1)), name);
+    };
+
+    ai::ReLU relu;
+    ai::Sigmoid sigmoid;
+    ai::Tanh tanh_act;
+    ai::Identity identity;
+    ai::LeakyReLU leaky(0.2f);
+    ai::ELU elu(1.0f);
+    ai::SiLU silu;
+    ai::GELU gelu_exact(ai::GeluApproximation::Exact);
+    ai::GELU gelu_tanh(ai::GeluApproximation::Tanh);
+
+    verify_nan_propagation(relu, "ReLU must propagate NaN");
+    verify_nan_propagation(sigmoid, "Sigmoid must propagate NaN");
+    verify_nan_propagation(tanh_act, "Tanh must propagate NaN");
+    verify_nan_propagation(identity, "Identity must propagate NaN", false);
+    verify_nan_propagation(leaky, "LeakyReLU must propagate NaN");
+    verify_nan_propagation(elu, "ELU must propagate NaN");
+    verify_nan_propagation(silu, "SiLU must propagate NaN");
+    verify_nan_propagation(gelu_exact, "GELU(Exact) must propagate NaN");
+    verify_nan_propagation(gelu_tanh, "GELU(Tanh) must propagate NaN");
+
+    // Documented +/-Inf behavior
+    Eigen::MatrixXf x_inf(1, 2);
+    x_inf << -inf, inf;
+    const Eigen::MatrixXf y_relu = relu.forward(x_inf);
+    AI_CHECK_MSG(y_relu(0, 0) == 0.0f && std::isinf(y_relu(0, 1)) && y_relu(0, 1) > 0.0f,
+          "ReLU +/-Inf limits mismatch");
+    const Eigen::MatrixXf y_sig = sigmoid.forward(x_inf);
+    AI_CHECK_MSG(y_sig(0, 0) == 0.0f && y_sig(0, 1) == 1.0f,
+          "Sigmoid +/-Inf limits mismatch");
+    const Eigen::MatrixXf y_tanh = tanh_act.forward(x_inf);
+    AI_CHECK_MSG(y_tanh(0, 0) == -1.0f && y_tanh(0, 1) == 1.0f,
+          "Tanh +/-Inf limits mismatch");
+    const Eigen::MatrixXf y_elu = elu.forward(x_inf);
+    AI_CHECK_MSG(approx_equal(y_elu(0, 0), -1.0f, 1e-6f, 0.0f) &&
+              std::isinf(y_elu(0, 1)) && y_elu(0, 1) > 0.0f,
+          "ELU +/-Inf limits mismatch");
+    const Eigen::MatrixXf y_silu = silu.forward(x_inf);
+    AI_CHECK_MSG(std::isnan(y_silu(0, 0)) && std::isinf(y_silu(0, 1)) && y_silu(0, 1) > 0.0f,
+          "SiLU(-Inf) yields IEEE 0*-Inf NaN and SiLU(+Inf) yields +Inf");
 }
 
 template <typename ActivationT>
@@ -840,6 +939,7 @@ int main() {
     test_elu_exact_values_and_stability();
     test_silu_exact_values_and_stability();
     test_gelu_exact_values_and_stability();
+    test_nan_and_inf_policy();
     test_dynamic_shape_transitions();
     test_finite_difference_gradients();
     test_error_handling();

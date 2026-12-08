@@ -362,6 +362,92 @@ void test_mse_loss_exact_values() {
     }
 }
 
+void test_double_accumulation_precision_and_nan_inf() {
+    // 1. Large-batch float32 summation drift test (AUD-014):
+    // 2^24 + 9999 * 1.0 stalls at 2^24 in float32 accumulation, but is exact in double.
+    {
+        constexpr Eigen::Index kBatch = 10000;
+        Eigen::MatrixXf log_probs = Eigen::MatrixXf::Constant(kBatch, 2, -1.0f);
+        log_probs(0, 0) = -16777216.0f;  // -(2^24)
+        const Eigen::VectorXi targets = Eigen::VectorXi::Zero(kBatch);
+
+        ai::NLLLoss nll_sum(ai::Reduction::Sum);
+        ai::NLLLoss nll_mean(ai::Reduction::Mean);
+        const float sum_loss = nll_sum.forward(log_probs, targets);
+        const float mean_loss = nll_mean.forward(log_probs, targets);
+        AI_CHECK_MSG(approx_equal(sum_loss, 16787215.0f, 0.5f, 0.0f),
+              "NLLLoss Sum must accumulate in double without float32 cancellation");
+        AI_CHECK_MSG(approx_equal(mean_loss, 1678.7215f, 1e-3f, 0.0f),
+              "NLLLoss Mean must accumulate in double without float32 cancellation");
+
+        Eigen::MatrixXf pred = Eigen::MatrixXf::Constant(kBatch, 1, 1.0f);
+        pred(0, 0) = 4096.0f;  // 4096^2 = 2^24
+        const Eigen::MatrixXf mse_targets = Eigen::MatrixXf::Zero(kBatch, 1);
+
+        ai::MSELoss mse_sum(ai::Reduction::Sum);
+        ai::MSELoss mse_mean(ai::Reduction::Mean);
+        const float mse_sum_loss = mse_sum.forward(pred, mse_targets);
+        const float mse_mean_loss = mse_mean.forward(pred, mse_targets);
+        AI_CHECK_MSG(approx_equal(mse_sum_loss, 16787215.0f, 0.5f, 0.0f),
+              "MSELoss Sum must accumulate in double without float32 cancellation");
+        AI_CHECK_MSG(approx_equal(mse_mean_loss, 1678.7215f, 1e-3f, 0.0f),
+              "MSELoss Mean must accumulate in double without float32 cancellation");
+    }
+
+    // 2. Documented NaN / +/-Inf propagation policy (AUD-013).
+    {
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+
+        ai::NLLLoss nll(ai::Reduction::Mean);
+        Eigen::MatrixXf lp(2, 3);
+        lp << -1.0f, nan, -2.0f,
+              -0.5f, -1.5f, -2.5f;
+        Eigen::VectorXi t_unselected(2);
+        t_unselected << 0, 1;
+        AI_CHECK_MSG(std::isfinite(nll.forward(lp, t_unselected)),
+              "NLLLoss with NaN in unselected column must remain finite");
+
+        Eigen::VectorXi t_selected(2);
+        t_selected << 1, 0;
+        AI_CHECK_MSG(std::isnan(nll.forward(lp, t_selected)),
+              "NLLLoss with NaN at selected target must propagate NaN");
+
+        lp(0, 1) = -inf;
+        AI_CHECK_MSG(std::isinf(nll.forward(lp, t_selected)) && nll.forward(lp, t_selected) > 0.0f,
+              "NLLLoss with -Inf at selected target must propagate +Inf");
+
+        ai::CrossEntropyLoss ce(ai::Reduction::Mean);
+        Eigen::MatrixXf ce_logits(2, 3);
+        ce_logits << 1.0f, nan, -1.0f,
+                     0.2f, 0.3f, 0.4f;
+        AI_CHECK_MSG(std::isnan(ce.forward(ce_logits, t_unselected)),
+              "CrossEntropyLoss with NaN logit in row must propagate NaN");
+        const Eigen::MatrixXf ce_grad = ce.backward();
+        for (Eigen::Index c = 0; c < 3; ++c) {
+            AI_CHECK_MSG(std::isnan(ce_grad(0, c)) && std::isfinite(ce_grad(1, c)),
+                  "CrossEntropyLoss NaN gradient must stay isolated to NaN row");
+        }
+
+        ce_logits(0, 1) = inf;
+        AI_CHECK_MSG(std::isnan(ce.forward(ce_logits, t_unselected)),
+              "CrossEntropyLoss with +Inf logit must yield NaN via LogSoftmax Inf-Inf");
+
+        ai::MSELoss mse(ai::Reduction::Mean);
+        Eigen::MatrixXf mse_p(1, 2);
+        mse_p << nan, 1.0f;
+        Eigen::MatrixXf mse_t = Eigen::MatrixXf::Zero(1, 2);
+        AI_CHECK_MSG(std::isnan(mse.forward(mse_p, mse_t)),
+              "MSELoss with NaN prediction must propagate NaN");
+        AI_CHECK_MSG(std::isnan(mse.backward()(0, 0)),
+              "MSELoss backward with NaN prediction must propagate NaN");
+
+        mse_p(0, 0) = -inf;
+        AI_CHECK_MSG(std::isinf(mse.forward(mse_p, mse_t)) && mse.forward(mse_p, mse_t) > 0.0f,
+              "MSELoss with +/-Inf must propagate +Inf");
+    }
+}
+
 void test_dynamic_shape_transitions() {
     ai::NLLLoss nll;
     ai::CrossEntropyLoss ce;
@@ -775,6 +861,7 @@ int main() {
     test_cross_entropy_exact_values_and_equivalence();
     test_cross_entropy_stability_and_shift_invariance();
     test_mse_loss_exact_values();
+    test_double_accumulation_precision_and_nan_inf();
     test_dynamic_shape_transitions();
     test_error_handling();
     test_finite_difference_gradients();

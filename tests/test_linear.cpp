@@ -345,6 +345,9 @@ void test_error_handling() {
     expect_throws<std::invalid_argument>(
         []() { ai::Linear(4, -3, ai::InitStrategy::Xavier, 1U); },
         "out_features < 0 must throw std::invalid_argument");
+    expect_throws<std::invalid_argument>(
+        []() { ai::Linear(4, 3, static_cast<ai::InitStrategy>(99), 1U); },
+        "Invalid InitStrategy must throw std::invalid_argument");
 
     ai::Linear layer(3, 2, ai::InitStrategy::He, 11U);
 

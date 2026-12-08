@@ -167,8 +167,6 @@ void test_cli_defaults_and_parsing() {
             "--dropout", "0.25",
             "--optimizer", "adamw",
             "--lr", "0.002",
-            "--momentum", "0.9",
-            "--nesterov",
             "--weight-decay", "0.01",
             "--beta1", "0.85",
             "--beta2", "0.99",
@@ -187,7 +185,6 @@ void test_cli_defaults_and_parsing() {
               "hidden_dims 128,64,32 mismatch");
         AI_CHECK_MSG(multi_cfg.mlp.activation == ai::mlp::ActivationType::GELU, "activation gelu mismatch");
         AI_CHECK_MSG(approx_equal(multi_cfg.mlp.dropout, 0.25f), "dropout mismatch");
-        AI_CHECK_MSG(multi_cfg.optimizer.nesterov, "nesterov mismatch");
         AI_CHECK_MSG(approx_equal(multi_cfg.optimizer.weight_decay, 0.01f), "weight_decay mismatch");
         AI_CHECK_MSG(approx_equal(multi_cfg.optimizer.beta1, 0.85f), "beta1 mismatch");
         AI_CHECK_MSG(approx_equal(multi_cfg.optimizer.beta2, 0.99f), "beta2 mismatch");
@@ -202,6 +199,24 @@ void test_cli_defaults_and_parsing() {
               "--num-classes must set both CLIConfig::num_classes and mlp.num_classes");
         AI_CHECK_MSG(!multi_cfg.train.shuffle, "--no-shuffle must disable shuffle");
         AI_CHECK_MSG(multi_cfg.train.drop_last, "--drop-last must enable drop_last");
+
+        const auto sgd_opts_cfg = parse_vector({
+            "ai_mlp", "--optimizer", "sgd", "--momentum", "0.9", "--nesterov", "--weight-decay", "1e-4"
+        });
+        AI_CHECK_MSG(sgd_opts_cfg.optimizer.type == ai::mlp::OptimizerType::SGD,
+              "sgd_opts_cfg optimizer mismatch");
+        AI_CHECK_MSG(approx_equal(sgd_opts_cfg.optimizer.momentum, 0.9f), "SGD momentum mismatch");
+        AI_CHECK_MSG(sgd_opts_cfg.optimizer.nesterov, "SGD nesterov mismatch");
+        AI_CHECK_MSG(approx_equal(sgd_opts_cfg.optimizer.weight_decay, 1e-4f), "SGD weight_decay mismatch");
+
+        // Subnormal positive float32 value (AUD-011) and argc == 0 handling (AUD-015).
+        const auto subnormal_cfg = parse_vector({"ai_mlp", "--lr", "1e-40"});
+        AI_CHECK_MSG(std::isfinite(subnormal_cfg.optimizer.lr) && subnormal_cfg.optimizer.lr > 0.0f,
+              "Valid float32 subnormal --lr 1e-40 must be accepted");
+
+        const auto zero_argc_cfg = ai::mlp::parse_args(0, nullptr);
+        AI_CHECK_MSG(zero_argc_cfg.mlp.input_dim == 784 && !zero_argc_cfg.show_help,
+              "parse_args(0, nullptr) must return default CLIConfig");
 
         const ai::mlp::DatasetPaths resolved = ai::mlp::resolve_dataset_paths(multi_cfg);
         AI_CHECK_MSG(resolved.train_images == std::filesystem::path("tr_img.idx"),
@@ -242,6 +257,16 @@ void test_cli_defaults_and_parsing() {
         AI_CHECK_MSG(usage.find("--hidden") != std::string::npos &&
                   usage.find("--optimizer") != std::string::npos,
               "usage_text must document CLI flags");
+
+        // to_string coverage including invalid enum fallback (AUD-015).
+        AI_CHECK_MSG(ai::mlp::to_string(ai::mlp::ActivationType::SiLU) == "silu",
+              "to_string(SiLU) mismatch");
+        AI_CHECK_MSG(ai::mlp::to_string(static_cast<ai::mlp::ActivationType>(99)) == "unknown",
+              "to_string invalid ActivationType must return unknown");
+        AI_CHECK_MSG(ai::mlp::to_string(ai::mlp::OptimizerType::AdamW) == "adamw",
+              "to_string(AdamW) mismatch");
+        AI_CHECK_MSG(ai::mlp::to_string(static_cast<ai::mlp::OptimizerType>(99)) == "unknown",
+              "to_string invalid OptimizerType must return unknown");
     }
 }
 
@@ -282,6 +307,20 @@ void test_cli_validation_errors() {
         {"ai_mlp", "--max-train", "0"},
         {"ai_mlp", "--max-test", "-1"},
         {"ai_mlp", "--num-classes", "0"},
+        // Strict float parsing (AUD-011): reject leading whitespace, hex floats, and underflow-to-zero.
+        {"ai_mlp", "--lr", "  0.01"},
+        {"ai_mlp", "--lr", "\t0.01"},
+        {"ai_mlp", "--lr", "0x1p-2"},
+        {"ai_mlp", "--lr", "1e-50"},
+        {"ai_mlp", "--lr", "0.01abc"},
+        // Optimizer-incompatible flags in either order (AUD-011).
+        {"ai_mlp", "--optimizer", "adamw", "--momentum", "0.9"},
+        {"ai_mlp", "--momentum", "0.9", "--optimizer", "adamw"},
+        {"ai_mlp", "--optimizer", "adam", "--nesterov"},
+        {"ai_mlp", "--nesterov", "--optimizer", "adamw"},
+        {"ai_mlp", "--optimizer", "sgd", "--beta1", "0.8"},
+        {"ai_mlp", "--beta2", "0.99", "--optimizer", "sgd"},
+        {"ai_mlp", "--optimizer", "sgd", "--eps", "1e-7"},
     };
 
     for (const auto& args : invalid_invocations) {
@@ -289,6 +328,13 @@ void test_cli_validation_errors() {
             [&]() { (void)parse_vector(args); },
             "Invalid CLI argument must throw std::invalid_argument");
     }
+
+    // Null argv entry must throw std::invalid_argument (AUD-015).
+    char prog[] = "ai_mlp";
+    char* bad_argv[] = {prog, nullptr};
+    expect_throws<std::invalid_argument>(
+        [&]() { (void)ai::mlp::parse_args(2, bad_argv); },
+        "Null argv entry must throw std::invalid_argument");
 }
 
 void test_model_and_optimizer_factories() {
@@ -401,27 +447,34 @@ void test_model_and_optimizer_factories() {
               "Different seeds must yield distinct initializations");
     }
 
-    // 5. All activation types build cleanly.
+    // 5. All activation types build cleanly with expected concrete module types (AUD-015).
     {
-        const ai::mlp::ActivationType acts[] = {
-            ai::mlp::ActivationType::ReLU,
-            ai::mlp::ActivationType::LeakyReLU,
-            ai::mlp::ActivationType::ELU,
-            ai::mlp::ActivationType::Sigmoid,
-            ai::mlp::ActivationType::Tanh,
-            ai::mlp::ActivationType::SiLU,
-            ai::mlp::ActivationType::GELU,
-        };
-        for (const auto act : acts) {
+        auto verify_act = [](ai::mlp::ActivationType act, auto check_fn) {
             ai::mlp::MLPConfig cfg;
             cfg.input_dim = 4;
             cfg.num_classes = 2;
             cfg.hidden_dims = {8};
             cfg.activation = act;
             const auto model = ai::mlp::build_mlp(cfg);
+            AI_CHECK_MSG(model->size() == 3, "1-hidden MLP must have 3 modules");
+            AI_CHECK_MSG(check_fn(&model->at(1)), "Built MLP concrete activation module mismatch");
             AI_CHECK_MSG(model->forward(Eigen::MatrixXf::Ones(3, 4)).cols() == 2,
                   "Built MLP forward output shape mismatch");
-        }
+        };
+        verify_act(ai::mlp::ActivationType::ReLU,
+                   [](const ai::Module* m) { return dynamic_cast<const ai::ReLU*>(m) != nullptr; });
+        verify_act(ai::mlp::ActivationType::LeakyReLU,
+                   [](const ai::Module* m) { return dynamic_cast<const ai::LeakyReLU*>(m) != nullptr; });
+        verify_act(ai::mlp::ActivationType::ELU,
+                   [](const ai::Module* m) { return dynamic_cast<const ai::ELU*>(m) != nullptr; });
+        verify_act(ai::mlp::ActivationType::Sigmoid,
+                   [](const ai::Module* m) { return dynamic_cast<const ai::Sigmoid*>(m) != nullptr; });
+        verify_act(ai::mlp::ActivationType::Tanh,
+                   [](const ai::Module* m) { return dynamic_cast<const ai::Tanh*>(m) != nullptr; });
+        verify_act(ai::mlp::ActivationType::SiLU,
+                   [](const ai::Module* m) { return dynamic_cast<const ai::SiLU*>(m) != nullptr; });
+        verify_act(ai::mlp::ActivationType::GELU,
+                   [](const ai::Module* m) { return dynamic_cast<const ai::GELU*>(m) != nullptr; });
     }
 
     // 6. Invalid MLPConfig throws std::invalid_argument.
@@ -692,6 +745,46 @@ void test_trainer_convergence_and_determinism() {
         AI_CHECK_MSG(summary.test_metrics.has_value() && summary.test_metrics->accuracy > 0.90f,
               "SGD+Nesterov+Dropout test accuracy must exceed 0.90");
         AI_CHECK_MSG(model->is_training(), "Training mode must be preserved after test evaluation");
+    }
+
+    // 3. train_mlp with shuffle=false and drop_last=true (AUD-015).
+    {
+        // 30 samples, batch_size=12, drop_last=true -> 2 full batches (24 samples), 6 dropped.
+        ai::mlp::MLPConfig mlp_cfg;
+        mlp_cfg.input_dim = 2;
+        mlp_cfg.num_classes = 3;
+        mlp_cfg.hidden_dims = {16};
+        mlp_cfg.activation = ai::mlp::ActivationType::SiLU;
+        mlp_cfg.seed = 55U;
+
+        ai::mlp::OptimizerConfig opt_cfg;
+        opt_cfg.type = ai::mlp::OptimizerType::AdamW;
+        opt_cfg.lr = 1e-2f;
+
+        ai::mlp::TrainConfig train_cfg;
+        train_cfg.batch_size = 12;
+        train_cfg.epochs = 10;
+        train_cfg.shuffle = false;
+        train_cfg.drop_last = true;
+        train_cfg.seed = 999U;
+
+        auto m1 = ai::mlp::build_mlp(mlp_cfg);
+        auto o1 = ai::mlp::build_optimizer(opt_cfg, m1->parameters());
+        const ai::mlp::TrainSummary s1 =
+            ai::mlp::train_mlp(*m1, *o1, train_ds, train_cfg, nullptr, &test_ds);
+
+        // Changing seed when shuffle=false and dropout=0 must yield identical loss trajectory.
+        train_cfg.seed = 111U;
+        auto m2 = ai::mlp::build_mlp(mlp_cfg);
+        auto o2 = ai::mlp::build_optimizer(opt_cfg, m2->parameters());
+        const ai::mlp::TrainSummary s2 =
+            ai::mlp::train_mlp(*m2, *o2, train_ds, train_cfg, nullptr, &test_ds);
+
+        AI_CHECK_MSG(s1.history.size() == 10, "drop_last training must complete 10 epochs");
+        AI_CHECK_MSG(s1.history.back().train_loss < s1.history.front().train_loss,
+              "train_mlp with shuffle=false and drop_last=true must decrease loss");
+        AI_CHECK_MSG(s1.history.back().train_loss == s2.history.back().train_loss,
+              "shuffle=false training must ignore train_cfg.seed");
     }
 }
 

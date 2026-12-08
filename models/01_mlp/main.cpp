@@ -4,7 +4,6 @@
 
 #include "ai/data.hpp"
 
-#include <algorithm>
 #include <exception>
 #include <iomanip>
 #include <iostream>
@@ -52,13 +51,32 @@ int main(int argc, char* argv[]) {
                 "Training and test IDX datasets have mismatched feature dimensions");
         }
 
+        const int train_min_target = train_dataset.targets().minCoeff();
+        const int train_max_target = train_dataset.targets().maxCoeff();
+        if (train_min_target < 0) {
+            throw std::invalid_argument("Training dataset contains negative class label");
+        }
+
         config.mlp.input_dim = train_dataset.feature_dim();
         if (config.num_classes.has_value()) {
             config.mlp.num_classes = *config.num_classes;
         } else {
-            const int max_target = std::max(train_dataset.targets().maxCoeff(),
-                                            test_dataset.targets().maxCoeff());
-            config.mlp.num_classes = static_cast<Eigen::Index>(max_target) + 1;
+            config.mlp.num_classes = static_cast<Eigen::Index>(train_max_target) + 1;
+        }
+
+        if (static_cast<Eigen::Index>(train_max_target) >= config.mlp.num_classes) {
+            throw std::invalid_argument(
+                "Training dataset contains class label " + std::to_string(train_max_target) +
+                " outside [0, " + std::to_string(config.mlp.num_classes - 1) + "]");
+        }
+
+        const int test_min_target = test_dataset.targets().minCoeff();
+        const int test_max_target = test_dataset.targets().maxCoeff();
+        if (test_min_target < 0 ||
+            static_cast<Eigen::Index>(test_max_target) >= config.mlp.num_classes) {
+            throw std::invalid_argument(
+                "Test dataset contains unseen or out-of-range class label outside [0, " +
+                std::to_string(config.mlp.num_classes - 1) + "]");
         }
 
         auto model = ai::mlp::build_mlp(config.mlp);

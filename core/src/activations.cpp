@@ -53,12 +53,16 @@ GeluApproximation validate_gelu_approximation(GeluApproximation approximation) {
 Eigen::MatrixXf ReLU::forward(const Eigen::MatrixXf& input) {
     detail::validate_forward_input(input, "ReLU");
     cached_input_ = input;
-    return input.cwiseMax(0.0f);
+    const auto x = input.array();
+    // Use comparison mask so NaN propagates as NaN instead of being clamped to 0.
+    return (x <= 0.0f).select(0.0f, x).matrix();
 }
 
 Eigen::MatrixXf ReLU::backward(const Eigen::MatrixXf& grad_output) {
     detail::validate_backward_input(cached_input_.rows(), cached_input_.cols(), grad_output, "ReLU");
-    return (cached_input_.array() > 0.0f).select(grad_output.array(), 0.0f).matrix();
+    const auto x = cached_input_.array();
+    const auto dy = grad_output.array();
+    return (x > 0.0f).select(dy, (x <= 0.0f).select(0.0f, x)).matrix();
 }
 
 Eigen::MatrixXf Sigmoid::forward(const Eigen::MatrixXf& input) {
@@ -103,14 +107,16 @@ Eigen::MatrixXf LeakyReLU::forward(const Eigen::MatrixXf& input) {
     detail::validate_forward_input(input, "LeakyReLU");
     cached_input_ = input;
     const auto x = input.array();
-    return (x > 0.0f).select(x, negative_slope_ * x).matrix();
+    // Use (x <= 0) mask so NaN propagates as NaN even if negative_slope_ == 0.0f.
+    return (x <= 0.0f).select(negative_slope_ * x, x).matrix();
 }
 
 Eigen::MatrixXf LeakyReLU::backward(const Eigen::MatrixXf& grad_output) {
     detail::validate_backward_input(
         cached_input_.rows(), cached_input_.cols(), grad_output, "LeakyReLU");
+    const auto x = cached_input_.array();
     const auto dy = grad_output.array();
-    return (cached_input_.array() > 0.0f).select(dy, negative_slope_ * dy).matrix();
+    return (x > 0.0f).select(dy, (x <= 0.0f).select(negative_slope_ * dy, x)).matrix();
 }
 
 float LeakyReLU::negative_slope() const noexcept {
@@ -123,8 +129,9 @@ ELU::ELU(float alpha)
 Eigen::MatrixXf ELU::forward(const Eigen::MatrixXf& input) {
     detail::validate_forward_input(input, "ELU");
     const auto x = input.array();
-    // Clamping the exponent argument at 0 prevents transient exp(+x) overflow in SIMD lanes.
-    cached_output_ = (x > 0.0f).select(x, alpha_ * (x.min(0.0f).exp() - 1.0f)).matrix();
+    // Clamping the exponent argument at 0 prevents transient exp(+x) overflow in SIMD lanes;
+    // expm1 avoids cancellation near 0^-, and (x <= 0) mask preserves NaN propagation.
+    cached_output_ = (x <= 0.0f).select(alpha_ * x.min(0.0f).expm1(), x).matrix();
     return cached_output_;
 }
 
@@ -181,8 +188,11 @@ Eigen::MatrixXf GELU::backward(const Eigen::MatrixXf& grad_output) {
     }
     const auto x_sq = x.square();
     const Eigen::ArrayXXf t = (kSqrt2OverPi * (x + kGeluTanhCoeff * x * x_sq)).tanh();
+    const auto sech_sq = 1.0f - t.square();
     const auto du_dx = kSqrt2OverPi * (1.0f + 3.0f * kGeluTanhCoeff * x_sq);
-    return (dy * (0.5f * (1.0f + t) + 0.5f * x * (1.0f - t.square()) * du_dx)).matrix();
+    // When tanh saturates (sech_sq == 0, e.g. |x| >= 1e20f), guard 0 * Inf -> 0 while preserving NaN.
+    const auto tail = (sech_sq == 0.0f).select(0.0f, 0.5f * x * sech_sq * du_dx);
+    return (dy * (0.5f * (1.0f + t) + tail)).matrix();
 }
 
 GeluApproximation GELU::approximation() const noexcept {

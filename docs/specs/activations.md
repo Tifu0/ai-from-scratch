@@ -59,7 +59,7 @@ All operations are fully vectorized over `(B, D)` matrices using Eigen array exp
   - Forward: $Y_{i,j} = X_{i,j}$ if $X_{i,j} > 0$, else $\gamma X_{i,j}$.
   - Backward: $dX_{i,j} = dY_{i,j}$ if $X_{i,j} > 0$, else $\gamma dY_{i,j}$.
 - **`ELU` (parameter $\alpha > 0$):**
-  - Forward: $Y_{i,j} = X_{i,j}$ if $X_{i,j} > 0$, else $\alpha (\exp(\min(X_{i,j}, 0)) - 1)$. Clamping the exponential argument at $0$ prevents overflow in SIMD lanes for large positive $X$, while $X \le 0$ keeps $\exp(X) \in (0, 1]$.
+  - Forward: $Y_{i,j} = X_{i,j}$ if $X_{i,j} > 0$, else $\alpha \operatorname{expm1}(\min(X_{i,j}, 0))$. Clamping the exponential argument at $0$ prevents overflow in SIMD lanes for large positive $X$, while evaluating $\exp(X) - 1$ via `expm1` avoids catastrophic cancellation for negative inputs near $0^-$.
   - Backward: since $\alpha > 0$, $X_{i,j} > 0 \iff Y_{i,j} > 0$; thus $dX_{i,j} = dY_{i,j}$ if $Y_{i,j} > 0$, else $dY_{i,j} (Y_{i,j} + \alpha)$.
 - **`SiLU` (Swish with $\beta = 1$):**
   - Forward: $S = \sigma(X)$ using the branch-stabilized sigmoid formulation, and $Y = X \odot S$.
@@ -70,9 +70,12 @@ All operations are fully vectorized over `(B, D)` matrices using Eigen array exp
     - Backward: $dX = dY \odot \left(\frac{1}{2}\left(1 + \operatorname{erf}\left(\frac{X}{\sqrt{2}}\right)\right) + \frac{X}{\sqrt{2\pi}} \odot \exp\left(-\frac{1}{2} X^2\right)\right)$.
   - Tanh approximate mode (`GeluApproximation::Tanh`, with $c = \sqrt{2/\pi}$ and $k = 0.044715$):
     - Forward: $U = c (X + k X^3)$, $T = \tanh(U)$, $Y = \frac{1}{2} X \odot (1 + T)$.
-    - Backward: $dX = dY \odot \left(\frac{1}{2}(1 + T) + \frac{1}{2} X \odot (1 - T^2) \odot c (1 + 3 k X^2)\right)$.
-- **Numerical invariants:**
-  - `Sigmoid`, `Tanh`, `ELU`, `SiLU`, and both `GELU` modes produce finite outputs and finite gradients without `NaN` or `Inf` for extreme inputs such as `-1000.0f` and `+1000.0f`.
+    - Backward: $dX = dY \odot \left(\frac{1}{2}(1 + T) + \frac{1}{2} X \odot (1 - T^2) \odot c (1 + 3 k X^2)\right)$, guarding the saturation regime $1 - T^2 = 0$ (such as $|X| \ge 10^{20}$ where $X^2$ overflows to $+\infty$) so the second term evaluates to $0$ rather than $0 \cdot \infty = \text{NaN}$.
+- **Numerical invariants & `NaN` / `±Inf` policy:**
+  - `Sigmoid`, `Tanh`, `ELU`, `SiLU`, and both `GELU` modes produce finite outputs and finite gradients without `NaN` or `Inf` for extreme finite inputs such as `-1000.0f` and `+1000.0f`; `GELU(Tanh)::backward` additionally produces finite gradients (`0` for negative extreme inputs, `1` for positive extreme inputs, scaled by `dY`) at extreme finite magnitudes such as `±1e20f` and `±1e30f`.
+  - `forward()` and `backward()` assume finite runtime tensors and do not perform full-matrix `std::isfinite` / `isNaN` validation scans on hot paths.
+  - On `NaN` inputs or upstream gradients, IEEE-754 `NaN` propagation applies consistently across all eight activations (comparison masks preserve `NaN` rather than silently clamping `NaN` to `0`; `Identity::backward` equals `dY`, so `NaN` in `X` propagates to `Y` in `forward()` and `NaN` in `dY` propagates to `dX` in `backward()`).
+  - On `±Inf` inputs, bounded/piecewise activations follow their IEEE-754 limits (`Sigmoid` saturates to `1`/`0`, `Tanh` to `±1`, `ELU` to `+Inf`/`-alpha`, `ReLU` to `+Inf`/`0`), whereas unbounded products `SiLU(-Inf)` and `GELU(-Inf)` yield `NaN` via IEEE-754 `(-Inf) * 0`.
   - All activations are deterministic and leave `parameters()` empty.
 
 ## 5. Error Handling & Edge Cases
@@ -91,7 +94,7 @@ All operations are fully vectorized over `(B, D)` matrices using Eigen array exp
   - Constructor validation and getter checks for `LeakyReLU`, `ELU`, and `GELU` (defaults, valid custom values, and invalid/non-finite arguments throwing `std::invalid_argument`).
   - Exact analytical forward and backward value checks for single-sample (`B = 1`) and multi-sample (`B > 1`) batches across all eight activations (including both `GELU` modes).
   - Dynamic shape adaptation checks varying both `B` and `D` across consecutive `forward()` / `backward()` calls.
-  - Extreme-value numerical stability checks (`-1000.0f` and `+1000.0f`) for `Sigmoid`, `ELU`, `SiLU`, and both `GELU` modes verifying finite outputs and finite gradients without `NaN` or `Inf`.
+  - Extreme-value numerical stability checks (`-1000.0f` and `+1000.0f`) for `Sigmoid`, `ELU`, `SiLU`, and both `GELU` modes verifying finite outputs and finite gradients without `NaN` or `Inf`, `ELU::forward` near `0^-` (e.g., `-1e-8f`) verified against `double` `std::expm1`, `GELU(Tanh)::backward` at `±1e20f` and `±1e30f` verifying finite `0`/`1` gradients without `0 * Inf` `NaN`, and explicit `NaN` / `±Inf` propagation checks.
   - Error-path checks for empty `forward()` inputs (`0 x D`, `B x 0`, `0 x 0`), `backward()` before `forward()` (`std::logic_error`), and `backward()` shape mismatches (`std::invalid_argument`).
 - **Finite-difference gradient checks:**
   - Evaluate scalar objective $L(X) = \sum_{i,j} Y_{i,j} U_{i,j}$ with fixed non-uniform upstream matrix $U$ across all eight activations (and both `GELU` modes).
