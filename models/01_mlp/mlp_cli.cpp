@@ -1,10 +1,8 @@
 #include "mlp_cli.hpp"
 
-#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -27,13 +25,21 @@ float parse_float(std::string_view text, std::string_view flag) {
     if (text.empty()) {
         throw std::invalid_argument(std::string("Empty float value for ") + std::string(flag));
     }
-    const std::string copy(text);
-    char* end = nullptr;
-    errno = 0;
-    const float value = std::strtof(copy.c_str(), &end);
-    if (end != copy.c_str() + copy.size() || errno == ERANGE || !std::isfinite(value)) {
+    float value = 0.0f;
+    const char* begin = text.data();
+    const char* end = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, value, std::chars_format::general);
+    if (ptr != end || !std::isfinite(value)) {
         throw std::invalid_argument(
-            std::string("Invalid finite float value '") + copy + "' for " + std::string(flag));
+            std::string("Invalid finite float value '") + std::string(text) + "' for " +
+            std::string(flag));
+    }
+    // Accept valid float32 subnormals (result_out_of_range with non-zero finite value)
+    // while rejecting values that underflow completely to zero or overflow.
+    if (ec != std::errc{} && !(ec == std::errc::result_out_of_range && value != 0.0f)) {
+        throw std::invalid_argument(
+            std::string("Invalid finite float value '") + std::string(text) + "' for " +
+            std::string(flag));
     }
     return value;
 }
@@ -174,6 +180,11 @@ DatasetPaths resolve_dataset_paths(const CLIConfig& config) {
 CLIConfig parse_args(int argc, char* argv[]) {
     CLIConfig config;
     bool lr_explicit = false;
+    bool momentum_explicit = false;
+    bool nesterov_explicit = false;
+    bool beta1_explicit = false;
+    bool beta2_explicit = false;
+    bool eps_explicit = false;
 
     for (int i = 1; i < argc; ++i) {
         if (argv[i] == nullptr) {
@@ -208,19 +219,24 @@ CLIConfig parse_args(int argc, char* argv[]) {
         } else if (arg == "--momentum") {
             config.optimizer.momentum =
                 parse_non_negative_float(require_value(i, argc, argv, arg), arg);
+            momentum_explicit = true;
         } else if (arg == "--nesterov") {
             config.optimizer.nesterov = true;
+            nesterov_explicit = true;
         } else if (arg == "--weight-decay") {
             config.optimizer.weight_decay =
                 parse_non_negative_float(require_value(i, argc, argv, arg), arg);
         } else if (arg == "--beta1") {
             config.optimizer.beta1 =
                 parse_unit_interval_open_right(require_value(i, argc, argv, arg), arg);
+            beta1_explicit = true;
         } else if (arg == "--beta2") {
             config.optimizer.beta2 =
                 parse_unit_interval_open_right(require_value(i, argc, argv, arg), arg);
+            beta2_explicit = true;
         } else if (arg == "--eps") {
             config.optimizer.eps = parse_positive_float(require_value(i, argc, argv, arg), arg);
+            eps_explicit = true;
         } else if (arg == "--batch-size") {
             config.train.batch_size = parse_positive_index(require_value(i, argc, argv, arg), arg);
         } else if (arg == "--epochs") {
@@ -251,6 +267,18 @@ CLIConfig parse_args(int argc, char* argv[]) {
             throw std::invalid_argument(std::string("Unknown or unexpected argument: ") +
                                         std::string(arg));
         }
+    }
+
+    if (config.optimizer.type != OptimizerType::SGD &&
+        (momentum_explicit || nesterov_explicit)) {
+        throw std::invalid_argument(
+            std::string("--momentum and --nesterov are only valid with --optimizer sgd (got --optimizer ") +
+            std::string(to_string(config.optimizer.type)) + ")");
+    }
+    if (config.optimizer.type == OptimizerType::SGD &&
+        (beta1_explicit || beta2_explicit || eps_explicit)) {
+        throw std::invalid_argument(
+            "--beta1, --beta2, and --eps are only valid with --optimizer adam or adamw (got --optimizer sgd)");
     }
 
     if (!lr_explicit && config.optimizer.type == OptimizerType::SGD) {

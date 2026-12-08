@@ -61,7 +61,8 @@ struct DatasetPaths {
  * @param argv Argument vector passed from main().
  * @return Populated and validated CLIConfig.
  * @throws std::invalid_argument On unknown flags, unexpected positional arguments, missing option
- *         values, malformed numbers, or out-of-range hyperparameters.
+ *         values, malformed or leading-whitespace/hex numbers, out-of-range hyperparameters,
+ *         null argv entries, or optimizer-incompatible hyperparameter flags.
  */
 [[nodiscard]] CLIConfig parse_args(int argc, char* argv[]);
 

@@ -78,7 +78,7 @@ Namespace: `ai` | Types: `enum class InitStrategy`, `class Linear : public Modul
   - RNG determinism (same seed matches bitwise; different seeds differ), zero-initialized bias, and empirical variance sanity checks for both `InitStrategy::He` and `InitStrategy::Xavier`.
   - Analytical `forward` outputs for single-sample and multi-sample batches (`B > 1`), with and without bias, and consecutive calls with differing batch sizes.
   - Analytical `backward` outputs (`dX`), `weight_.grad`, `bias_.grad`, multi-step gradient accumulation across consecutive `backward()` calls, and `zero_grad()` reset.
-  - Error paths: `in_features <= 0`, `out_features <= 0`, empty batch `forward`, wrong `input.cols()`, `backward()` before `forward()`, mismatched `grad_output` rows or columns, and atomic gradient preservation when `weight_` or `bias_` shapes are externally corrupted prior to `backward()`.
+  - Error paths: `in_features <= 0`, `out_features <= 0`, invalid `InitStrategy`, empty batch `forward`, wrong `input.cols()`, `backward()` before `forward()`, mismatched `grad_output` rows or columns, and atomic gradient preservation when `weight_` or `bias_` shapes are externally corrupted prior to `backward()`.
 - **Finite-difference gradient checks:**
   - Evaluate scalar objective $L(X, W, b) = \sum_{i,j} Y_{i,j} U_{i,j}$ with fixed non-uniform upstream matrix $U$ (so `dY = U`) across both `use_bias = true` and `use_bias = false`.
   - Perturb every entry of `X`, `W`, and `b` using central finite differences ($\varepsilon = 10^{-3}$) and assert agreement between analytic and numerical gradients within relative tolerance `1e-3` and absolute tolerance `1e-4` (32-bit float precision).
