@@ -8,6 +8,12 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(AI_BUILD_TESTS "Build unit and gradient-checking tests" ON)
 option(AI_BUILD_MODELS "Build model executables" ON)
+option(AI_ENABLE_NATIVE_ARCH "Enable native CPU ISA optimizations (-march=native or /arch:AVX2) in non-Debug builds" OFF)
+option(AI_ENABLE_OPENMP "Enable OpenMP parallelization for Eigen via OpenMP::OpenMP_CXX" OFF)
+
+if(AI_ENABLE_OPENMP)
+    find_package(OpenMP REQUIRED)
+endif()
 
 # Locate Eigen3 (local build/install path first, then system, then FetchContent fallback)
 if(NOT DEFINED Eigen3_DIR)
@@ -34,6 +40,16 @@ else()
         GIT_SHALLOW    TRUE
     )
     FetchContent_MakeAvailable(Eigen)
+
+    # Treat FetchContent Eigen headers as system includes so strict project warnings do not fail on Eigen 3.4.0 internals.
+    if(TARGET eigen)
+        get_target_property(_eigen_include_dirs eigen INTERFACE_INCLUDE_DIRECTORIES)
+        if(_eigen_include_dirs)
+            set_target_properties(eigen PROPERTIES
+                INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_eigen_include_dirs}"
+            )
+        endif()
+    endif()
 endif()
 
 add_subdirectory(core)

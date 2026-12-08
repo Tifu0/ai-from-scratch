@@ -1,0 +1,166 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  STRICT_WARNINGS: >-
+    -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion
+    -Wshadow -Wdouble-promotion -Wold-style-cast -Werror
+
+jobs:
+  linux-matrix:
+    name: Linux (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Debug + Strict Warnings
+            build_type: Debug
+            cmake_args: -DAI_ENABLE_NATIVE_ARCH=ON
+          - label: Release + Native Arch
+            build_type: Release
+            cmake_args: -DAI_ENABLE_NATIVE_ARCH=ON
+          - label: Release + OpenMP
+            build_type: Release
+            cmake_args: -DAI_ENABLE_OPENMP=ON
+          - label: Core Only (AI_BUILD_MODELS=OFF)
+            build_type: Release
+            cmake_args: -DAI_BUILD_MODELS=OFF
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libeigen3-dev ninja-build
+
+      - name: Configure CMake
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            ${{ matrix.cmake_args }} \
+            -DCMAKE_CXX_FLAGS="${STRICT_WARNINGS}"
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Run CTest
+        run: ctest --test-dir build --output-on-failure
+
+  eigen-3-4-parity:
+    name: Eigen 3.4.0 FetchContent Parity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build
+
+      - name: Configure Debug (FetchContent Eigen 3.4.0 + Strict -Werror)
+        run: |
+          cmake -B build-debug -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_DISABLE_FIND_PACKAGE_Eigen3=ON \
+            -DAI_ENABLE_NATIVE_ARCH=ON \
+            -DCMAKE_CXX_FLAGS="${STRICT_WARNINGS}"
+
+      - name: Build Debug
+        run: cmake --build build-debug --parallel
+
+      - name: Run CTest Debug
+        run: ctest --test-dir build-debug --output-on-failure
+
+      - name: Configure Release (FetchContent Eigen 3.4.0 + Native Arch + Strict -Werror)
+        run: |
+          cmake -B build-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_DISABLE_FIND_PACKAGE_Eigen3=ON \
+            -DAI_ENABLE_NATIVE_ARCH=ON \
+            -DCMAKE_CXX_FLAGS="${STRICT_WARNINGS}"
+
+      - name: Build Release
+        run: cmake --build build-release --parallel
+
+      - name: Run CTest Release
+        run: ctest --test-dir build-release --output-on-failure
+
+  linux-sanitizers:
+    name: Linux ASan + UBSan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libeigen3-dev ninja-build
+
+      - name: Configure with ASan and UBSan
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Run CTest under ASan + UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:check_initialization_order=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build --output-on-failure
+
+  doxygen:
+    name: Doxygen Strict Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Doxygen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends doxygen
+
+      - name: Run Doxygen (WARN_AS_ERROR = YES)
+        run: doxygen Doxyfile
+
+  windows-msvc:
+    name: Windows MSVC (Debug & Release AVX2)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure MSVC
+        run: |
+          cmake -B build -DAI_ENABLE_NATIVE_ARCH=ON
+
+      - name: Build & Test Debug
+        run: |
+          cmake --build build --config Debug --parallel
+          ctest --test-dir build -C Debug --output-on-failure
+
+      - name: Build & Test Release
+        run: |
+          cmake --build build --config Release --parallel
+          ctest --test-dir build -C Release --output-on-failure

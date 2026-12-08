@@ -245,7 +245,7 @@ Batch TensorDataset::get_batch(const std::vector<Eigen::Index>& indices) const {
     }
 
     Batch batch;
-    batch.inputs = inputs_(indices, Eigen::placeholders::all);
+    batch.inputs = inputs_(indices, Eigen::indexing::all);
     batch.targets = targets_(indices);
     return batch;
 }
