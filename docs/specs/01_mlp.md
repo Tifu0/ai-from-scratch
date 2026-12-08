@@ -10,19 +10,19 @@
 Stage 1 provides a modular static library (`ai_mlp_lib`) and CLI executable (`ai_mlp`) under namespace `ai::mlp` to construct, train, and evaluate configurable Multi-Layer Perceptrons over big-endian IDX binary datasets (MNIST, Fashion-MNIST, KMNIST, EMNIST, and synthetic `ai::Dataset` instances).
 
 - **In scope (`models/01_mlp/`):**
-  - Declarative factory functions building `ai::Sequential` MLP topologies and decoupled `ai::Optimizer` instances from validated configuration structs.
-  - Dataset-agnostic epoch training and evaluation engine reusing `ai::DataLoader`, `ai::CrossEntropyLoss`, `ai::count_correct`, and `ai::evaluate`, decoupled from CLI parsing and console I/O.
+  - Stage 1 MLP configuration (`MLPConfig`) and topology builder (`build_mlp`) composing `ai_core` layers (`ai::Linear`, `ai::make_activation`, `ai::Dropout`), while re-exporting generic activation/optimizer configuration types and factories (`ActivationType`, `OptimizerType`, `OptimizerConfig`, `recommended_init`, `to_string`, `build_optimizer`) from `ai_core` (`core/include/ai/factories.hpp`).
+  - Thin Stage 1 wrapper `train_mlp` validating non-empty `ai::Sequential` inputs and delegating supervised training to `ai::fit` (`core/include/ai/trainer.hpp`), re-exporting `TrainConfig`, `EpochMetrics`, `TrainSummary`, and `EpochCallback` into `ai::mlp`.
   - Strict command-line argument parser and usage formatter for IDX dataset loading, architecture hyperparameters, optimizer selection, and training execution.
   - Lightweight `main.cpp` entrypoint connecting CLI parsing, `ai::MNISTLoader`, dynamic class-count inference, model/optimizer construction, training progress reporting, and final test evaluation.
 - **Out of scope:**
-  - Modifications to `ai_core` (`core/`), checkpoint serialization, learning-rate schedulers, data augmentation, or CSV dataset loaders.
+  - Generic trainer and factory implementations (promoted to `ai_core` in `docs/specs/training.md`), checkpoint serialization, learning-rate schedulers, data augmentation, or CSV dataset loaders.
 
 ## 2. Public API & Contracts
 Namespace: `ai::mlp`
 
 ### 2.1 `models/01_mlp/mlp_model.hpp`
-- **`enum class ActivationType`:** `ReLU`, `LeakyReLU`, `ELU`, `Sigmoid`, `Tanh`, `SiLU`, `GELU`.
-- **`enum class OptimizerType`:** `SGD`, `Adam`, `AdamW`.
+- **Re-exported from `ai_core` (`core/include/ai/factories.hpp`, see `docs/specs/training.md`):**
+  - `ActivationType`, `OptimizerType`, `OptimizerConfig`, `recommended_init`, `to_string(ActivationType)`, `to_string(OptimizerType)`, and `build_optimizer` are imported into namespace `ai::mlp` via `using` aliases/declarations so Stage 1 callers retain compatibility without duplicating factory code.
 - **`struct MLPConfig`:**
   - `input_dim` (`Eigen::Index`, default `784`, must be `> 0`).
   - `num_classes` (`Eigen::Index`, default `10`, must be `>= 1`).
@@ -30,49 +30,17 @@ Namespace: `ai::mlp`
   - `activation` (`ActivationType`, default `ActivationType::ReLU`).
   - `dropout` (`float`, default `0.0f`, must be finite and in `[0.0f, 1.0f)`).
   - `seed` (`std::uint32_t`, default `42U`).
-- **`struct OptimizerConfig`:**
-  - `type` (`OptimizerType`, default `OptimizerType::AdamW`).
-  - `lr` (`float`, default `1e-3f`).
-  - `momentum` (`float`, default `0.0f`).
-  - `weight_decay` (`float`, default `0.0f`).
-  - `nesterov` (`bool`, default `false`).
-  - `beta1` (`float`, default `0.9f`).
-  - `beta2` (`float`, default `0.999f`).
-  - `eps` (`float`, default `1e-8f`).
-- **`ai::InitStrategy recommended_init(ActivationType activation) noexcept`:**
-  - Returns `ai::InitStrategy::He` for `ReLU`, `LeakyReLU`, `ELU`, `SiLU`, and `GELU`.
-  - Returns `ai::InitStrategy::Xavier` for `Sigmoid` and `Tanh`.
 - **`std::unique_ptr<ai::Sequential> build_mlp(const MLPConfig& config)`:**
   - Validates `config` dimensions, `dropout` bounds, and `activation` enumerator before allocation.
-  - Builds hidden blocks sequentially: for each hidden width `h`, appends `ai::Linear(prev_dim, h, recommended_init(config.activation), layer_seed)` with a deterministic per-layer seed derived from `config.seed`, followed by the selected activation module (using `ai::GeluApproximation::Exact` for `GELU`), and appends `ai::Dropout(config.dropout, dropout_seed)` if and only if `config.dropout > 0.0f`.
+  - Builds hidden blocks sequentially: for each hidden width `h`, appends `ai::Linear(prev_dim, h, ai::recommended_init(config.activation), layer_seed)` with a deterministic per-layer seed derived from `config.seed`, followed by `ai::make_activation(config.activation)`, and appends `ai::Dropout(config.dropout, dropout_seed)` if and only if `config.dropout > 0.0f`.
   - Appends the output projection `ai::Linear(prev_dim, config.num_classes, ai::InitStrategy::Xavier, out_seed)` without trailing `Softmax` or `LogSoftmax`, producing raw logits compatible with `ai::CrossEntropyLoss`.
-- **`std::unique_ptr<ai::Optimizer> build_optimizer(const OptimizerConfig& config, std::vector<ai::Parameter*> parameters)`:**
-  - Instantiates `ai::SGD`, `ai::Adam`, or `ai::AdamW` using `parameters` and the corresponding fields from `config`, propagating all hyperparameter and parameter-list validations.
 
 ### 2.2 `models/01_mlp/mlp_trainer.hpp`
-- **`struct TrainConfig`:**
-  - `batch_size` (`Eigen::Index`, default `64`, must be `> 0`).
-  - `epochs` (`int`, default `10`, must be `> 0`).
-  - `seed` (`std::uint32_t`, default `42U`).
-  - `shuffle` (`bool`, default `true`).
-  - `drop_last` (`bool`, default `false`).
-- **`struct EpochMetrics`:**
-  - `epoch` (`int`, default `0`, 1-based epoch index).
-  - `train_loss` (`float`, default `0.0f`, exact sample-weighted mean loss over the epoch).
-  - `train_accuracy` (`float`, default `0.0f`, fraction of correctly classified training samples).
-  - `val_metrics` (`std::optional<ai::EvaluationResult>`, populated when `val_dataset != nullptr`).
-  - `elapsed_seconds` (`double`, default `0.0`, wall-clock epoch duration measured via `std::chrono::steady_clock`).
-- **`struct TrainSummary`:**
-  - `history` (`std::vector<EpochMetrics>`, one entry per completed epoch).
-  - `test_metrics` (`std::optional<ai::EvaluationResult>`, populated after the final epoch when `test_dataset != nullptr`).
-- **`using EpochCallback = std::function<void(const EpochMetrics&)>`:**
-  - Optional per-epoch observer invoked after each epoch completes.
+- **Re-exported from `ai_core` (`core/include/ai/trainer.hpp`, see `docs/specs/training.md`):**
+  - `TrainConfig`, `EpochMetrics`, `TrainSummary`, and `EpochCallback` are imported into namespace `ai::mlp` via `using` aliases.
 - **`TrainSummary train_mlp(...)`:**
   - Signature accepts `ai::Sequential& model`, `ai::Optimizer& optimizer`, `const ai::Dataset& train_dataset`, `const TrainConfig& config`, `const ai::Dataset* val_dataset = nullptr`, `const ai::Dataset* test_dataset = nullptr`, and `const EpochCallback& on_epoch = {}`.
-  - Validates non-empty `model`, positive `train_dataset.size()`, compatible `feature_dim()` across `train_dataset`, `val_dataset`, and `test_dataset`, and valid `TrainConfig` yielding `train_loader.num_batches() > 0`.
-  - Uses `ai::CrossEntropyLoss(ai::Reduction::Mean)` and deterministic `ai::DataLoader` instances (`shuffle = false`, `drop_last = false` for validation and test loaders).
-  - For each epoch `1..epochs`: enables training mode (`model.set_training(true)`), iterates all training batches (`optimizer.zero_grad()`, `model.forward`, `loss_fn.forward`, `loss_fn.backward`, `model.backward`, `optimizer.step()`), accumulates sample-weighted loss in `double` precision and total correct predictions via `ai::count_correct`, runs `ai::evaluate` on `val_dataset` if provided (restoring `is_training() == true` via RAII), records elapsed seconds, appends `EpochMetrics`, and invokes `on_epoch` if callable.
-  - After all epochs, evaluates `test_dataset` via `ai::evaluate` if provided and stores `summary.test_metrics`.
+  - Validates `!model.empty()` (throwing `std::invalid_argument` if empty) and delegates all remaining validation, training execution, validation evaluation, and test evaluation directly to `ai::fit(...)`.
 
 ### 2.3 `models/01_mlp/mlp_cli.hpp` and `models/01_mlp/main.cpp`
 - **`struct CLIConfig`:**

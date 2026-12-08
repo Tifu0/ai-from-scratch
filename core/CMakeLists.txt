@@ -2,6 +2,7 @@ add_library(ai_core STATIC
     src/activations.cpp
     src/core.cpp
     src/data.cpp
+    src/factories.cpp
     src/linear.cpp
     src/losses.cpp
     src/metrics.cpp
@@ -11,6 +12,7 @@ add_library(ai_core STATIC
     src/regularization.cpp
     src/sequential.cpp
     src/softmax.cpp
+    src/trainer.cpp
 )
 
 add_library(ai::core ALIAS ai_core)

@@ -1,65 +1,42 @@
 /**
  * @file mlp_trainer.hpp
- * @brief Dataset-agnostic epoch training and evaluation engine for Stage 1 MLP models.
+ * @brief Stage 1 MLP training wrapper delegating generic supervised training to ai::fit().
  */
 
 #pragma once
 
 #include "ai/data.hpp"
-#include "ai/metrics.hpp"
 #include "ai/optimizers.hpp"
 #include "ai/sequential.hpp"
-
-#include <Eigen/Core>
-#include <cstdint>
-#include <functional>
-#include <optional>
-#include <vector>
+#include "ai/trainer.hpp"
 
 namespace ai::mlp {
 
 /**
- * @brief Training loop configuration parameters for train_mlp().
+ * @brief Training loop configuration parameters (re-exported from ai_core).
  */
-struct TrainConfig {
-    Eigen::Index batch_size{64};  ///< Mini-batch size (must be > 0).
-    int epochs{10};               ///< Number of full training epochs to run (must be > 0).
-    std::uint32_t seed{42U};      ///< Explicit RNG seed controlling DataLoader shuffling.
-    bool shuffle{true};           ///< Whether to shuffle training samples at each epoch.
-    bool drop_last{false};        ///< Whether to drop trailing partial batches during training.
-};
+using TrainConfig = ai::TrainConfig;
 
 /**
- * @brief Recorded metrics for a single completed training epoch.
+ * @brief Recorded metrics for a completed epoch (re-exported from ai_core).
  */
-struct EpochMetrics {
-    int epoch{0};                                 ///< 1-based epoch index.
-    float train_loss{0.0f};                       ///< Exact sample-weighted mean CrossEntropyLoss over epoch.
-    float train_accuracy{0.0f};                   ///< Fraction of correctly classified training samples.
-    std::optional<ai::EvaluationResult> val_metrics;  ///< Validation metrics when val_dataset != nullptr.
-    double elapsed_seconds{0.0};                  ///< Wall-clock duration of the epoch in seconds.
-};
+using EpochMetrics = ai::EpochMetrics;
 
 /**
- * @brief Aggregated training history and optional final test evaluation results.
+ * @brief Aggregated training history and optional test metrics (re-exported from ai_core).
  */
-struct TrainSummary {
-    std::vector<EpochMetrics> history;                 ///< Per-epoch metrics ordered from epoch 1 to epochs.
-    std::optional<ai::EvaluationResult> test_metrics;  ///< Final test metrics when test_dataset != nullptr.
-};
+using TrainSummary = ai::TrainSummary;
 
 /**
- * @brief Observer callback invoked after each completed epoch with its EpochMetrics.
+ * @brief Per-epoch observer callback type (re-exported from ai_core).
  */
-using EpochCallback = std::function<void(const EpochMetrics&)>;
+using EpochCallback = ai::EpochCallback;
 
 /**
- * @brief Executes mini-batch supervised training and optional validation/test evaluation.
+ * @brief Executes mini-batch supervised training for a non-empty Sequential MLP via ai::fit().
  *
- * Uses ai::CrossEntropyLoss(ai::Reduction::Mean), ai::DataLoader, ai::count_correct, and
- * ai::evaluate without duplicating batching or evaluation logic. Training mode is enabled for
- * each training epoch, while ai::evaluate forces evaluation mode on validation/test passes and
- * restores training mode via RAII.
+ * Validates that model is non-empty (throwing std::invalid_argument if empty) and delegates
+ * dataset validation, batching, optimization, and evaluation to ai::fit().
  *
  * @param model Non-empty Sequential model outputting raw logits of shape (B, C).
  * @param optimizer Decoupled Optimizer bound to model.parameters().
@@ -70,14 +47,14 @@ using EpochCallback = std::function<void(const EpochMetrics&)>;
  * @param on_epoch Optional callback invoked once at the end of every epoch.
  * @return TrainSummary containing full epoch history and optional test_metrics.
  * @throws std::invalid_argument If model is empty, any dataset is empty or has mismatched
- *         feature_dim(), config parameters are non-positive, or train_loader yields 0 batches.
+ *         feature_dim(), config parameters are non-positive, or the training loader yields 0 batches.
  */
 [[nodiscard]] TrainSummary train_mlp(ai::Sequential& model,
-                       ai::Optimizer& optimizer,
-                       const ai::Dataset& train_dataset,
-                       const TrainConfig& config,
-                       const ai::Dataset* val_dataset = nullptr,
-                       const ai::Dataset* test_dataset = nullptr,
-                       const EpochCallback& on_epoch = {});
+                                     ai::Optimizer& optimizer,
+                                     const ai::Dataset& train_dataset,
+                                     const TrainConfig& config,
+                                     const ai::Dataset* val_dataset = nullptr,
+                                     const ai::Dataset* test_dataset = nullptr,
+                                     const EpochCallback& on_epoch = {});
 
 }  // namespace ai::mlp

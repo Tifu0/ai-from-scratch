@@ -1,0 +1,145 @@
+#include "ai/trainer.hpp"
+
+#include "classification_epoch.hpp"
+
+#include <chrono>
+#include <memory>
+#include <stdexcept>
+#include <string>
+
+namespace ai {
+
+namespace {
+
+void validate_eval_dataset(const Dataset* dataset,
+                           Eigen::Index expected_feature_dim,
+                           const char* name) {
+    if (dataset == nullptr) {
+        return;
+    }
+    if (dataset->size() <= 0 || dataset->feature_dim() <= 0) {
+        throw std::invalid_argument(std::string(name) + " must be non-empty");
+    }
+    if (dataset->feature_dim() != expected_feature_dim) {
+        throw std::invalid_argument(
+            std::string(name) + " feature_dim() must match train_dataset.feature_dim()");
+    }
+}
+
+template <typename LossFn>
+TrainSummary fit_impl(Module& model,
+                      Optimizer& optimizer,
+                      LossFn& loss_fn,
+                      const Dataset& train_dataset,
+                      const TrainConfig& config,
+                      const Dataset* val_dataset,
+                      const Dataset* test_dataset,
+                      const EpochCallback& on_epoch) {
+    if (train_dataset.size() <= 0 || train_dataset.feature_dim() <= 0) {
+        throw std::invalid_argument("fit requires a non-empty train_dataset");
+    }
+    if (config.batch_size <= 0) {
+        throw std::invalid_argument("TrainConfig::batch_size must be > 0");
+    }
+    if (config.epochs <= 0) {
+        throw std::invalid_argument("TrainConfig::epochs must be > 0");
+    }
+
+    const Eigen::Index feature_dim = train_dataset.feature_dim();
+    validate_eval_dataset(val_dataset, feature_dim, "val_dataset");
+    validate_eval_dataset(test_dataset, feature_dim, "test_dataset");
+
+    DataLoader train_loader(
+        train_dataset, config.batch_size, config.shuffle, config.seed, config.drop_last);
+    if (train_loader.num_batches() <= 0) {
+        throw std::invalid_argument(
+            "fit training DataLoader has zero batches (batch_size > dataset size with drop_last)");
+    }
+
+    std::unique_ptr<DataLoader> val_loader;
+    if (val_dataset != nullptr) {
+        val_loader = std::make_unique<DataLoader>(
+            *val_dataset, config.batch_size, false, config.seed, false);
+    }
+
+    std::unique_ptr<DataLoader> test_loader;
+    if (test_dataset != nullptr) {
+        test_loader = std::make_unique<DataLoader>(
+            *test_dataset, config.batch_size, false, config.seed, false);
+    }
+
+    TrainSummary summary;
+    summary.history.reserve(static_cast<std::size_t>(config.epochs));
+
+    for (int epoch = 1; epoch <= config.epochs; ++epoch) {
+        const auto epoch_start = std::chrono::steady_clock::now();
+        model.set_training(true);
+
+        const EvaluationResult train_res = detail::run_classification_epoch(
+            model, train_loader, loss_fn, /*reset_loader=*/epoch > 1, "fit", &optimizer);
+
+        EpochMetrics metrics;
+        metrics.epoch = epoch;
+        metrics.train_loss = train_res.loss;
+        metrics.train_accuracy = train_res.accuracy;
+
+        if (val_loader) {
+            metrics.val_metrics = evaluate(model, *val_loader, loss_fn);
+        }
+
+        const auto epoch_end = std::chrono::steady_clock::now();
+        metrics.elapsed_seconds =
+            std::chrono::duration<double>(epoch_end - epoch_start).count();
+
+        summary.history.push_back(metrics);
+        if (on_epoch) {
+            on_epoch(summary.history.back());
+        }
+    }
+
+    if (test_loader) {
+        summary.test_metrics = evaluate(model, *test_loader, loss_fn);
+    }
+
+    return summary;
+}
+
+}  // namespace
+
+TrainSummary fit(Module& model,
+                 Optimizer& optimizer,
+                 const Dataset& train_dataset,
+                 const TrainConfig& config,
+                 const Dataset* val_dataset,
+                 const Dataset* test_dataset,
+                 const EpochCallback& on_epoch) {
+    CrossEntropyLoss default_loss(Reduction::Mean);
+    return fit_impl(
+        model, optimizer, default_loss, train_dataset, config, val_dataset, test_dataset, on_epoch);
+}
+
+TrainSummary fit(Module& model,
+                 Optimizer& optimizer,
+                 CrossEntropyLoss& loss_fn,
+                 const Dataset& train_dataset,
+                 const TrainConfig& config,
+                 const Dataset* val_dataset,
+                 const Dataset* test_dataset,
+                 const EpochCallback& on_epoch) {
+    return fit_impl(
+        model, optimizer, loss_fn, train_dataset, config, val_dataset, test_dataset, on_epoch);
+}
+
+TrainSummary fit(Module& model,
+                 Optimizer& optimizer,
+                 NLLLoss& loss_fn,
+                 const Dataset& train_dataset,
+                 const TrainConfig& config,
+                 const Dataset* val_dataset,
+                 const Dataset* test_dataset,
+                 const EpochCallback& on_epoch) {
+    return fit_impl(
+        model, optimizer, loss_fn, train_dataset, config, val_dataset, test_dataset, on_epoch);
+}
+
+}  // namespace ai
