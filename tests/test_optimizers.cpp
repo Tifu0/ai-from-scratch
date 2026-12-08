@@ -291,6 +291,40 @@ void test_sgd_weight_decay_exact_steps() {
         AI_CHECK_MSG(approx_equal(p.data(0, 0), 0.884765625f, 1e-6f, 0.0f),
               "SGD weight_decay + Nesterov step 3 mismatch");
     }
+
+    // Weight decay + classical momentum (nesterov = false) against double reference
+    {
+        Eigen::MatrixXf init(2, 2);
+        init <<  1.5f, -2.0f,
+                 0.5f,  3.0f;
+        ai::Parameter p(init);
+        constexpr float kLr = 0.1f;
+        constexpr float kMom = 0.8f;
+        constexpr float kWd = 0.05f;
+        ai::SGD sgd({&p}, kLr, kMom, kWd, false);
+
+        Eigen::MatrixXd ref_data = init.cast<double>();
+        Eigen::MatrixXd ref_v = Eigen::MatrixXd::Zero(2, 2);
+
+        std::vector<Eigen::MatrixXf> grads(4, Eigen::MatrixXf(2, 2));
+        grads[0] <<  0.5f, -1.0f,  0.25f, 1.5f;
+        grads[1] << -0.3f,  0.8f, -0.5f,  0.2f;
+        grads[2] <<  0.1f, -0.2f,  0.9f, -0.6f;
+        grads[3] <<  0.0f,  0.0f,  0.0f,  0.0f;
+
+        for (std::size_t t = 0; t < grads.size(); ++t) {
+            p.grad = grads[t];
+            sgd.step();
+
+            const Eigen::MatrixXd g_eff =
+                grads[t].cast<double>().array() + static_cast<double>(kWd) * ref_data.array();
+            ref_v.array() = static_cast<double>(kMom) * ref_v.array() + g_eff.array();
+            ref_data.array() -= static_cast<double>(kLr) * ref_v.array();
+
+            AI_CHECK_MSG(p.data.isApprox(ref_data.cast<float>(), 1e-5f),
+                  "SGD weight_decay + classical momentum must match double reference");
+        }
+    }
 }
 
 void test_adam_exact_steps() {
@@ -483,6 +517,35 @@ void test_adamw_exact_steps_and_divergence_from_adam() {
                   "AdamW non-zero grad exact step mismatch");
             AI_CHECK_MSG(!p_adam.data.isApprox(p_adamw.data, 1e-3f),
                   "Adam and AdamW must diverge with non-zero gradients and weight decay");
+        }
+    }
+
+    // 3. Default hyperparameters (beta1=0.9, beta2=0.999, eps=1e-8) over 10 steps
+    //    for both AdamW(wd=0) and AdamW(wd=0.01) including zero and tiny gradients.
+    for (float wd : {0.0f, 0.01f}) {
+        Eigen::MatrixXf init(2, 2);
+        init <<  1.0f, -1.5f,
+                 0.25f, 2.5f;
+        ai::Parameter p(init);
+        constexpr float kLr = 1e-3f;
+        ai::AdamW adamw({&p}, kLr, 0.9f, 0.999f, 1e-8f, wd);
+
+        AdamReferenceState ref_state{Eigen::MatrixXd::Zero(2, 2), Eigen::MatrixXd::Zero(2, 2), 0};
+        Eigen::MatrixXf ref_data = init;
+
+        for (int t = 0; t < 10; ++t) {
+            Eigen::MatrixXf g(2, 2);
+            if (t == 0) {
+                g << 0.0f, 1e-9f, -0.5f, 1.25f;
+            } else {
+                const float s = static_cast<float>(t);
+                g << 0.2f * s, -0.15f * s, 0.05f, -0.3f / s;
+            }
+            p.grad = g;
+            adamw.step();
+            reference_adam_step(ref_data, g, ref_state, kLr, 0.9f, 0.999f, 1e-8f, wd, true);
+            AI_CHECK_MSG(p.data.isApprox(ref_data, 1e-5f),
+                  "AdamW default-hyperparameter multi-step must match double reference");
         }
     }
 }

@@ -71,7 +71,8 @@ Let $\eta \ge 0$ denote the learning rate (`lr()`), $\lambda \ge 0$ denote `weig
     $$\hat{m}_t = \frac{m_t}{1 - \beta_1^t}, \qquad \hat{v}_t = \frac{v_t}{1 - \beta_2^t}$$
     $$p.\text{data} \leftarrow p.\text{data} - \eta \frac{\hat{m}_t}{\sqrt{\hat{v}_t} + \varepsilon}$$
 - **Numerical stability invariants:**
-  - Bias-correction denominators $1 - \beta^t$ are evaluated in 64-bit `double` using `expm1` and `log1p` (returning `1.0` directly when $\beta = 0$) to avoid catastrophic cancellation for $\beta$ near $1$ and prevent precision loss for large $t$, before casting to `float`.
+  - Bias-correction denominators $1 - \beta^t$ are evaluated in 64-bit `double` using `expm1` and `log1p` (returning `1.0` directly when $\beta = 0$) to avoid catastrophic cancellation for $\beta$ near $1$ and prevent precision loss for large $t$; `Adam` and `AdamW` combine `step_size = lr * sqrt(bc2) / bc1` and `eps_scaled = eps * sqrt(bc2)` in `double` before casting to `float`, enabling a single fused pass over `p.data` without per-element divisions by `bc1` or `bc2`.
+  - Coupled weight-decay effective gradients $g_{\text{eff}} = p.\text{grad} + \lambda \, p.\text{data}$ are evaluated via lazy Eigen expressions without allocating temporary matrices.
   - When `lr == 0.0f`, `step()` still updates internal velocity/moment buffers and `step_count_` while leaving `p.data` numerically unchanged.
   - `step()` never modifies `p.grad`; `zero_grad()` resets only `p.grad` while preserving optimizer momentum/moment buffers and `step_count_`.
 
@@ -90,7 +91,7 @@ Let $\eta \ge 0$ denote the learning rate (`lr()`), $\lambda \ge 0$ denote `weig
 - **Unit tests (`tests/test_optimizers.cpp`, registered in `tests/CMakeLists.txt` as `optimizers`):**
   - `static_assert` checks confirming `Optimizer` is abstract with a virtual destructor, `SGD`/`Adam`/`AdamW` inherit from `Optimizer`, all four classes are non-copyable and non-movable, and `Adam`/`AdamW` are not implicitly convertible from `std::vector<Parameter*>`.
   - Polymorphic usage via `std::unique_ptr<ai::Optimizer>` covering `step()`, `zero_grad()`, `lr()`, and `set_lr()`.
-  - Multi-step exact analytical checks ($t = 1, 2, 3$) for vanilla `SGD`, `SGD` with momentum, `SGD` with Nesterov momentum, `SGD` with weight decay, `Adam`, and `AdamW` (including explicit divergence between coupled `Adam` and decoupled `AdamW` with zero and non-zero gradients).
+  - Multi-step exact analytical and `double`-reference checks ($t = 1..10$) for vanilla `SGD`, `SGD` with classical momentum (with and without weight decay), `SGD` with Nesterov momentum, `SGD` with weight decay, `Adam`, and `AdamW` (including default `beta1=0.9, beta2=0.999, eps=1e-8` with `weight_decay == 0` and `weight_decay > 0`, plus explicit divergence between coupled `Adam` and decoupled `AdamW`).
   - Gradient accumulation across multiple backward passes without `step()` clearing `grad`, followed by `zero_grad()` preserving moments and `step_count()`.
   - Dynamic `set_lr()` transitions (including `0.0f`) preserving optimizer state, and safe empty parameter list `{}` behavior.
   - Exhaustive error checks (`std::invalid_argument` on all invalid constructor arguments and `set_lr`, and atomic `std::logic_error` in `step()` when a parameter is externally corrupted).

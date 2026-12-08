@@ -131,38 +131,40 @@ struct AdamEngine {
         validate_buffer_shapes(params, v, "Adam second-moment");
 
         ++step_count;
-        const float bc1 = static_cast<float>(bias_correction_denominator(beta1, step_count));
-        const float bc2 = static_cast<float>(bias_correction_denominator(beta2, step_count));
+        const double bc1_d = bias_correction_denominator(beta1, step_count);
+        const double bc2_d = bias_correction_denominator(beta2, step_count);
+        const double sqrt_bc2_d = std::sqrt(bc2_d);
+        const float step_size =
+            static_cast<float>(static_cast<double>(learning_rate) * sqrt_bc2_d / bc1_d);
+        const float eps_scaled = static_cast<float>(static_cast<double>(eps) * sqrt_bc2_d);
         const float one_minus_beta1 = 1.0f - beta1;
         const float one_minus_beta2 = 1.0f - beta2;
-        const float decay_factor = (mode == WeightDecayMode::Decoupled && weight_decay > 0.0f)
-                                       ? (1.0f - learning_rate * weight_decay)
-                                       : 1.0f;
+        const bool apply_decoupled_decay =
+            (mode == WeightDecayMode::Decoupled && weight_decay > 0.0f);
+        const float decay_factor =
+            apply_decoupled_decay ? (1.0f - learning_rate * weight_decay) : 1.0f;
 
-        auto update_param = [&](Parameter* param,
-                                const Eigen::MatrixXf& grad_input,
-                                std::size_t index) {
+        auto update_param = [&](Parameter* param, const auto& g_eff_array, std::size_t index) {
             Eigen::MatrixXf& m_buf = m[index];
             Eigen::MatrixXf& v_buf = v[index];
-            m_buf.array() = beta1 * m_buf.array() + one_minus_beta1 * grad_input.array();
-            v_buf.array() = beta2 * v_buf.array() + one_minus_beta2 * grad_input.array().square();
+            m_buf.array() = beta1 * m_buf.array() + one_minus_beta1 * g_eff_array;
+            v_buf.array() = beta2 * v_buf.array() + one_minus_beta2 * g_eff_array.square();
 
-            if (mode == WeightDecayMode::Decoupled && weight_decay > 0.0f) {
-                param->data.array() *= decay_factor;
+            const auto adaptive_step =
+                step_size * (m_buf.array() / (v_buf.array().sqrt() + eps_scaled));
+            if (apply_decoupled_decay) {
+                param->data.array() = decay_factor * param->data.array() - adaptive_step;
+            } else {
+                param->data.array() -= adaptive_step;
             }
-            const auto m_hat = m_buf.array() / bc1;
-            const auto v_hat = v_buf.array() / bc2;
-            param->data.array() -= learning_rate * (m_hat / (v_hat.sqrt() + eps));
         };
 
         for (std::size_t i = 0; i < params.size(); ++i) {
             Parameter* param = params[i];
             if (mode == WeightDecayMode::Coupled && weight_decay > 0.0f) {
-                const Eigen::MatrixXf g_eff =
-                    (param->grad.array() + weight_decay * param->data.array()).matrix();
-                update_param(param, g_eff, i);
+                update_param(param, param->grad.array() + weight_decay * param->data.array(), i);
             } else {
-                update_param(param, param->grad, i);
+                update_param(param, param->grad.array(), i);
             }
         }
     }
@@ -243,15 +245,15 @@ void SGD::step() {
     }
 
     const float learning_rate = lr();
-    auto apply_update = [&](Parameter* param, const Eigen::MatrixXf& g_eff, std::size_t index) {
+    auto apply_update = [&](Parameter* param, const auto& g_eff_array, std::size_t index) {
         if (momentum_ == 0.0f) {
-            param->data.array() -= learning_rate * g_eff.array();
+            param->data.array() -= learning_rate * g_eff_array;
             return;
         }
         Eigen::MatrixXf& v = velocities_[index];
-        v.array() = momentum_ * v.array() + g_eff.array();
+        v.array() = momentum_ * v.array() + g_eff_array;
         if (nesterov_) {
-            param->data.array() -= learning_rate * (g_eff.array() + momentum_ * v.array());
+            param->data.array() -= learning_rate * (g_eff_array + momentum_ * v.array());
         } else {
             param->data.array() -= learning_rate * v.array();
         }
@@ -260,11 +262,9 @@ void SGD::step() {
     for (std::size_t i = 0; i < params.size(); ++i) {
         Parameter* param = params[i];
         if (weight_decay_ > 0.0f) {
-            const Eigen::MatrixXf g_eff =
-                (param->grad.array() + weight_decay_ * param->data.array()).matrix();
-            apply_update(param, g_eff, i);
+            apply_update(param, param->grad.array() + weight_decay_ * param->data.array(), i);
         } else {
-            apply_update(param, param->grad, i);
+            apply_update(param, param->grad.array(), i);
         }
     }
 }
