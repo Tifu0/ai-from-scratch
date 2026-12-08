@@ -65,6 +65,10 @@ public:
     [[nodiscard]] Reduction reduction() const noexcept;
 
 private:
+    friend class CrossEntropyLoss;
+
+    float forward_unchecked(const Eigen::MatrixXf& log_probs, const Eigen::VectorXi& targets);
+
     Reduction reduction_;
     Eigen::VectorXi cached_targets_;
     Eigen::Index cached_cols_{0};

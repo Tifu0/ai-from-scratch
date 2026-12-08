@@ -76,11 +76,32 @@ struct Parameter {
 
     /**
      * @brief Accumulates a gradient contribution into grad after validating shapes.
-     * @param delta Gradient matrix to add; must match (rows(), cols()).
+     * @tparam Derived Eigen matrix expression type.
+     * @param delta Gradient expression to add; must match (rows(), cols()).
      * @throws std::invalid_argument If the parameter is empty or delta dimensions mismatch.
      * @throws std::logic_error If the internal data and grad dimensions do not match.
      */
-    void accumulate_grad(const Eigen::MatrixXf& delta);
+    template <typename Derived>
+    void accumulate_grad(const Eigen::MatrixBase<Derived>& delta) {
+        validate_grad_accumulation(delta.rows(), delta.cols());
+        grad += delta;
+    }
+
+    /**
+     * @brief Accumulates a non-aliasing gradient expression directly into grad without temporaries.
+     * @tparam Derived Eigen matrix expression type.
+     * @param delta Gradient expression to add (must not alias grad); must match (rows(), cols()).
+     * @throws std::invalid_argument If the parameter is empty or delta dimensions mismatch.
+     * @throws std::logic_error If the internal data and grad dimensions do not match.
+     */
+    template <typename Derived>
+    void accumulate_grad_noalias(const Eigen::MatrixBase<Derived>& delta) {
+        validate_grad_accumulation(delta.rows(), delta.cols());
+        grad.noalias() += delta;
+    }
+
+private:
+    void validate_grad_accumulation(Eigen::Index delta_rows, Eigen::Index delta_cols) const;
 };
 
 }  // namespace ai

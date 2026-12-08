@@ -1,29 +1,20 @@
 #include "ai/parameter.hpp"
+#include "validation.hpp"
 
 #include <stdexcept>
 #include <utility>
 
 namespace ai {
 
-namespace {
-
-void validate_dimensions(Eigen::Index rows, Eigen::Index cols, const char* context) {
-    if (rows <= 0 || cols <= 0) {
-        throw std::invalid_argument(context);
-    }
-}
-
-}  // namespace
-
 Parameter::Parameter(Eigen::Index rows, Eigen::Index cols) {
-    validate_dimensions(rows, cols, "Parameter dimensions must be positive");
+    detail::validate_positive_dims(rows, cols, "Parameter dimensions must be positive");
     data = Eigen::MatrixXf::Zero(rows, cols);
     grad = Eigen::MatrixXf::Zero(rows, cols);
 }
 
 Parameter::Parameter(Eigen::MatrixXf initial_data) {
-    validate_dimensions(initial_data.rows(), initial_data.cols(),
-                        "Initial Parameter matrix must be non-empty");
+    detail::validate_positive_dims(initial_data.rows(), initial_data.cols(),
+                                   "Initial Parameter matrix must be non-empty");
     data = std::move(initial_data);
     grad = Eigen::MatrixXf::Zero(data.rows(), data.cols());
 }
@@ -56,17 +47,17 @@ void Parameter::zero_grad() {
     grad = Eigen::MatrixXf::Zero(data.rows(), data.cols());
 }
 
-void Parameter::accumulate_grad(const Eigen::MatrixXf& delta) {
+void Parameter::validate_grad_accumulation(Eigen::Index delta_rows,
+                                           Eigen::Index delta_cols) const {
     if (empty()) {
         throw std::invalid_argument("Cannot accumulate gradient into an empty Parameter");
     }
     if (!shapes_match()) {
         throw std::logic_error("Parameter data and grad shapes do not match");
     }
-    if (delta.rows() != data.rows() || delta.cols() != data.cols()) {
+    if (delta_rows != data.rows() || delta_cols != data.cols()) {
         throw std::invalid_argument("Gradient delta shape does not match Parameter shape");
     }
-    grad += delta;
 }
 
 }  // namespace ai

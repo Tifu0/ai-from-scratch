@@ -1,4 +1,5 @@
 #include "ai/data.hpp"
+#include "validation.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,13 +20,6 @@ constexpr std::uint32_t kIdxImageMagic = 0x00000803u;
 constexpr std::uint32_t kIdxLabelMagic = 0x00000801u;
 constexpr std::uint64_t kImageHeaderBytes = 16u;
 constexpr std::uint64_t kLabelHeaderBytes = 8u;
-
-Eigen::Index require_positive(Eigen::Index value, const char* message) {
-    if (value <= 0) {
-        throw std::invalid_argument(message);
-    }
-    return value;
-}
 
 void validate_max_samples(std::optional<Eigen::Index> max_samples) {
     if (max_samples.has_value() && *max_samples <= 0) {
@@ -264,12 +258,12 @@ DataLoader::DataLoader(const Dataset& dataset,
                        std::uint32_t seed,
                        bool drop_last)
     : dataset_(dataset),
-      batch_size_(require_positive(batch_size, "DataLoader batch_size must be positive")),
+      batch_size_(detail::require_positive_dim(batch_size, "DataLoader batch_size must be positive")),
       shuffle_(shuffle),
       drop_last_(drop_last),
       rng_(seed),
       indices_(static_cast<std::size_t>(
-          require_positive(dataset.size(), "DataLoader dataset size must be positive"))),
+          detail::require_positive_dim(dataset.size(), "DataLoader dataset size must be positive"))),
       cursor_(0),
       num_batches_(0) {
     if (dataset_.feature_dim() <= 0) {

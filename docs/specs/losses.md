@@ -34,7 +34,7 @@ Namespace: `ai` | Types: `enum class Reduction`, `class NLLLoss`, `class CrossEn
   - `backward() const -> Eigen::MatrixXf`: Validates prior `forward()` state and returns the sparse gradient matrix `d_log_probs` of shape `(B, C)`.
 - **`ai::CrossEntropyLoss`:**
   - Internally composes an `ai::LogSoftmax` instance and an `ai::NLLLoss` instance initialized with the requested `Reduction`.
-  - `forward(const Eigen::MatrixXf& logits, const Eigen::VectorXi& targets) -> float`: Validates inputs atomically, delegates row-wise log-probability computation to `LogSoftmax::forward`, and delegates loss reduction to `NLLLoss::forward`.
+  - `forward(const Eigen::MatrixXf& logits, const Eigen::VectorXi& targets) -> float`: Validates inputs once atomically before mutating internal state, then delegates to internal unchecked paths on `LogSoftmax` and `NLLLoss` to avoid redundant validation scans.
   - `backward() -> Eigen::MatrixXf`: Validates prior `forward()` state and propagates `NLLLoss::backward()` through `LogSoftmax::backward(...)` to produce `d_logits` of shape `(B, C)`.
 - **`ai::MSELoss`:**
   - `forward(const Eigen::MatrixXf& predictions, const Eigen::MatrixXf& targets) -> float`: Validates shapes, caches the difference matrix `predictions - targets`, and returns the reduced squared error scalar.

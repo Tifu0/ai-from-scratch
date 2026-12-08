@@ -1,4 +1,5 @@
 #include "ai/linear.hpp"
+#include "validation.hpp"
 
 #include <cmath>
 #include <random>
@@ -7,13 +8,6 @@
 namespace ai {
 
 namespace {
-
-Eigen::Index require_positive_dim(Eigen::Index value, const char* message) {
-    if (value <= 0) {
-        throw std::invalid_argument(message);
-    }
-    return value;
-}
 
 float compute_init_stddev(InitStrategy strategy,
                           Eigen::Index in_features,
@@ -36,8 +30,8 @@ Linear::Linear(Eigen::Index in_features,
                InitStrategy init_strategy,
                std::uint32_t seed,
                bool use_bias)
-    : in_features_(require_positive_dim(in_features, "Linear in_features must be positive")),
-      out_features_(require_positive_dim(out_features, "Linear out_features must be positive")),
+    : in_features_(detail::require_positive_dim(in_features, "Linear in_features must be positive")),
+      out_features_(detail::require_positive_dim(out_features, "Linear out_features must be positive")),
       use_bias_(use_bias),
       weight_(out_features_, in_features_),
       bias_(use_bias_ ? Parameter(1, out_features_) : Parameter()) {
@@ -79,12 +73,19 @@ Eigen::MatrixXf Linear::backward(const Eigen::MatrixXf& grad_output) {
             "Linear::backward grad_output shape does not match forward output");
     }
 
-    const Eigen::MatrixXf grad_weight = grad_output.transpose() * cached_input_;
-    weight_.accumulate_grad(grad_weight);
+    if (weight_.empty() || !weight_.shapes_match() ||
+        weight_.rows() != out_features_ || weight_.cols() != in_features_) {
+        throw std::logic_error("Linear::backward weight Parameter invariant violated");
+    }
+    if (use_bias_ && (bias_.empty() || !bias_.shapes_match() ||
+                      bias_.rows() != 1 || bias_.cols() != out_features_)) {
+        throw std::logic_error("Linear::backward bias Parameter invariant violated");
+    }
+
+    weight_.accumulate_grad_noalias(grad_output.transpose() * cached_input_);
 
     if (use_bias_) {
-        const Eigen::MatrixXf grad_bias = grad_output.colwise().sum();
-        bias_.accumulate_grad(grad_bias);
+        bias_.accumulate_grad_noalias(grad_output.colwise().sum());
     }
 
     return grad_output * weight_.data;

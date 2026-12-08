@@ -127,8 +127,13 @@ public:
 
 class ThrowingForwardModule final : public ai::Module {
 public:
-    Eigen::MatrixXf forward(const Eigen::MatrixXf& /*input*/) override {
-        throw std::runtime_error("intentional child forward failure");
+    bool should_throw{true};
+
+    Eigen::MatrixXf forward(const Eigen::MatrixXf& input) override {
+        if (should_throw) {
+            throw std::runtime_error("intentional child forward failure");
+        }
+        return input;
     }
 
     Eigen::MatrixXf backward(const Eigen::MatrixXf& grad_output) override {
@@ -374,13 +379,25 @@ void test_error_handling() {
     // Failed forward must not unlock backward().
     ai::Sequential throwing_seq;
     throwing_seq.add<ai::Identity>();
-    throwing_seq.add<ThrowingForwardModule>();
+    auto& toggle_throw = throwing_seq.add<ThrowingForwardModule>();
     expect_throws<std::runtime_error>(
         [&]() { (void)throwing_seq.forward(Eigen::MatrixXf::Ones(2, 2)); },
         "child forward failure must propagate");
     expect_throws<std::logic_error>(
         [&]() { (void)throwing_seq.backward(Eigen::MatrixXf::Ones(2, 2)); },
         "backward() after failed forward() must throw std::logic_error");
+
+    // Basic exception guarantee: if a prior forward succeeded and a later forward fails,
+    // backward() is safely locked again until a full forward chain completes.
+    toggle_throw.should_throw = false;
+    (void)throwing_seq.forward(Eigen::MatrixXf::Ones(2, 2));
+    toggle_throw.should_throw = true;
+    expect_throws<std::runtime_error>(
+        [&]() { (void)throwing_seq.forward(Eigen::MatrixXf::Ones(2, 2)); },
+        "subsequent child forward failure must propagate");
+    expect_throws<std::logic_error>(
+        [&]() { (void)throwing_seq.backward(Eigen::MatrixXf::Ones(2, 2)); },
+        "backward() after a failed subsequent forward() must throw std::logic_error");
 
     // Valid forward followed by mismatched backward() shapes.
     const Eigen::MatrixXf y = seq.forward(Eigen::MatrixXf::Ones(2, 3));
