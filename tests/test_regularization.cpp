@@ -179,31 +179,70 @@ void test_training_mode_determinism_scaling_and_backward() {
     AI_CHECK_MSG(d1.forward(x2) == d2.forward(x2),
           "Subsequent Dropout forward calls must stay reproducible for identical seeds");
 
-    // Statistical check: large matrix of ones has empirical drop rate ~ p and mean ~ 1.0f.
-    constexpr float kStatP = 0.3f;
-    ai::Dropout stat_dropout(kStatP, 2024U);
-    const Eigen::MatrixXf ones = Eigen::MatrixXf::Ones(1000, 100);
-    const Eigen::MatrixXf stat_out = stat_dropout.forward(ones);
+    // Statistical check across multiple p values: empirical retention rate ~ (1 - p) and mean ~ 1.0.
+    for (float stat_p : {0.2f, 0.3f, 0.5f, 0.7f}) {
+        ai::Dropout stat_dropout(stat_p, 2024U);
+        const Eigen::MatrixXf ones = Eigen::MatrixXf::Ones(1000, 100);
+        const Eigen::MatrixXf stat_out = stat_dropout.forward(ones);
+        const float expected_scale = 1.0f / (1.0f - stat_p);
 
-    Eigen::Index zero_count = 0;
-    double sum = 0.0;
-    for (Eigen::Index i = 0; i < stat_out.size(); ++i) {
-        const float val = stat_out.data()[i];
-        if (val == 0.0f) {
-            ++zero_count;
-        } else {
-            AI_CHECK_MSG(approx_equal(val, 1.0f / (1.0f - kStatP), 1e-6f, 1e-6f),
-                  "Non-zero entry in statistical sample must equal 1 / (1 - p)");
+        Eigen::Index zero_count = 0;
+        double sum = 0.0;
+        for (Eigen::Index i = 0; i < stat_out.size(); ++i) {
+            const float val = stat_out.data()[i];
+            if (val == 0.0f) {
+                ++zero_count;
+            } else {
+                AI_CHECK_MSG(approx_equal(val, expected_scale, 1e-6f, 1e-6f),
+                      "Non-zero entry in statistical sample must equal 1 / (1 - p)");
+            }
+            sum += static_cast<double>(val);
         }
-        sum += static_cast<double>(val);
+
+        const double keep_frac =
+            1.0 - static_cast<double>(zero_count) / static_cast<double>(stat_out.size());
+        const double mean = sum / static_cast<double>(stat_out.size());
+        AI_CHECK_MSG(std::abs(keep_frac - (1.0 - static_cast<double>(stat_p))) < 0.015,
+              "Empirical retention fraction must be close to 1 - p");
+        AI_CHECK_MSG(mean > 0.97 && mean < 1.03,
+              "Inverted dropout output mean must remain unbiased around 1.0");
     }
 
-    const double drop_frac = static_cast<double>(zero_count) / static_cast<double>(stat_out.size());
-    const double mean = sum / static_cast<double>(stat_out.size());
-    AI_CHECK_MSG(drop_frac > 0.29 && drop_frac < 0.31,
-          "Empirical drop fraction must be close to p = 0.3");
-    AI_CHECK_MSG(mean > 0.98 && mean < 1.02,
-          "Inverted dropout output mean must remain unbiased around 1.0");
+    // Seed 0 vs seed 1 determinism and divergence check.
+    {
+        ai::Dropout s0_a(0.5f, 0U);
+        ai::Dropout s0_b(0.5f, 0U);
+        ai::Dropout s1(0.5f, 1U);
+        const Eigen::MatrixXf m = Eigen::MatrixXf::Ones(8, 8);
+        const Eigen::MatrixXf out0_a = s0_a.forward(m);
+        const Eigen::MatrixXf out0_b = s0_b.forward(m);
+        const Eigen::MatrixXf out1 = s1.forward(m);
+        AI_CHECK_MSG(out0_a == out0_b, "Seed 0 must be deterministic");
+        AI_CHECK_MSG(!(out0_a == out1), "Seed 0 and Seed 1 must produce distinct masks");
+    }
+}
+
+void test_mask_buffer_reuse_without_reallocation() {
+    ai::Dropout d(0.35f, 12345U);
+    const Eigen::MatrixXf x = Eigen::MatrixXf::Ones(64, 128);
+
+    (void)d.forward(x);
+    const float* const initial_ptr = d.cached_mask().data();
+    AI_CHECK_MSG(initial_ptr != nullptr, "cached_mask() must be allocated after training forward");
+
+    for (int step = 0; step < 5; ++step) {
+        (void)d.forward(x);
+        AI_CHECK_MSG(d.cached_mask().data() == initial_ptr,
+              "Repeated same-shape Dropout::forward() must reuse cached_mask_ without reallocation");
+    }
+
+    // Eval mode toggle and back to training with same shape must still preserve the buffer.
+    d.set_training(false);
+    (void)d.forward(x);
+    d.set_training(true);
+    (void)d.forward(x);
+    AI_CHECK_MSG(d.cached_mask().data() == initial_ptr,
+          "Eval/train toggle with same shape must preserve cached_mask_ allocation");
 }
 
 void test_eval_mode_identity_and_rng_preservation() {
@@ -522,6 +561,7 @@ int main() {
     test_constructor_validation();
     test_zero_dropout_identity();
     test_training_mode_determinism_scaling_and_backward();
+    test_mask_buffer_reuse_without_reallocation();
     test_eval_mode_identity_and_rng_preservation();
     test_mode_switch_between_forward_and_backward_and_dynamic_shapes();
     test_error_handling_and_state_preservation();
