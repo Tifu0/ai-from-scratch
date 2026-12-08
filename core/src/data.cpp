@@ -157,10 +157,10 @@ std::vector<std::uint8_t> read_raw_payload(IdxFileHandle& handle,
     return raw;
 }
 
-Eigen::MatrixXf decode_images_payload(IdxFileHandle& handle,
-                                      const std::filesystem::path& path,
-                                      bool normalize,
-                                      std::optional<Eigen::Index> max_samples) {
+RowMajorMatrixXf decode_images_payload(IdxFileHandle& handle,
+                                         const std::filesystem::path& path,
+                                         bool normalize,
+                                         std::optional<Eigen::Index> max_samples) {
     Eigen::Index out_count = 0;
     const std::vector<std::uint8_t> raw =
         read_raw_payload(handle, path, max_samples, out_count);
@@ -169,11 +169,10 @@ Eigen::MatrixXf decode_images_payload(IdxFileHandle& handle,
         Eigen::Matrix<std::uint8_t, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
     const Eigen::Map<const RowMajorMatrixU8> mapped(
         raw.data(), out_count, handle.item_bytes);
-    Eigen::MatrixXf images = mapped.cast<float>();
     if (normalize) {
-        images.array() *= (1.0f / 255.0f);
+        return (mapped.cast<float>().array() * (1.0f / 255.0f)).matrix();
     }
-    return images;
+    return mapped.cast<float>();
 }
 
 Eigen::VectorXi decode_labels_payload(IdxFileHandle& handle,
@@ -190,7 +189,7 @@ Eigen::VectorXi decode_labels_payload(IdxFileHandle& handle,
 
 }  // namespace
 
-TensorDataset::TensorDataset(Eigen::MatrixXf inputs, Eigen::VectorXi targets) {
+TensorDataset::TensorDataset(RowMajorMatrixXf inputs, Eigen::VectorXi targets) {
     if (inputs.rows() <= 0 || inputs.cols() <= 0) {
         throw std::invalid_argument("TensorDataset inputs must have positive rows and columns");
     }
@@ -227,7 +226,7 @@ Eigen::Index TensorDataset::feature_dim() const noexcept {
     return inputs_.cols();
 }
 
-Batch TensorDataset::get_batch(const std::vector<Eigen::Index>& indices) const {
+Batch TensorDataset::get_batch(std::span<const Eigen::Index> indices) const {
     if (indices.empty()) {
         throw std::invalid_argument("TensorDataset::get_batch indices must not be empty");
     }
@@ -238,13 +237,20 @@ Batch TensorDataset::get_batch(const std::vector<Eigen::Index>& indices) const {
         }
     }
 
+    const Eigen::Index batch_size = static_cast<Eigen::Index>(indices.size());
+    const Eigen::Index cols = inputs_.cols();
     Batch batch;
-    batch.inputs = inputs_(indices, Eigen::indexing::all);
-    batch.targets = targets_(indices);
+    batch.inputs.resize(batch_size, cols);
+    batch.targets.resize(batch_size);
+    for (Eigen::Index r = 0; r < batch_size; ++r) {
+        const Eigen::Index src_idx = indices[static_cast<std::size_t>(r)];
+        batch.inputs.row(r) = inputs_.row(src_idx);
+        batch.targets(r) = targets_(src_idx);
+    }
     return batch;
 }
 
-const Eigen::MatrixXf& TensorDataset::inputs() const noexcept {
+const RowMajorMatrixXf& TensorDataset::inputs() const noexcept {
     return inputs_;
 }
 
@@ -296,14 +302,12 @@ Batch DataLoader::next() {
     }
     const Eigen::Index n = static_cast<Eigen::Index>(indices_.size());
     const Eigen::Index take = std::min(batch_size_, n - cursor_);
-    const Eigen::Index end = cursor_ + take;
-
-    const auto begin_it = indices_.begin() + static_cast<std::ptrdiff_t>(cursor_);
-    const auto end_it = indices_.begin() + static_cast<std::ptrdiff_t>(end);
-    const std::vector<Eigen::Index> batch_indices(begin_it, end_it);
+    const std::span<const Eigen::Index> batch_indices(
+        indices_.data() + static_cast<std::size_t>(cursor_),
+        static_cast<std::size_t>(take));
 
     Batch batch = dataset_.get_batch(batch_indices);
-    cursor_ = end;
+    cursor_ += take;
     return batch;
 }
 
@@ -356,7 +360,7 @@ TensorDataset MNISTLoader::load(const std::filesystem::path& images_path,
             "') and labels ('" + labels_path.string() + "')");
     }
 
-    Eigen::MatrixXf images =
+    RowMajorMatrixXf images =
         decode_images_payload(image_handle, images_path, normalize, max_samples);
     Eigen::VectorXi labels =
         decode_labels_payload(label_handle, labels_path, max_samples);

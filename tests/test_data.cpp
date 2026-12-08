@@ -10,6 +10,7 @@
 
 #include <Eigen/Dense>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -18,6 +19,7 @@
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -291,6 +293,26 @@ void test_tensor_dataset_and_batch_extraction() {
     AI_CHECK_MSG(batch.inputs.row(3).isApprox(inputs.row(1), 0.0f) && batch.targets(3) == 20,
           "get_batch row 3 mismatch");
 
+    // Non-owning std::span<const Eigen::Index> extraction (array, subspan, vector).
+    const std::array<Eigen::Index, 3> span_backing = {2, 1, 0};
+    const std::span<const Eigen::Index> full_span(span_backing);
+    const ai::Batch span_batch = base_ref.get_batch(full_span);
+    AI_CHECK_MSG(span_batch.inputs.rows() == 3 && span_batch.inputs.cols() == 3,
+          "span get_batch shape mismatch");
+    AI_CHECK_MSG(span_batch.inputs.row(0).isApprox(inputs.row(2), 0.0f) && span_batch.targets(0) == 30,
+          "span get_batch row 0 mismatch");
+    AI_CHECK_MSG(span_batch.inputs.row(2).isApprox(inputs.row(0), 0.0f) && span_batch.targets(2) == 10,
+          "span get_batch row 2 mismatch");
+
+    const ai::Batch subspan_batch = ds.get_batch(full_span.subspan(1, 2));
+    AI_CHECK_MSG(subspan_batch.inputs.rows() == 2 && subspan_batch.targets(0) == 20 &&
+              subspan_batch.targets(1) == 10,
+          "subspan get_batch mismatch");
+
+    expect_throws<std::invalid_argument>(
+        [&]() { (void)base_ref.get_batch(std::span<const Eigen::Index>{}); },
+        "get_batch with empty span must throw std::invalid_argument");
+
     // Move construction and move assignment
     ai::TensorDataset moved_ds = std::move(ds);
     AI_CHECK_MSG(moved_ds.size() == 4 && moved_ds.feature_dim() == 3,
@@ -417,7 +439,7 @@ void test_dataloader_sequential_and_drop_last() {
         ProceduralDataset(Eigen::Index n, Eigen::Index d) : n_(n), d_(d) {}
         Eigen::Index size() const noexcept override { return n_; }
         Eigen::Index feature_dim() const noexcept override { return d_; }
-        ai::Batch get_batch(const std::vector<Eigen::Index>& indices) const override {
+        ai::Batch get_batch(std::span<const Eigen::Index> indices) const override {
             ai::Batch batch;
             batch.inputs.resize(static_cast<Eigen::Index>(indices.size()), d_);
             batch.targets.resize(static_cast<Eigen::Index>(indices.size()));
@@ -582,6 +604,15 @@ void test_mnist_loader_valid_formats_and_options() {
         AI_CHECK_MSG(labels.size() == 4 && labels(0) == 3 && labels(1) == 9 &&
                   labels(2) == 0 && labels(3) == 7,
               "load_labels values mismatch");
+
+        // Verify MNISTLoader::load preserves exact [0, 1] pixel values in TensorDataset storage and get_batch.
+        const ai::TensorDataset norm_ds = ai::MNISTLoader::load(img_path, lbl_path, true);
+        AI_CHECK_MSG(norm_ds.inputs().isApprox(norm_imgs, 0.0f),
+              "MNISTLoader::load normalized TensorDataset inputs mismatch");
+        const ai::Batch norm_batch = norm_ds.get_batch({0, 3});
+        AI_CHECK_MSG(norm_batch.inputs.row(0).isApprox(norm_imgs.row(0), 0.0f) &&
+                  norm_batch.inputs.row(1).isApprox(norm_imgs.row(3), 0.0f),
+              "MNISTLoader::load get_batch normalized pixel preservation mismatch");
     }
 
     // 2. Arbitrary 4x5 resolution, labels > 9 (0..255), max_samples, and composition with DataLoader

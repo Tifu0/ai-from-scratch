@@ -25,12 +25,13 @@ Namespace: `ai` | Types: `struct Batch`, `class Dataset` (abstract), `class Tens
 - **`ai::Dataset` (abstract base):**
   - Non-copyable and non-movable (deleted copy and move constructors and assignment operators) with `virtual ~Dataset() = default` to prevent object slicing.
   - Pure virtual queries: `size() const noexcept -> Eigen::Index` (total samples `N`) and `feature_dim() const noexcept -> Eigen::Index` (feature width `D`).
-  - Pure virtual extraction: `get_batch(const std::vector<Eigen::Index>& indices) const -> Batch`, validating non-empty `indices` and `[0, size() - 1]` bounds.
+  - Pure virtual extraction: `get_batch(std::span<const Eigen::Index> indices) const -> Batch`, validating non-empty `indices` and `[0, size() - 1]` bounds, paired with a non-virtual `std::initializer_list<Eigen::Index>` convenience forwarder.
 - **`ai::TensorDataset` (`final : public Dataset`):**
-  - Constructor `TensorDataset(Eigen::MatrixXf inputs, Eigen::VectorXi targets)`: validates positive `rows` and `cols` and matching `targets.size() == inputs.rows()`, taking ownership by move.
+  - Uses `RowMajorMatrixXf` (`Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>`) internally so each sample row is contiguous in memory.
+  - Constructor `TensorDataset(RowMajorMatrixXf inputs, Eigen::VectorXi targets)`: validates positive `rows` and `cols` and matching `targets.size() == inputs.rows()`, taking ownership by move (also implicitly accepting `Eigen::MatrixXf` and Eigen matrix expressions).
   - Non-copyable and explicitly movable (custom `noexcept` move constructor and move assignment operator) so loaders can return large datasets without deep copies.
-  - Read-only accessors (`const noexcept`): `inputs() -> const Eigen::MatrixXf&` and `targets() -> const Eigen::VectorXi&`.
-  - Efficiently extracts requested rows via vectorized Eigen indexed views (`inputs_(indices, Eigen::indexing::all)` and `targets_(indices)`).
+  - Read-only accessors (`const noexcept`): `inputs() -> const RowMajorMatrixXf&` and `targets() -> const Eigen::VectorXi&`.
+  - Efficiently extracts requested samples by copying contiguous sample rows from `inputs_` into column-major `Batch::inputs` and `targets_` entries into `Batch::targets`.
 - **`ai::DataLoader`:**
   - Non-copyable and non-movable (`= delete`) because it binds `const Dataset&` and owns stateful `std::mt19937` iteration state.
   - Constructor `DataLoader(const Dataset& dataset, Eigen::Index batch_size, bool shuffle, std::uint32_t seed, bool drop_last = false)`: validates `dataset.size() > 0`, `dataset.feature_dim() > 0`, and `batch_size > 0`, seeds `std::mt19937` explicitly with `seed`, populates sequential indices `[0, N - 1]`, and initializes epoch 0 (shuffling if `shuffle == true`).
@@ -38,7 +39,7 @@ Namespace: `ai` | Types: `struct Batch`, `class Dataset` (abstract), `class Tens
   - Epoch & iteration controls:
     - `reset()`: resets the batch cursor to the start of a new epoch and re-shuffles the persistent index buffer with the stateful `std::mt19937` when `shuffle == true`, yielding distinct deterministic permutations across consecutive epochs.
     - `has_next() const noexcept -> bool`: reports whether another batch is available under the configured `drop_last` policy.
-    - `next() -> Batch`: validates `has_next()`, gathers the next batch from the underlying `Dataset`, advances the cursor, and returns the `Batch`.
+    - `next() -> Batch`: validates `has_next()`, passes a non-owning `std::span<const Eigen::Index>` slice of the preallocated `indices_` buffer directly to `Dataset::get_batch(...)` without per-batch heap allocation, advances the cursor, and returns the `Batch`.
   - Inspection accessors (`const noexcept`): `num_batches()`, `batch_size()`, `dataset_size()` (`Eigen::Index`), `shuffle()`, `drop_last()` (`bool`).
 - **`ai::MNISTLoader` (static binary IDX utility):**
   - Non-instantiable static helper class (`MNISTLoader() = delete`).
@@ -47,11 +48,11 @@ Namespace: `ai` | Types: `struct Batch`, `class Dataset` (abstract), `class Tens
   - `load(images_path, labels_path, normalize = true, max_samples = std::nullopt) -> TensorDataset`
 
 ## 3. Tensor / Matrix Shapes & Memory Layout
-- Feature matrices use `Eigen::MatrixXf` (32-bit float, column-major default); integer target vectors use `Eigen::VectorXi` (32-bit signed integer).
+- Mini-batch feature matrices (`Batch::inputs`) and `MNISTLoader::load_images` outputs use `Eigen::MatrixXf` (32-bit float, column-major default); `TensorDataset` stores `inputs_` in row-major `RowMajorMatrixXf` `(N, D)` so each sample's `D` features are contiguous in memory; integer target vectors use `Eigen::VectorXi` (32-bit signed integer).
 - `TensorDataset` stores full dataset inputs as `(N, D)` and targets as length `N`, with `N >= 1` and `D >= 1`.
 - Each `Batch` returned by `Dataset::get_batch` or `DataLoader::next` has `inputs` of shape `(B_actual, D)` and `targets` of length `B_actual`, where `B_actual == batch_size` for full batches and `1 <= B_actual < batch_size` for a trailing partial batch when `drop_last == false`.
 - **IDX binary layout & flattening:**
-  - `idx3-ubyte` images consist of four big-endian `uint32_t` header fields (`magic = 0x00000803`, `count`, `rows`, `cols`) followed by `count * rows * cols` unsigned `uint8_t` pixels in row-major order. Each image is mapped via a row-major `uint8_t` Eigen view and cast into row `i` of the `(N_out, rows * cols)` `Eigen::MatrixXf`.
+  - `idx3-ubyte` images consist of four big-endian `uint32_t` header fields (`magic = 0x00000803`, `count`, `rows`, `cols`) followed by `count * rows * cols` unsigned `uint8_t` pixels in row-major order. Each image is mapped via a row-major `uint8_t` Eigen view and cast (with fused `1.0f / 255.0f` scaling when `normalize == true`) directly into row-major `(N_out, rows * cols)` storage for `MNISTLoader::load` without transposing, or converted to column-major `Eigen::MatrixXf` for `MNISTLoader::load_images`.
   - `idx1-ubyte` labels consist of two big-endian `uint32_t` header fields (`magic = 0x00000801`, `count`) followed by `count` unsigned `uint8_t` labels mapped into a length-`N_out` `Eigen::VectorXi`.
 - **Ownership & lifetime invariants:**
   - `TensorDataset` owns its matrices by value; moving a `TensorDataset` leaves the source object in an empty `(0, 0)` state.
@@ -84,9 +85,9 @@ Namespace: `ai` | Types: `struct Batch`, `class Dataset` (abstract), `class Tens
 - **Unit tests (`tests/test_data.cpp`, registered in `tests/CMakeLists.txt` as `data`):**
   - Self-contained RAII temporary directory under `std::filesystem::temp_directory_path()` generating synthetic big-endian IDX binary files (never touching `data/`).
   - `static_assert` checks confirming `Dataset` is abstract and non-copyable/non-movable, `TensorDataset` inherits from `Dataset` and is movable/non-copyable, `DataLoader` is non-copyable/non-movable, and `DataLoader` is not constructible from rvalue `TensorDataset&&`, `const TensorDataset&&`, `Dataset&&`, or `const Dataset&&` (both 4-argument and 5-argument invocations).
-  - `TensorDataset` construction, accessors, arbitrary index extraction, move semantics, and error paths (`0` rows/cols, target mismatch, empty indices, out-of-range indices).
+  - `TensorDataset` construction, accessors, `get_batch(std::span<const Eigen::Index>)` (covering `std::array`, `std::vector`, subspan slices, and initializer-list forwarding), move semantics, and error paths (`0` rows/cols, target mismatch, empty indices, out-of-range indices).
   - `DataLoader` sequential traversal (`shuffle = false`), `drop_last` false/true (including `batch_size > dataset_size`), complete permutation coverage without duplicates/omissions (`shuffle = true`), same-seed reproducibility, distinct-seed divergence, distinct inter-epoch permutations after `reset()`, and `batch_size <= 0` / `next()` exhaustion errors.
-  - `MNISTLoader` parsing across multiple resolutions (`28x28`, `4x5`), labels `> 9` (e.g., `0..25`), `normalize = true/false`, `max_samples`, `MNISTLoader::load(...) -> DataLoader` composition, and all I/O/format/dimension/count-mismatch/argument errors.
+  - `MNISTLoader` parsing across multiple resolutions (`28x28`, `4x5`), labels `> 9` (e.g., `0..25`), exact `[0, 1]` and `[0, 255]` pixel preservation via both `load_images` and `load`, `max_samples`, `MNISTLoader::load(...) -> DataLoader` composition, and all I/O/format/dimension/count-mismatch/argument errors.
 - **End-to-end integration test:**
   - Multi-epoch training loop using `TensorDataset` + `DataLoader` (`shuffle = true`, fixed `seed`) feeding `ai::Sequential` (`Linear -> ReLU -> Linear`), `ai::CrossEntropyLoss`, and `ai::AdamW`, verifying loss decrease and finite outputs/parameters.
 - **Quality gate:**
