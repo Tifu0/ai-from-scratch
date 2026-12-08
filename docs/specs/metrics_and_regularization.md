@@ -41,7 +41,7 @@ Namespace: `ai`
   - Delegates to `count_correct(logits, targets)` and returns `static_cast<float>(correct) / static_cast<float>(targets.size())` in `[0.0f, 1.0f]`.
 - **`struct EvaluationResult`:**
   - Public fields: `float loss` (exact sample-weighted mean loss over the full epoch), `float accuracy` (`correct_samples / total_samples` in `[0.0f, 1.0f]`), `Eigen::Index total_samples`, and `Eigen::Index correct_samples`.
-- **`evaluate` overloads (sharing one internal implementation in `metrics.cpp`):**
+- **`evaluate` overloads (sharing the unified internal classification epoch loop in `core/src/classification_epoch.hpp` with `ai::fit` in `docs/specs/training.md`):**
   - `EvaluationResult evaluate(Module& model, DataLoader& loader, CrossEntropyLoss& loss_fn)`
   - `EvaluationResult evaluate(Module& model, DataLoader& loader, NLLLoss& loss_fn)`
   - Validates `loader.num_batches() > 0` before iteration.
