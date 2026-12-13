@@ -55,7 +55,9 @@ Eigen::MatrixXf Linear::forward(const Eigen::MatrixXf& input) {
             "Linear::forward input columns must match in_features");
     }
 
-    cached_input_ = input;
+    if (is_grad_enabled()) {
+        cached_input_ = input;
+    }
     Eigen::MatrixXf output = input * weight_.data.transpose();
     if (use_bias_) {
         output.rowwise() += bias_.data.row(0);

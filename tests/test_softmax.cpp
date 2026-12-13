@@ -410,6 +410,46 @@ void test_error_handling() {
     check_errors_for<ai::LogSoftmax>();
 }
 
+template <typename ModuleT>
+void check_no_grad_for() {
+    ModuleT mod;
+    Eigen::MatrixXf x1(2, 3);
+    x1 << 1.0f, 2.0f, -1.0f,
+          0.5f, -0.5f, 3.0f;
+
+    Eigen::MatrixXf y_no_grad;
+    {
+        ai::NoGradGuard guard;
+        y_no_grad = mod.forward(x1);
+    }
+    expect_throws<std::logic_error>(
+        [&]() { (void)mod.backward(Eigen::MatrixXf::Ones(2, 3)); },
+        "backward() must throw std::logic_error after NoGradGuard-only forward()");
+
+    const Eigen::MatrixXf y_grad = mod.forward(x1);
+    AI_CHECK_MSG(y_no_grad.isApprox(y_grad, 0.0f),
+          "forward() under NoGradGuard must match grad-enabled output");
+
+    Eigen::MatrixXf x2 = Eigen::MatrixXf::Zero(3, 4);
+    {
+        ai::NoGradGuard guard;
+        const Eigen::MatrixXf y2 = mod.forward(x2);
+        AI_CHECK_MSG(y2.rows() == 3 && y2.cols() == 4, "NoGradGuard forward output shape mismatch");
+    }
+
+    const Eigen::MatrixXf dx1 = mod.backward(Eigen::MatrixXf::Ones(2, 3));
+    AI_CHECK_MSG(dx1.rows() == 2 && dx1.cols() == 3,
+          "prior cache must remain intact after NoGradGuard forward()");
+    expect_throws<std::invalid_argument>(
+        [&]() { (void)mod.backward(Eigen::MatrixXf::Ones(3, 4)); },
+        "backward() must reject x2 shape since NoGradGuard did not overwrite cache");
+}
+
+void test_no_grad_guard_skips_cache_mutation() {
+    check_no_grad_for<ai::Softmax>();
+    check_no_grad_for<ai::LogSoftmax>();
+}
+
 }  // namespace
 
 int main() {
@@ -421,6 +461,7 @@ int main() {
     test_finite_difference_gradients();
     test_nan_and_inf_policy();
     test_error_handling();
+    test_no_grad_guard_skips_cache_mutation();
 
     std::cout << "Softmax tests passed.\n";
     return 0;

@@ -66,16 +66,21 @@ Eigen::MatrixXf Sequential::forward(const Eigen::MatrixXf& input) {
             "Sequential::forward requires non-empty input dimensions");
     }
 
-    last_output_rows_ = 0;
-    last_output_cols_ = 0;
+    const bool grad_enabled = is_grad_enabled();
+    if (grad_enabled) {
+        last_output_rows_ = 0;
+        last_output_cols_ = 0;
+    }
 
     Eigen::MatrixXf current = layers_[0]->forward(input);
     for (std::size_t i = 1; i < layers_.size(); ++i) {
         current = layers_[i]->forward(current);
     }
 
-    last_output_rows_ = current.rows();
-    last_output_cols_ = current.cols();
+    if (grad_enabled) {
+        last_output_rows_ = current.rows();
+        last_output_cols_ = current.cols();
+    }
     return current;
 }
 

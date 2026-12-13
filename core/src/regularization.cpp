@@ -52,9 +52,11 @@ Eigen::MatrixXf Dropout::forward(const Eigen::MatrixXf& input) {
     }
 
     if (!is_training() || p_ == 0.0f) {
-        last_rows_ = input.rows();
-        last_cols_ = input.cols();
-        last_forward_was_training_ = false;
+        if (is_grad_enabled()) {
+            last_rows_ = input.rows();
+            last_cols_ = input.cols();
+            last_forward_was_training_ = false;
+        }
         return input;
     }
 
@@ -64,17 +66,25 @@ Eigen::MatrixXf Dropout::forward(const Eigen::MatrixXf& input) {
     const double keep_prob = 1.0 - static_cast<double>(p_);
     const auto threshold = static_cast<std::uint64_t>(std::llround(keep_prob * kTwoPow32));
 
-    cached_mask_.resize(rows, cols);
-    float* mask_data = cached_mask_.data();
-    const Eigen::Index total = cached_mask_.size();
-    std::uint64_t state = rng_state_;
-    const std::uint64_t inc = rng_inc_;
-    for (Eigen::Index i = 0; i < total; ++i) {
-        mask_data[i] = (static_cast<std::uint64_t>(pcg32_next(state, inc)) < threshold)
-                           ? scale
-                           : 0.0f;
+    auto fill_mask = [&](float* mask_ptr, Eigen::Index total) {
+        std::uint64_t state = rng_state_;
+        const std::uint64_t inc = rng_inc_;
+        for (Eigen::Index i = 0; i < total; ++i) {
+            mask_ptr[i] =
+                (static_cast<std::uint64_t>(pcg32_next(state, inc)) < threshold) ? scale : 0.0f;
+        }
+        rng_state_ = state;
+    };
+
+    if (!is_grad_enabled()) {
+        Eigen::MatrixXf output(rows, cols);
+        fill_mask(output.data(), output.size());
+        output.array() *= input.array();
+        return output;
     }
-    rng_state_ = state;
+
+    cached_mask_.resize(rows, cols);
+    fill_mask(cached_mask_.data(), cached_mask_.size());
 
     last_rows_ = rows;
     last_cols_ = cols;

@@ -79,4 +79,37 @@ private:
     bool training_{true};
 };
 
+/**
+ * @brief Reports whether backward activation caching is enabled on the current thread.
+ * @return True if gradient caching is enabled (default); false inside a NoGradGuard scope.
+ */
+[[nodiscard]] bool is_grad_enabled() noexcept;
+
+/**
+ * @brief Thread-local RAII scope guard that temporarily disables backward activation caching.
+ *
+ * Constructing a NoGradGuard increments a thread-local nesting counter so
+ * is_grad_enabled() returns false for the lifetime of the guard, and its
+ * destructor decrements the counter to restore the previous state on scope exit
+ * or stack unwinding. Copying and moving are disabled to enforce lexical scope
+ * ownership.
+ */
+class [[nodiscard]] NoGradGuard final {
+public:
+    /**
+     * @brief Enters a no-grad scope on the current thread.
+     */
+    NoGradGuard() noexcept;
+
+    /**
+     * @brief Exits the no-grad scope and restores prior thread-local gradient state.
+     */
+    ~NoGradGuard() noexcept;
+
+    NoGradGuard(const NoGradGuard&) = delete;
+    NoGradGuard& operator=(const NoGradGuard&) = delete;
+    NoGradGuard(NoGradGuard&&) = delete;
+    NoGradGuard& operator=(NoGradGuard&&) = delete;
+};
+
 }  // namespace ai
