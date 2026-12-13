@@ -554,6 +554,48 @@ void test_finite_differences_standalone_and_sequential() {
     }
 }
 
+void test_no_grad_guard_skips_cache_mutation() {
+    ai::Dropout fresh(0.5f, 1234U);
+    ai::Dropout reference(0.5f, 1234U);
+    Eigen::MatrixXf x1 = Eigen::MatrixXf::Ones(3, 4);
+
+    Eigen::MatrixXf y_no_grad;
+    {
+        ai::NoGradGuard guard;
+        y_no_grad = fresh.forward(x1);
+    }
+    AI_CHECK_MSG(fresh.cached_mask().size() == 0,
+          "Dropout under NoGradGuard must not allocate or fill cached_mask()");
+    expect_throws<std::logic_error>(
+        [&]() { (void)fresh.backward(Eigen::MatrixXf::Ones(3, 4)); },
+        "Dropout::backward() must throw std::logic_error after NoGradGuard-only forward()");
+
+    const Eigen::MatrixXf y_ref = reference.forward(x1);
+    AI_CHECK_MSG(y_no_grad.isApprox(y_ref, 0.0f),
+          "Dropout under NoGradGuard in training mode must still apply deterministic mask");
+
+    // Warm cache with x1, then run larger x2 under NoGradGuard in both train and eval mode.
+    (void)fresh.forward(x1);
+    const float* cached_ptr = fresh.cached_mask().data();
+    const Eigen::MatrixXf saved_mask = fresh.cached_mask();
+    const Eigen::MatrixXf x2 = Eigen::MatrixXf::Constant(5, 6, 2.0f);
+    {
+        ai::NoGradGuard guard;
+        const Eigen::MatrixXf y2_train = fresh.forward(x2);
+        AI_CHECK_MSG(y2_train.rows() == 5 && y2_train.cols() == 6, "Dropout NoGradGuard train shape");
+        fresh.set_training(false);
+        const Eigen::MatrixXf y2_eval = fresh.forward(x2);
+        AI_CHECK_MSG(y2_eval.isApprox(x2, 0.0f), "Dropout NoGradGuard eval must be identity");
+    }
+    AI_CHECK_MSG(fresh.cached_mask().data() == cached_ptr,
+          "Dropout cached_mask() storage must not reallocate under NoGradGuard");
+    AI_CHECK_MSG(fresh.cached_mask().isApprox(saved_mask, 0.0f),
+          "Dropout cached_mask() values must not mutate under NoGradGuard");
+    const Eigen::MatrixXf dx1 = fresh.backward(Eigen::MatrixXf::Ones(3, 4));
+    AI_CHECK_MSG(dx1.isApprox(saved_mask, 0.0f),
+          "Dropout backward() must use pre-NoGradGuard cached mask and mode");
+}
+
 }  // namespace
 
 int main() {
@@ -566,6 +608,7 @@ int main() {
     test_mode_switch_between_forward_and_backward_and_dynamic_shapes();
     test_error_handling_and_state_preservation();
     test_finite_differences_standalone_and_sequential();
+    test_no_grad_guard_skips_cache_mutation();
 
     std::cout << "All regularization tests passed!\n";
     return 0;

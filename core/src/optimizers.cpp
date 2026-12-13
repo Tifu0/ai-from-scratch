@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -35,28 +36,19 @@ float validate_positive_finite(float value, const char* name) {
     return value;
 }
 
-void validate_initial_parameters(const std::vector<Parameter*>& parameters) {
-    if (parameters.empty()) {
-        return;
-    }
-
-    std::unordered_set<const Parameter*> seen;
-    seen.reserve(parameters.size());
-
+void validate_clip_parameters(const std::vector<Parameter*>& parameters, const char* caller) {
     for (const Parameter* param : parameters) {
         if (param == nullptr) {
-            throw std::invalid_argument("Optimizer parameter list must not contain nullptr");
+            throw std::invalid_argument(
+                std::string(caller) + " parameter list must not contain nullptr");
         }
         if (param->empty()) {
-            throw std::invalid_argument("Optimizer parameter list must not contain empty Parameter");
+            throw std::invalid_argument(
+                std::string(caller) + " parameter list must not contain empty Parameter");
         }
         if (!param->shapes_match()) {
             throw std::invalid_argument(
-                "Optimizer parameter data and grad dimensions must match");
-        }
-        if (!seen.insert(param).second) {
-            throw std::invalid_argument(
-                "Optimizer parameter list must not contain duplicate Parameter pointers");
+                std::string(caller) + " parameter data and grad dimensions must match");
         }
     }
 }
@@ -99,7 +91,6 @@ struct AdamEngine {
     float beta1;
     float beta2;
     float eps;
-    float weight_decay;
     std::size_t step_count{0};
     std::vector<Eigen::MatrixXf> m;
     std::vector<Eigen::MatrixXf> v;
@@ -108,13 +99,11 @@ struct AdamEngine {
                WeightDecayMode wd_mode,
                float b1,
                float b2,
-               float epsilon,
-               float wd)
+               float epsilon)
         : mode(wd_mode),
           beta1(validate_beta(b1, "beta1")),
           beta2(validate_beta(b2, "beta2")),
-          eps(validate_positive_finite(epsilon, "eps")),
-          weight_decay(validate_non_negative_finite(wd, "weight_decay")) {
+          eps(validate_positive_finite(epsilon, "eps")) {
         m.reserve(params.size());
         v.reserve(params.size());
         for (const Parameter* param : params) {
@@ -123,7 +112,7 @@ struct AdamEngine {
         }
     }
 
-    void step(const std::vector<Parameter*>& params, float learning_rate) {
+    void step(const std::vector<Parameter*>& params, const std::vector<ParamGroup>& groups) {
         if (params.empty()) {
             return;
         }
@@ -134,17 +123,16 @@ struct AdamEngine {
         const double bc1_d = bias_correction_denominator(beta1, step_count);
         const double bc2_d = bias_correction_denominator(beta2, step_count);
         const double sqrt_bc2_d = std::sqrt(bc2_d);
-        const float step_size =
-            static_cast<float>(static_cast<double>(learning_rate) * sqrt_bc2_d / bc1_d);
         const float eps_scaled = static_cast<float>(static_cast<double>(eps) * sqrt_bc2_d);
         const float one_minus_beta1 = 1.0f - beta1;
         const float one_minus_beta2 = 1.0f - beta2;
-        const bool apply_decoupled_decay =
-            (mode == WeightDecayMode::Decoupled && weight_decay > 0.0f);
-        const float decay_factor =
-            apply_decoupled_decay ? (1.0f - learning_rate * weight_decay) : 1.0f;
 
-        auto update_param = [&](Parameter* param, const auto& g_eff_array, std::size_t index) {
+        auto update_param = [&](Parameter* param,
+                                const auto& g_eff_array,
+                                std::size_t index,
+                                float step_size,
+                                bool apply_decoupled_decay,
+                                float decay_factor) {
             Eigen::MatrixXf& m_buf = m[index];
             Eigen::MatrixXf& v_buf = v[index];
             m_buf.array() = beta1 * m_buf.array() + one_minus_beta1 * g_eff_array;
@@ -159,12 +147,34 @@ struct AdamEngine {
             }
         };
 
-        for (std::size_t i = 0; i < params.size(); ++i) {
-            Parameter* param = params[i];
-            if (mode == WeightDecayMode::Coupled && weight_decay > 0.0f) {
-                update_param(param, param->grad.array() + weight_decay * param->data.array(), i);
-            } else {
-                update_param(param, param->grad.array(), i);
+        std::size_t flat_idx = 0;
+        for (const ParamGroup& group : groups) {
+            const float group_lr = *group.lr;
+            const float group_wd = *group.weight_decay;
+            const float step_size =
+                static_cast<float>(static_cast<double>(group_lr) * sqrt_bc2_d / bc1_d);
+            const bool apply_decoupled_decay =
+                (mode == WeightDecayMode::Decoupled && group_wd > 0.0f);
+            const float decay_factor =
+                apply_decoupled_decay ? (1.0f - group_lr * group_wd) : 1.0f;
+
+            for (Parameter* param : group.parameters) {
+                if (mode == WeightDecayMode::Coupled && group_wd > 0.0f) {
+                    update_param(param,
+                                 param->grad.array() + group_wd * param->data.array(),
+                                 flat_idx,
+                                 step_size,
+                                 apply_decoupled_decay,
+                                 decay_factor);
+                } else {
+                    update_param(param,
+                                 param->grad.array(),
+                                 flat_idx,
+                                 step_size,
+                                 apply_decoupled_decay,
+                                 decay_factor);
+                }
+                ++flat_idx;
             }
         }
     }
@@ -172,10 +182,62 @@ struct AdamEngine {
 
 }  // namespace detail
 
+ParamGroups::ParamGroups(PrivateTag, std::vector<ParamGroup> list) : items(std::move(list)) {}
+
+ParamGroups ParamGroups::from_vector(std::vector<ParamGroup> list) {
+    return ParamGroups(PrivateTag{}, std::move(list));
+}
+
 Optimizer::Optimizer(std::vector<Parameter*> parameters, float lr)
-    : parameters_(std::move(parameters)),
-      lr_(validate_non_negative_finite(lr, "learning rate")) {
-    validate_initial_parameters(parameters_);
+    : Optimizer(ParamGroups(ParamGroup{std::move(parameters), std::nullopt, std::nullopt}),
+                lr,
+                0.0f) {}
+
+Optimizer::Optimizer(ParamGroups param_groups, float default_lr, float default_weight_decay)
+    : lr_(validate_non_negative_finite(default_lr, "learning rate")),
+      default_weight_decay_(validate_non_negative_finite(default_weight_decay, "weight_decay")) {
+    std::size_t total_params = 0;
+    for (const ParamGroup& group : param_groups.items) {
+        total_params += group.parameters.size();
+    }
+
+    param_groups_.reserve(param_groups.items.size());
+    parameters_.reserve(total_params);
+    std::unordered_set<const Parameter*> seen;
+    seen.reserve(total_params);
+
+    for (ParamGroup& group : param_groups.items) {
+        const float resolved_lr =
+            group.lr.has_value()
+                ? validate_non_negative_finite(*group.lr, "learning rate")
+                : lr_;
+        const float resolved_wd =
+            group.weight_decay.has_value()
+                ? validate_non_negative_finite(*group.weight_decay, "weight_decay")
+                : default_weight_decay_;
+
+        for (Parameter* param : group.parameters) {
+            if (param == nullptr) {
+                throw std::invalid_argument("Optimizer parameter list must not contain nullptr");
+            }
+            if (param->empty()) {
+                throw std::invalid_argument(
+                    "Optimizer parameter list must not contain empty Parameter");
+            }
+            if (!param->shapes_match()) {
+                throw std::invalid_argument(
+                    "Optimizer parameter data and grad dimensions must match");
+            }
+            if (!seen.insert(param).second) {
+                throw std::invalid_argument(
+                    "Optimizer parameter list must not contain duplicate Parameter pointers");
+            }
+            parameters_.push_back(param);
+        }
+
+        param_groups_.push_back(
+            ParamGroup{std::move(group.parameters), resolved_lr, resolved_wd});
+    }
 }
 
 void Optimizer::zero_grad() {
@@ -188,15 +250,38 @@ void Optimizer::zero_grad() {
 }
 
 float Optimizer::lr() const noexcept {
-    return lr_;
+    return param_groups_.empty() ? lr_ : *param_groups_.front().lr;
 }
 
 void Optimizer::set_lr(float lr) {
-    lr_ = validate_non_negative_finite(lr, "learning rate");
+    const float validated_lr = validate_non_negative_finite(lr, "learning rate");
+    lr_ = validated_lr;
+    for (ParamGroup& group : param_groups_) {
+        group.lr = validated_lr;
+    }
+}
+
+std::size_t Optimizer::num_param_groups() const noexcept {
+    return param_groups_.size();
+}
+
+const std::vector<ParamGroup>& Optimizer::param_groups() const noexcept {
+    return param_groups_;
+}
+
+void Optimizer::set_group_lr(std::size_t group_index, float lr) {
+    if (group_index >= param_groups_.size()) {
+        throw std::out_of_range("Optimizer parameter group index out of range");
+    }
+    param_groups_[group_index].lr = validate_non_negative_finite(lr, "learning rate");
 }
 
 const std::vector<Parameter*>& Optimizer::parameters() const noexcept {
     return parameters_;
+}
+
+float Optimizer::default_weight_decay() const noexcept {
+    return default_weight_decay_;
 }
 
 void Optimizer::validate_parameters_for_step() const {
@@ -218,9 +303,19 @@ SGD::SGD(std::vector<Parameter*> parameters,
          float momentum,
          float weight_decay,
          bool nesterov)
-    : Optimizer(std::move(parameters), lr),
+    : SGD(ParamGroups(ParamGroup{std::move(parameters), std::nullopt, std::nullopt}),
+          lr,
+          momentum,
+          weight_decay,
+          nesterov) {}
+
+SGD::SGD(ParamGroups param_groups,
+         float lr,
+         float momentum,
+         float weight_decay,
+         bool nesterov)
+    : Optimizer(std::move(param_groups), lr, weight_decay),
       momentum_(validate_non_negative_finite(momentum, "momentum")),
-      weight_decay_(validate_non_negative_finite(weight_decay, "weight_decay")),
       nesterov_(nesterov) {
     if (nesterov_ && momentum_ <= 0.0f) {
         throw std::invalid_argument("SGD with Nesterov momentum requires momentum > 0");
@@ -244,8 +339,10 @@ void SGD::step() {
         validate_buffer_shapes(params, velocities_, "SGD velocity");
     }
 
-    const float learning_rate = lr();
-    auto apply_update = [&](Parameter* param, const auto& g_eff_array, std::size_t index) {
+    auto apply_update = [&](Parameter* param,
+                            const auto& g_eff_array,
+                            std::size_t index,
+                            float learning_rate) {
         if (momentum_ == 0.0f) {
             param->data.array() -= learning_rate * g_eff_array;
             return;
@@ -259,12 +356,18 @@ void SGD::step() {
         }
     };
 
-    for (std::size_t i = 0; i < params.size(); ++i) {
-        Parameter* param = params[i];
-        if (weight_decay_ > 0.0f) {
-            apply_update(param, param->grad.array() + weight_decay_ * param->data.array(), i);
-        } else {
-            apply_update(param, param->grad.array(), i);
+    std::size_t flat_idx = 0;
+    for (const ParamGroup& group : param_groups()) {
+        const float group_lr = *group.lr;
+        const float group_wd = *group.weight_decay;
+        for (Parameter* param : group.parameters) {
+            if (group_wd > 0.0f) {
+                apply_update(
+                    param, param->grad.array() + group_wd * param->data.array(), flat_idx, group_lr);
+            } else {
+                apply_update(param, param->grad.array(), flat_idx, group_lr);
+            }
+            ++flat_idx;
         }
     }
 }
@@ -274,7 +377,7 @@ float SGD::momentum() const noexcept {
 }
 
 float SGD::weight_decay() const noexcept {
-    return weight_decay_;
+    return param_groups().empty() ? default_weight_decay() : *param_groups().front().weight_decay;
 }
 
 bool SGD::nesterov() const noexcept {
@@ -287,19 +390,28 @@ Adam::Adam(std::vector<Parameter*> parameters,
            float beta2,
            float eps,
            float weight_decay)
-    : Optimizer(std::move(parameters), lr),
-      engine_(std::make_unique<detail::AdamEngine>(this->parameters(),
-                                                 detail::WeightDecayMode::Coupled,
-                                                 beta1,
-                                                 beta2,
-                                                 eps,
-                                                 weight_decay)) {}
+    : Adam(ParamGroups(ParamGroup{std::move(parameters), std::nullopt, std::nullopt}),
+           lr,
+           beta1,
+           beta2,
+           eps,
+           weight_decay) {}
+
+Adam::Adam(ParamGroups param_groups,
+           float lr,
+           float beta1,
+           float beta2,
+           float eps,
+           float weight_decay)
+    : Optimizer(std::move(param_groups), lr, weight_decay),
+      engine_(std::make_unique<detail::AdamEngine>(
+          this->parameters(), detail::WeightDecayMode::Coupled, beta1, beta2, eps)) {}
 
 Adam::~Adam() = default;
 
 void Adam::step() {
     validate_parameters_for_step();
-    engine_->step(parameters(), lr());
+    engine_->step(parameters(), param_groups());
 }
 
 float Adam::beta1() const noexcept {
@@ -315,7 +427,7 @@ float Adam::eps() const noexcept {
 }
 
 float Adam::weight_decay() const noexcept {
-    return engine_->weight_decay;
+    return param_groups().empty() ? default_weight_decay() : *param_groups().front().weight_decay;
 }
 
 std::size_t Adam::step_count() const noexcept {
@@ -328,19 +440,28 @@ AdamW::AdamW(std::vector<Parameter*> parameters,
              float beta2,
              float eps,
              float weight_decay)
-    : Optimizer(std::move(parameters), lr),
-      engine_(std::make_unique<detail::AdamEngine>(this->parameters(),
-                                                 detail::WeightDecayMode::Decoupled,
-                                                 beta1,
-                                                 beta2,
-                                                 eps,
-                                                 weight_decay)) {}
+    : AdamW(ParamGroups(ParamGroup{std::move(parameters), std::nullopt, std::nullopt}),
+            lr,
+            beta1,
+            beta2,
+            eps,
+            weight_decay) {}
+
+AdamW::AdamW(ParamGroups param_groups,
+             float lr,
+             float beta1,
+             float beta2,
+             float eps,
+             float weight_decay)
+    : Optimizer(std::move(param_groups), lr, weight_decay),
+      engine_(std::make_unique<detail::AdamEngine>(
+          this->parameters(), detail::WeightDecayMode::Decoupled, beta1, beta2, eps)) {}
 
 AdamW::~AdamW() = default;
 
 void AdamW::step() {
     validate_parameters_for_step();
-    engine_->step(parameters(), lr());
+    engine_->step(parameters(), param_groups());
 }
 
 float AdamW::beta1() const noexcept {
@@ -356,11 +477,98 @@ float AdamW::eps() const noexcept {
 }
 
 float AdamW::weight_decay() const noexcept {
-    return engine_->weight_decay;
+    return param_groups().empty() ? default_weight_decay() : *param_groups().front().weight_decay;
 }
 
 std::size_t AdamW::step_count() const noexcept {
     return engine_->step_count;
+}
+
+double clip_grad_norm(const std::vector<Parameter*>& parameters,
+                      double max_norm,
+                      double norm_type) {
+    if (!std::isfinite(max_norm) || max_norm <= 0.0) {
+        throw std::invalid_argument("clip_grad_norm max_norm must be finite and > 0");
+    }
+    if (std::isnan(norm_type) || norm_type <= 0.0) {
+        throw std::invalid_argument(
+            "clip_grad_norm norm_type must be > 0 (finite or +infinity)");
+    }
+    validate_clip_parameters(parameters, "clip_grad_norm");
+    if (parameters.empty()) {
+        return 0.0;
+    }
+
+    for (const Parameter* param : parameters) {
+        if (param->grad.array().isNaN().any()) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+    }
+
+    double total_norm = 0.0;
+    if (std::isinf(norm_type)) {
+        for (const Parameter* param : parameters) {
+            const double param_max = static_cast<double>(param->grad.cwiseAbs().maxCoeff());
+            if (param_max > total_norm) {
+                total_norm = param_max;
+            }
+        }
+    } else if (norm_type == 2.0) {
+        double sum_sq = 0.0;
+        for (const Parameter* param : parameters) {
+            sum_sq += param->grad.cast<double>().squaredNorm();
+        }
+        total_norm = std::sqrt(sum_sq);
+    } else if (norm_type == 1.0) {
+        for (const Parameter* param : parameters) {
+            total_norm += param->grad.cast<double>().cwiseAbs().sum();
+        }
+    } else {
+        double max_abs = 0.0;
+        for (const Parameter* param : parameters) {
+            const double param_max = static_cast<double>(param->grad.cwiseAbs().maxCoeff());
+            if (param_max > max_abs) {
+                max_abs = param_max;
+            }
+        }
+        if (max_abs == 0.0 || !std::isfinite(max_abs)) {
+            total_norm = max_abs;
+        } else {
+            double sum_scaled = 0.0;
+            for (const Parameter* param : parameters) {
+                sum_scaled +=
+                    (param->grad.cast<double>().array().abs() / max_abs).pow(norm_type).sum();
+            }
+            total_norm = max_abs * std::pow(sum_scaled, 1.0 / norm_type);
+        }
+    }
+
+    if (!std::isfinite(total_norm) || total_norm == 0.0) {
+        return total_norm;
+    }
+
+    if (total_norm > max_norm) {
+        const float scale = static_cast<float>(max_norm / total_norm);
+        for (Parameter* param : parameters) {
+            param->grad.array() *= scale;
+        }
+    }
+    return total_norm;
+}
+
+void clip_grad_value(const std::vector<Parameter*>& parameters, float clip_value) {
+    if (!std::isfinite(clip_value) || clip_value < 0.0f) {
+        throw std::invalid_argument("clip_grad_value clip_value must be finite and >= 0");
+    }
+    validate_clip_parameters(parameters, "clip_grad_value");
+    if (parameters.empty()) {
+        return;
+    }
+
+    for (Parameter* param : parameters) {
+        auto g = param->grad.array();
+        g = g.isNaN().select(g, g.max(-clip_value).min(clip_value));
+    }
 }
 
 }  // namespace ai

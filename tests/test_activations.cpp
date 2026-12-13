@@ -926,6 +926,52 @@ void test_error_handling() {
     check_errors_for<ai::GELU>();
 }
 
+template <typename ActivationT>
+void check_no_grad_for() {
+    ActivationT act;
+    Eigen::MatrixXf x1(2, 3);
+    x1 << -1.5f, 0.0f, 1.5f,
+           2.0f, -0.5f, 0.25f;
+
+    Eigen::MatrixXf y_no_grad;
+    {
+        ai::NoGradGuard guard;
+        y_no_grad = act.forward(x1);
+    }
+    expect_throws<std::logic_error>(
+        [&]() { (void)act.backward(Eigen::MatrixXf::Ones(2, 3)); },
+        "Activation::backward() must throw std::logic_error after NoGradGuard-only forward()");
+
+    const Eigen::MatrixXf y_grad = act.forward(x1);
+    AI_CHECK_MSG(y_no_grad.isApprox(y_grad, 0.0f),
+          "Activation::forward() under NoGradGuard must match grad-enabled output");
+
+    Eigen::MatrixXf x2 = Eigen::MatrixXf::Constant(3, 4, 0.5f);
+    {
+        ai::NoGradGuard guard;
+        const Eigen::MatrixXf y2 = act.forward(x2);
+        AI_CHECK_MSG(y2.rows() == 3 && y2.cols() == 4, "NoGradGuard forward output shape mismatch");
+    }
+
+    const Eigen::MatrixXf dx1 = act.backward(Eigen::MatrixXf::Ones(2, 3));
+    AI_CHECK_MSG(dx1.rows() == 2 && dx1.cols() == 3,
+          "Activation prior cache must stay intact after NoGradGuard forward()");
+    expect_throws<std::invalid_argument>(
+        [&]() { (void)act.backward(Eigen::MatrixXf::Ones(3, 4)); },
+        "Activation::backward() must reject x2 shape since NoGradGuard did not overwrite cache");
+}
+
+void test_no_grad_guard_skips_cache_mutation() {
+    check_no_grad_for<ai::ReLU>();
+    check_no_grad_for<ai::Sigmoid>();
+    check_no_grad_for<ai::Tanh>();
+    check_no_grad_for<ai::Identity>();
+    check_no_grad_for<ai::LeakyReLU>();
+    check_no_grad_for<ai::ELU>();
+    check_no_grad_for<ai::SiLU>();
+    check_no_grad_for<ai::GELU>();
+}
+
 }  // namespace
 
 int main() {
@@ -943,6 +989,7 @@ int main() {
     test_dynamic_shape_transitions();
     test_finite_difference_gradients();
     test_error_handling();
+    test_no_grad_guard_skips_cache_mutation();
 
     std::cout << "Activation tests passed.\n";
     return 0;

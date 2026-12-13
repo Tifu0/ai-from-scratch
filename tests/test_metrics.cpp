@@ -456,6 +456,60 @@ void test_end_to_end_training_and_evaluation() {
     AI_CHECK_MSG(final_val.total_samples == kValN, "Validation total_samples mismatch");
 }
 
+void test_metrics_ignore_index_and_evaluate_no_grad_guard() {
+    // 1. count_correct & accuracy with ignore_index (partial and 100% ignored).
+    {
+        Eigen::MatrixXf logits(4, 3);
+        logits << 5.0f, 1.0f, 0.0f,  // pred 0
+                  0.0f, 5.0f, 1.0f,  // pred 1
+                  1.0f, 0.0f, 5.0f,  // pred 2
+                  5.0f, 0.0f, 0.0f;  // pred 0
+        Eigen::VectorXi targets(4);
+        targets << 0, -100, 0, -100;  // 0 matches, 2 mismatches, 1&3 ignored
+
+        AI_CHECK_MSG(ai::count_correct(logits, targets, -100) == 1,
+              "count_correct with ignore_index must count only active matches");
+        AI_CHECK_MSG(approx_equal(ai::accuracy(logits, targets, -100), 0.5f, 1e-6f, 1e-6f),
+              "accuracy with ignore_index must divide by active sample count");
+
+        Eigen::VectorXi all_ignored = Eigen::VectorXi::Constant(4, -100);
+        AI_CHECK_MSG(ai::count_correct(logits, all_ignored, -100) == 0,
+              "all-ignored count_correct must be 0");
+        AI_CHECK_MSG(ai::accuracy(logits, all_ignored, -100) == 0.0f,
+              "all-ignored accuracy must be 0.0f without NaN");
+    }
+
+    // 2. evaluate() runs under NoGradGuard (fresh Linear backward() throws std::logic_error)
+    //    and handles CrossEntropyLoss with ignore_index.
+    {
+        ai::Sequential model;
+        auto& lin = model.add<ai::Linear>(2, 3, ai::InitStrategy::Xavier, 91U, true);
+        model.add<ai::ReLU>();
+        model.add<ai::Linear>(3, 3, ai::InitStrategy::Xavier, 92U, true);
+
+        ai::RowMajorMatrixXf inputs(4, 2);
+        inputs << 1.0f, 0.0f,
+                  0.0f, 1.0f,
+                 -1.0f, 0.0f,
+                  0.0f, -1.0f;
+        Eigen::VectorXi targets(4);
+        targets << 0, -100, 2, -100;
+        ai::TensorDataset ds(inputs, targets);
+        ai::DataLoader loader(ds, 2, false, 0U, false);
+        ai::CrossEntropyLoss loss_fn(ai::Reduction::Mean, -100);
+
+        AI_CHECK_MSG(ai::is_grad_enabled(), "grad must be enabled before evaluate()");
+        const ai::EvaluationResult res = ai::evaluate(model, loader, loss_fn);
+        AI_CHECK_MSG(ai::is_grad_enabled(), "grad must be restored after evaluate()");
+        AI_CHECK_MSG(res.total_samples == 2,
+              "evaluate() total_samples must exclude ignored targets");
+
+        expect_throws<std::logic_error>(
+            [&]() { (void)lin.backward(Eigen::MatrixXf::Ones(2, 3)); },
+            "evaluate() must execute under NoGradGuard so fresh layers do not populate caches");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -464,6 +518,7 @@ int main() {
     test_evaluate_exact_sample_weighted_loss_and_accuracy();
     test_evaluate_validation_and_training_mode_raii();
     test_end_to_end_training_and_evaluation();
+    test_metrics_ignore_index_and_evaluate_no_grad_guard();
 
     std::cout << "All metrics tests passed!\n";
     return 0;

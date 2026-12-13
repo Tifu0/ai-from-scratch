@@ -8,8 +8,12 @@
 #include "ai/parameter.hpp"
 
 #include <Eigen/Core>
+#include <concepts>
 #include <cstddef>
 #include <memory>
+#include <optional>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace ai {
@@ -17,6 +21,53 @@ namespace ai {
 namespace detail {
 struct AdamEngine;
 }  // namespace detail
+
+/**
+ * @brief Parameter group pairing trainable parameter pointers with optional overrides.
+ *
+ * Any optional field left as std::nullopt inherits the optimizer's global default
+ * at construction time.
+ */
+struct ParamGroup {
+    std::vector<Parameter*> parameters;      ///< Non-owning Parameter pointers in this group.
+    std::optional<float> lr{std::nullopt};   ///< Optional per-group learning rate override.
+    std::optional<float> weight_decay{std::nullopt};  ///< Optional weight decay override.
+};
+
+/**
+ * @brief Explicit wrapper over a sequence of ParamGroup definitions.
+ *
+ * Accepts one or more ParamGroup arguments or `from_vector()` without matching empty `{}`
+ * brace-lists, preventing overload ambiguity against legacy `std::vector<Parameter*>`
+ * optimizer constructors.
+ */
+struct ParamGroups {
+    std::vector<ParamGroup> items;  ///< Ordered list of parameter groups.
+
+    /**
+     * @brief Constructs a ParamGroups wrapper from one or more ParamGroup arguments.
+     * @tparam Groups Argument types convertible/identical to ParamGroup (at least one required).
+     * @param groups One or more ParamGroup entries moved/copied into items.
+     */
+    template <typename... Groups>
+        requires(sizeof...(Groups) >= 1 &&
+                 (std::same_as<std::remove_cvref_t<Groups>, ParamGroup> && ...))
+    explicit ParamGroups(Groups&&... groups) {
+        items.reserve(sizeof...(Groups));
+        (items.emplace_back(std::forward<Groups>(groups)), ...);
+    }
+
+    /**
+     * @brief Constructs a ParamGroups wrapper from an arbitrary (possibly empty) vector.
+     * @param list Vector of ParamGroup entries moved into items.
+     * @return Constructed ParamGroups instance owning list.
+     */
+    [[nodiscard]] static ParamGroups from_vector(std::vector<ParamGroup> list);
+
+private:
+    struct PrivateTag {};
+    ParamGroups(PrivateTag, std::vector<ParamGroup> list);
+};
 
 /**
  * @brief Abstract polymorphic base class for decoupled parameter optimizers.
@@ -53,26 +104,52 @@ public:
 
     /**
      * @brief Returns the active learning rate.
+     *
+     * Returns the first parameter group's learning rate, or the global default
+     * learning rate when param_groups() is empty.
      * @return Finite non-negative learning rate.
      */
     [[nodiscard]] float lr() const noexcept;
 
     /**
-     * @brief Updates the active learning rate after validation.
+     * @brief Updates the global default and all parameter group learning rates after validation.
      * @param lr New learning rate (must be finite and >= 0.0f).
-     * @throws std::invalid_argument If lr is non-finite or < 0.0f, preserving the prior rate.
+     * @throws std::invalid_argument If lr is non-finite or < 0.0f, preserving prior rates.
      */
     void set_lr(float lr);
 
     /**
-     * @brief Returns non-owning pointers to the registered trainable parameters.
-     * @return Const reference to the ordered parameter pointer vector.
+     * @brief Returns the number of registered parameter groups.
+     * @return Parameter group count.
+     */
+    [[nodiscard]] std::size_t num_param_groups() const noexcept;
+
+    /**
+     * @brief Returns read-only access to the resolved parameter groups.
+     *
+     * Every group returned has both lr and weight_decay optionals populated.
+     * @return Const reference to the ordered parameter group vector.
+     */
+    [[nodiscard]] const std::vector<ParamGroup>& param_groups() const noexcept;
+
+    /**
+     * @brief Updates the learning rate of a specific parameter group after validation.
+     * @param group_index Zero-based index into param_groups().
+     * @param lr New learning rate for the selected group (must be finite and >= 0.0f).
+     * @throws std::out_of_range If group_index >= num_param_groups().
+     * @throws std::invalid_argument If lr is non-finite or < 0.0f, preserving prior rates.
+     */
+    void set_group_lr(std::size_t group_index, float lr);
+
+    /**
+     * @brief Returns non-owning pointers to all registered trainable parameters across groups.
+     * @return Const reference to the flattened ordered parameter pointer vector.
      */
     [[nodiscard]] const std::vector<Parameter*>& parameters() const noexcept;
 
 protected:
     /**
-     * @brief Constructs an Optimizer after validating learning rate and parameter pointers.
+     * @brief Constructs an Optimizer with a single group after validating lr and parameters.
      * @param parameters Non-owning Parameter pointers (may be empty for parameterless modules).
      * @param lr Initial learning rate (must be finite and >= 0.0f).
      * @throws std::invalid_argument If lr is non-finite or < 0.0f, or if parameters contains
@@ -81,14 +158,35 @@ protected:
     explicit Optimizer(std::vector<Parameter*> parameters, float lr);
 
     /**
+     * @brief Constructs an Optimizer from parameter groups and global hyperparameter defaults.
+     * @param param_groups Explicit ParamGroups definition (may contain zero groups).
+     * @param default_lr Default learning rate applied to groups with lr == std::nullopt
+     *        (must be finite and >= 0.0f).
+     * @param default_weight_decay Default weight decay applied to groups with
+     *        weight_decay == std::nullopt (must be finite and >= 0.0f).
+     * @throws std::invalid_argument If default_lr, default_weight_decay, or any group override
+     *         is non-finite or < 0.0f, or if parameters across all groups contain nullptr,
+     *         empty Parameter instances, !shapes_match(), or duplicate pointers.
+     */
+    Optimizer(ParamGroups param_groups, float default_lr, float default_weight_decay = 0.0f);
+
+    /**
+     * @brief Returns the optimizer's global default weight decay coefficient.
+     * @return Finite non-negative default weight decay.
+     */
+    [[nodiscard]] float default_weight_decay() const noexcept;
+
+    /**
      * @brief Validates that every registered parameter remains non-empty and shape-consistent.
      * @throws std::logic_error If any parameter is null, empty, or fails shapes_match().
      */
     void validate_parameters_for_step() const;
 
 private:
+    std::vector<ParamGroup> param_groups_;
     std::vector<Parameter*> parameters_;
     float lr_;
+    float default_weight_decay_;
 };
 
 /**
@@ -110,6 +208,22 @@ public:
      *         nesterov is true while momentum <= 0.0f.
      */
     SGD(std::vector<Parameter*> parameters,
+        float lr,
+        float momentum = 0.0f,
+        float weight_decay = 0.0f,
+        bool nesterov = false);
+
+    /**
+     * @brief Constructs an SGD optimizer over explicit parameter groups with global defaults.
+     * @param param_groups Parameter groups with optional per-group lr and weight_decay overrides.
+     * @param lr Default learning rate (must be finite and >= 0.0f).
+     * @param momentum Momentum factor shared across groups (must be finite and >= 0.0f).
+     * @param weight_decay Default coupled L2 penalty coefficient (must be finite and >= 0.0f).
+     * @param nesterov Enables Nesterov accelerated momentum when true (requires momentum > 0.0f).
+     * @throws std::invalid_argument If any hyperparameter, group override, or parameter entry is
+     *         invalid, or if nesterov is true while momentum <= 0.0f.
+     */
+    SGD(ParamGroups param_groups,
         float lr,
         float momentum = 0.0f,
         float weight_decay = 0.0f,
@@ -141,7 +255,6 @@ public:
 
 private:
     float momentum_;
-    float weight_decay_;
     bool nesterov_;
     std::vector<Eigen::MatrixXf> velocities_;
 };
@@ -165,6 +278,24 @@ public:
      * @throws std::invalid_argument If any hyperparameter or parameter entry violates its bounds.
      */
     explicit Adam(std::vector<Parameter*> parameters,
+                  float lr = 1e-3f,
+                  float beta1 = 0.9f,
+                  float beta2 = 0.999f,
+                  float eps = 1e-8f,
+                  float weight_decay = 0.0f);
+
+    /**
+     * @brief Constructs an Adam optimizer over explicit parameter groups with global defaults.
+     * @param param_groups Parameter groups with optional per-group lr and weight_decay overrides.
+     * @param lr Default learning rate (must be finite and >= 0.0f).
+     * @param beta1 Exponential decay rate for first moment in [0.0f, 1.0f).
+     * @param beta2 Exponential decay rate for second moment in [0.0f, 1.0f).
+     * @param eps Numerical stability constant in denominator (must be finite and > 0.0f).
+     * @param weight_decay Default coupled L2 penalty coefficient (must be finite and >= 0.0f).
+     * @throws std::invalid_argument If any hyperparameter, group override, or parameter entry
+     *         violates its bounds.
+     */
+    explicit Adam(ParamGroups param_groups,
                   float lr = 1e-3f,
                   float beta1 = 0.9f,
                   float beta2 = 0.999f,
@@ -243,6 +374,24 @@ public:
                    float weight_decay = 0.0f);
 
     /**
+     * @brief Constructs an AdamW optimizer over explicit parameter groups with global defaults.
+     * @param param_groups Parameter groups with optional per-group lr and weight_decay overrides.
+     * @param lr Default learning rate (must be finite and >= 0.0f).
+     * @param beta1 Exponential decay rate for first moment in [0.0f, 1.0f).
+     * @param beta2 Exponential decay rate for second moment in [0.0f, 1.0f).
+     * @param eps Numerical stability constant in denominator (must be finite and > 0.0f).
+     * @param weight_decay Default decoupled weight-decay coefficient (must be finite and >= 0.0f).
+     * @throws std::invalid_argument If any hyperparameter, group override, or parameter entry
+     *         violates its bounds.
+     */
+    explicit AdamW(ParamGroups param_groups,
+                   float lr = 1e-3f,
+                   float beta1 = 0.9f,
+                   float beta2 = 0.999f,
+                   float eps = 1e-8f,
+                   float weight_decay = 0.0f);
+
+    /**
      * @brief Destroys the AdamW optimizer and its internal moment buffers.
      */
     ~AdamW() override;
@@ -286,5 +435,37 @@ public:
 private:
     std::unique_ptr<detail::AdamEngine> engine_;
 };
+
+/**
+ * @brief Clips gradient norm across parameters in place using double-precision accumulation.
+ *
+ * Computes the total pre-clip Lp norm (or L-infinity norm when norm_type == +infinity) over
+ * all parameter gradients. If total_norm is finite and exceeds max_norm, all gradients are
+ * scaled in place by max_norm / total_norm. Zero gradients and non-finite total norms (NaN or
+ * +infinity) leave all gradients untouched.
+ *
+ * @param parameters Non-owning Parameter pointers whose grad matrices are clipped.
+ * @param max_norm Maximum allowed total gradient norm (must be finite and > 0.0).
+ * @param norm_type Norm order p > 0.0 (finite or +infinity).
+ * @return Pre-clip total gradient norm in double precision (0.0 if parameters is empty).
+ * @throws std::invalid_argument If max_norm is non-finite or <= 0.0, norm_type is NaN or <= 0.0,
+ *         or parameters contains nullptr, an empty Parameter, or !shapes_match().
+ */
+[[nodiscard]] double clip_grad_norm(const std::vector<Parameter*>& parameters,
+                                    double max_norm,
+                                    double norm_type = 2.0);
+
+/**
+ * @brief Clamps all gradient entries element-wise in place to [-clip_value, +clip_value].
+ *
+ * Finite and infinite entries are clamped symmetrically to [-clip_value, +clip_value],
+ * while NaN entries are preserved unmodified.
+ *
+ * @param parameters Non-owning Parameter pointers whose grad matrices are clamped.
+ * @param clip_value Non-negative finite clamping bound.
+ * @throws std::invalid_argument If clip_value is non-finite or < 0.0f, or if parameters
+ *         contains nullptr, an empty Parameter, or !shapes_match().
+ */
+void clip_grad_value(const std::vector<Parameter*>& parameters, float clip_value);
 
 }  // namespace ai

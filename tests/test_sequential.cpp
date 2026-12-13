@@ -531,6 +531,27 @@ void test_end_to_end_finite_difference_gradients() {
         ai::GeluApproximation::Exact);
 }
 
+void test_no_grad_guard_skips_cache_mutation() {
+    ai::Sequential seq;
+    seq.add<ai::Linear>(3, 4, ai::InitStrategy::He, 11U, true);
+    seq.add<ai::ReLU>();
+    seq.add<ai::Linear>(4, 2, ai::InitStrategy::Xavier, 22U, true);
+
+    const Eigen::MatrixXf x1 = Eigen::MatrixXf::Random(2, 3);
+    Eigen::MatrixXf y_no_grad;
+    {
+        ai::NoGradGuard guard;
+        y_no_grad = seq.forward(x1);
+    }
+    expect_throws<std::logic_error>(
+        [&]() { (void)seq.backward(Eigen::MatrixXf::Ones(2, 2)); },
+        "Sequential::backward() must throw std::logic_error after NoGradGuard-only forward()");
+
+    const Eigen::MatrixXf y_grad = seq.forward(x1);
+    AI_CHECK_MSG(y_no_grad.isApprox(y_grad, 0.0f),
+          "Sequential::forward() under NoGradGuard must match grad-enabled output");
+}
+
 }  // namespace
 
 int main() {
@@ -540,6 +561,7 @@ int main() {
     test_training_mode_propagation();
     test_error_handling();
     test_end_to_end_finite_difference_gradients();
+    test_no_grad_guard_skips_cache_mutation();
 
     std::cout << "Sequential tests passed.\n";
     return 0;

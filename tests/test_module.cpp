@@ -5,6 +5,7 @@
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -225,6 +226,50 @@ void test_null_parameter_pointer_error() {
         "zero_grad() must throw std::logic_error when parameters() contains nullptr");
 }
 
+void test_no_grad_guard_nesting_exceptions_and_threads() {
+    static_assert(!std::is_copy_constructible_v<ai::NoGradGuard>,
+                  "ai::NoGradGuard must not be copy-constructible");
+    static_assert(!std::is_copy_assignable_v<ai::NoGradGuard>,
+                  "ai::NoGradGuard must not be copy-assignable");
+    static_assert(!std::is_move_constructible_v<ai::NoGradGuard>,
+                  "ai::NoGradGuard must not be move-constructible");
+    static_assert(!std::is_move_assignable_v<ai::NoGradGuard>,
+                  "ai::NoGradGuard must not be move-assignable");
+
+    AI_CHECK_MSG(ai::is_grad_enabled(), "grad must be enabled by default");
+    {
+        ai::NoGradGuard outer;
+        AI_CHECK_MSG(!ai::is_grad_enabled(), "NoGradGuard must disable grad");
+        {
+            ai::NoGradGuard inner;
+            AI_CHECK_MSG(!ai::is_grad_enabled(), "nested NoGradGuard must keep grad disabled");
+        }
+        AI_CHECK_MSG(!ai::is_grad_enabled(), "exiting inner NoGradGuard must keep outer disabled");
+
+        bool other_thread_grad_enabled = false;
+        std::thread worker([&]() {
+            other_thread_grad_enabled = ai::is_grad_enabled();
+            ai::NoGradGuard worker_guard;
+            AI_CHECK_MSG(!ai::is_grad_enabled(), "worker NoGradGuard must disable grad on worker");
+        });
+        worker.join();
+        AI_CHECK_MSG(other_thread_grad_enabled, "NoGradGuard must be thread_local");
+        AI_CHECK_MSG(!ai::is_grad_enabled(), "worker thread must not alter caller grad state");
+    }
+    AI_CHECK_MSG(ai::is_grad_enabled(), "grad must be restored after outer NoGradGuard");
+
+    bool caught = false;
+    try {
+        ai::NoGradGuard guard;
+        AI_CHECK_MSG(!ai::is_grad_enabled(), "grad must be disabled before throw");
+        throw std::runtime_error("simulated error");
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    AI_CHECK_MSG(caught, "expected simulated exception");
+    AI_CHECK_MSG(ai::is_grad_enabled(), "grad must be restored across exception unwinding");
+}
+
 }  // namespace
 
 int main() {
@@ -232,6 +277,7 @@ int main() {
     test_parameterized_forward_backward_and_zero_grad();
     test_training_mode_switching();
     test_null_parameter_pointer_error();
+    test_no_grad_guard_nesting_exceptions_and_threads();
 
     std::cout << "Module tests passed.\n";
     return 0;

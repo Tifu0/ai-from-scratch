@@ -10,6 +10,7 @@ add_library(ai_core STATIC
     src/optimizers.cpp
     src/parameter.cpp
     src/regularization.cpp
+    src/schedulers.cpp
     src/sequential.cpp
     src/softmax.cpp
     src/trainer.cpp

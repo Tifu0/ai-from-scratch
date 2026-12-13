@@ -440,6 +440,42 @@ void test_backward_atomicity_on_corrupted_parameters() {
     }
 }
 
+void test_no_grad_guard_skips_cache_mutation() {
+    ai::Linear fresh(3, 2, ai::InitStrategy::Xavier, 77U, true);
+    Eigen::MatrixXf x1(2, 3);
+    x1 << 1.0f, -2.0f, 0.5f,
+          0.0f,  1.5f, -1.0f;
+
+    Eigen::MatrixXf y_no_grad;
+    {
+        ai::NoGradGuard guard;
+        y_no_grad = fresh.forward(x1);
+    }
+    expect_throws<std::logic_error>(
+        [&]() { (void)fresh.backward(Eigen::MatrixXf::Ones(2, 2)); },
+        "Linear::backward() must throw std::logic_error when forward() ran only under NoGradGuard");
+
+    const Eigen::MatrixXf y_grad = fresh.forward(x1);
+    AI_CHECK_MSG(y_no_grad.isApprox(y_grad, 0.0f),
+          "Linear::forward() under NoGradGuard must match grad-enabled output bitwise");
+
+    Eigen::MatrixXf x2(4, 3);
+    x2.setOnes();
+    {
+        ai::NoGradGuard guard;
+        const Eigen::MatrixXf y2 = fresh.forward(x2);
+        AI_CHECK_MSG(y2.rows() == 4 && y2.cols() == 2, "Linear::forward() shape under NoGradGuard");
+    }
+
+    // Prior cache from x1 (2x3) must remain intact after NoGradGuard forward(x2).
+    const Eigen::MatrixXf dx1 = fresh.backward(Eigen::MatrixXf::Ones(2, 2));
+    AI_CHECK_MSG(dx1.rows() == 2 && dx1.cols() == 3,
+          "Linear prior cache must remain intact after NoGradGuard forward()");
+    expect_throws<std::invalid_argument>(
+        [&]() { (void)fresh.backward(Eigen::MatrixXf::Ones(4, 2)); },
+        "Linear::backward() must reject x2 shape since NoGradGuard did not overwrite cache");
+}
+
 int main() {
     test_shapes_parameters_and_polymorphism();
     test_initialization_reproducibility_and_variance();
@@ -447,6 +483,7 @@ int main() {
     test_finite_difference_gradients();
     test_error_handling();
     test_backward_atomicity_on_corrupted_parameters();
+    test_no_grad_guard_skips_cache_mutation();
 
     std::cout << "Linear tests passed.\n";
     return 0;
