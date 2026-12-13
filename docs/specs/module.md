@@ -8,8 +8,8 @@
 ## 1. Overview & Scope
 `ai::Module` is the polymorphic base abstraction for all neural network layers, activation functions, and composite blocks in `ai_core`. It standardizes batched forward/backward computation, trainable parameter discovery, gradient reset, and training/evaluation mode state.
 
-- **In scope (`core/`):** Abstract `forward` / `backward` interface over `Eigen::MatrixXf`, default empty `parameters()` discovery, checked base `zero_grad()` orchestration, `training` mode state (`true` by default), and non-copyable polymorphic lifecycle semantics.
-- **Out of scope:** Concrete layer math, weight initialization, optimizer state or parameter updates (handled externally by `Optimizer`), and automatic recursive child management (handled by composite subclasses such as `Sequential`).
+- **In scope (`core/`):** Abstract `forward` / `backward` interface over `Eigen::MatrixXf`, default empty `parameters()` discovery, checked base `zero_grad()` orchestration, `training` mode state (`true` by default), non-copyable polymorphic lifecycle semantics, and thread-local RAII gradient-disabling guard (`ai::NoGradGuard` and `ai::is_grad_enabled()`).
+- **Out of scope:** Concrete layer math, weight initialization, optimizer state or parameter updates (handled externally by `Optimizer`), automatic recursive child management (handled by composite subclasses such as `Sequential`), and a full autograd tape/graph.
 
 ## 2. Public API & Contracts
 Namespace: `ai` | Type: `class Module` (abstract base class)
@@ -27,6 +27,10 @@ Namespace: `ai` | Type: `class Module` (abstract base class)
 - **Training / evaluation mode:**
   - `set_training(bool training)` (virtual): updates the internal training flag; declared virtual so composite modules can override it to propagate mode changes to child modules while updating base state.
   - `is_training() const noexcept -> bool`: returns the current training mode flag (`true` upon construction).
+- **Thread-local gradient mode (`ai::is_grad_enabled` and `ai::NoGradGuard`):**
+  - `is_grad_enabled() noexcept -> bool`: returns `true` by default on every thread unless one or more `NoGradGuard` scopes are active on the current thread.
+  - `class NoGradGuard final`: non-copyable, non-movable, `[[nodiscard]]` RAII scope guard that increments a `thread_local` nesting depth on construction (`is_grad_enabled()` becomes `false`) and decrements it in its `noexcept` destructor, guaranteeing exact restoration across nested scopes and exception unwinding.
+  - **No-cache forward contract:** When `is_grad_enabled()` is `false`, stateful `Module` implementations (`Linear`, `ReLU`, `LeakyReLU`, `ELU`, `Sigmoid`, `Tanh`, `SiLU`, `GELU`, `Identity`, `Softmax`, `LogSoftmax`, `Dropout`, and `Sequential`) compute their exact forward output without copying into, allocating, resizing, or mutating any backward activation/mask/shape cache. Calling `backward()` on a module whose cache was never populated (because `forward()` ran only under `NoGradGuard`) throws `std::logic_error`.
 
 ## 3. Tensor / Matrix Shapes & Memory Layout
 - Uses `Eigen::MatrixXf` (32-bit float, column-major default) for batched inputs, outputs, and gradients.
@@ -51,4 +55,5 @@ Namespace: `ai` | Type: `class Module` (abstract base class)
   - Training mode assertions verifying initial `is_training() == true` and state transitions via `set_training(false)` / `set_training(true)` through base pointers.
   - Stateful test subclass verifying polymorphic `forward` / `backward` dispatch via `std::unique_ptr<Module>` and full gradient reset across multiple parameters via `zero_grad()`.
   - Error-path test verifying `zero_grad()` throws `std::logic_error` when `parameters()` includes a `nullptr`.
+  - `NoGradGuard` tests verifying default `is_grad_enabled() == true`, nested `NoGradGuard` scopes, exception-unwind restoration, thread isolation, and non-mutation of caches (plus `std::logic_error` on subsequent `backward()`) across `Linear`, all activations, `Softmax`, `LogSoftmax`, `Dropout`, and `Sequential`.
 - **Quality gate:** Zero compiler warnings (`-Wall -Wextra -Wpedantic` / `/W4 /permissive-`) and 100% `ctest --test-dir build --output-on-failure` pass rate.

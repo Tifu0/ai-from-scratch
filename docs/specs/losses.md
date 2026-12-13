@@ -10,32 +10,34 @@
 
 - **In scope (`core/`):**
   - `ai::Reduction` enumeration (`Mean`, `Sum`) and validation at construction time.
-  - Negative Log-Likelihood loss (`ai::NLLLoss`) over log-probabilities and integer class indices.
-  - Numerically stable Cross-Entropy loss (`ai::CrossEntropyLoss`) implemented by composing `ai::LogSoftmax` and `ai::NLLLoss` without duplicating log-sum-exp stabilization.
+  - Negative Log-Likelihood loss (`ai::NLLLoss`) over log-probabilities and integer class indices, with optional `ignore_index` target masking.
+  - Numerically stable Cross-Entropy loss (`ai::CrossEntropyLoss`) implemented by composing `ai::LogSoftmax` and `ai::NLLLoss` (for `label_smoothing == 0.0f`) or smoothed log-probability cross-entropy (for `label_smoothing > 0.0f`) without duplicating log-sum-exp stabilization, supporting both `ignore_index` and `label_smoothing` in `[0.0f, 1.0f)`.
   - Mean Squared Error loss (`ai::MSELoss`) over continuous prediction and target matrices.
   - Dynamic batch/feature shape adaptation across consecutive `forward()` calls and exception-safe state preservation on invalid inputs.
 - **Out of scope:**
   - Inheriting from `ai::Module` (losses follow a `(prediction, target) -> float` contract rather than `MatrixXf -> MatrixXf`).
-  - Per-class weights, `ignore_index`, label smoothing, or `Reduction::None` (per-sample vector losses).
+  - Per-class weights or `Reduction::None` (per-sample vector losses).
   - Optimizer coupling or parameter updates.
 
 ## 2. Public API & Contracts
 Namespace: `ai` | Types: `enum class Reduction`, `class NLLLoss`, `class CrossEntropyLoss`, `class MSELoss`
 
 - **Reduction policy (`ai::Reduction`):**
-  - `Reduction::Mean`: Averages the loss over the normalization count (`B` samples for `NLLLoss` and `CrossEntropyLoss`; `B * D` scalar elements for `MSELoss`).
-  - `Reduction::Sum`: Sums the per-element or per-sample losses without dividing by batch/element count.
+  - `Reduction::Mean`: Averages the loss over the active normalization count (`N_valid` non-ignored samples for `NLLLoss` and `CrossEntropyLoss`, returning `0.0f` when `N_valid == 0`; `B * D` scalar elements for `MSELoss`).
+  - `Reduction::Sum`: Sums the per-element or per-sample losses without dividing by batch/element count (returning `0.0f` when `N_valid == 0`).
 - **Shared lifecycle & ownership semantics:**
-  - All three loss classes accept `explicit <Loss>(Reduction reduction = Reduction::Mean)`, validate that `reduction` is either `Reduction::Mean` or `Reduction::Sum` (throwing `std::invalid_argument` otherwise), and expose `Reduction reduction() const noexcept`.
+  - `MSELoss` accepts `explicit MSELoss(Reduction reduction = Reduction::Mean)`. `NLLLoss` accepts `explicit NLLLoss(Reduction reduction = Reduction::Mean, std::optional<int> ignore_index = std::nullopt)`. `CrossEntropyLoss` accepts `explicit CrossEntropyLoss(Reduction reduction = Reduction::Mean, std::optional<int> ignore_index = std::nullopt, float label_smoothing = 0.0f)`. All three validate `reduction` (`Mean` or `Sum`) and expose `Reduction reduction() const noexcept`.
   - None of the loss classes inherit from `ai::Module`.
   - All three loss classes are non-copyable and non-movable (copy/move constructors and assignment operators are deleted) for uniform semantics and compatibility with the non-copyable, non-movable `ai::LogSoftmax` member in `CrossEntropyLoss`.
 - **`ai::NLLLoss`:**
-  - `forward(const Eigen::MatrixXf& log_probs, const Eigen::VectorXi& targets) -> float`: Validates shapes and target bounds, caches target indices and class count `C`, and returns the reduced negative log-likelihood scalar.
-  - `backward() const -> Eigen::MatrixXf`: Validates prior `forward()` state and returns the sparse gradient matrix `d_log_probs` of shape `(B, C)`.
+  - Exposes `std::optional<int> ignore_index() const noexcept`.
+  - `forward(const Eigen::MatrixXf& log_probs, const Eigen::VectorXi& targets) -> float`: Validates shapes and non-ignored target bounds in `[0, C - 1]`, caches target indices and class count `C`, and returns the reduced negative log-likelihood scalar (`0.0f` if all samples are ignored).
+  - `backward() const -> Eigen::MatrixXf`: Validates prior `forward()` state and returns the sparse gradient matrix `d_log_probs` of shape `(B, C)`, strictly `0.0f` on ignored rows (and all zeros when `N_valid == 0`).
 - **`ai::CrossEntropyLoss`:**
-  - Internally composes an `ai::LogSoftmax` instance and an `ai::NLLLoss` instance initialized with the requested `Reduction`.
-  - `forward(const Eigen::MatrixXf& logits, const Eigen::VectorXi& targets) -> float`: Validates inputs once atomically before mutating internal state, then delegates to internal unchecked paths on `LogSoftmax` and `NLLLoss` to avoid redundant validation scans.
-  - `backward() -> Eigen::MatrixXf`: Validates prior `forward()` state and propagates `NLLLoss::backward()` through `LogSoftmax::backward(...)` to produce `d_logits` of shape `(B, C)`.
+  - Exposes `std::optional<int> ignore_index() const noexcept` and `float label_smoothing() const noexcept`.
+  - Internally composes an `ai::LogSoftmax` instance and an `ai::NLLLoss` instance initialized with the requested `Reduction` and `ignore_index`.
+  - `forward(const Eigen::MatrixXf& logits, const Eigen::VectorXi& targets) -> float`: Validates inputs once atomically before mutating internal state, computes `LogSoftmax::forward_unchecked(logits)`, and evaluates either `NLLLoss` (when `label_smoothing == 0.0f`) or label-smoothed cross-entropy over non-ignored rows (`0.0f` if all samples are ignored).
+  - `backward() -> Eigen::MatrixXf`: Validates prior `forward()` state and propagates either `NLLLoss::backward()` (when `label_smoothing == 0.0f`) or the smoothed `d_log_probs` matrix through `LogSoftmax::backward(...)` to produce `d_logits` of shape `(B, C)`, strictly `0.0f` on ignored rows.
 - **`ai::MSELoss`:**
   - `forward(const Eigen::MatrixXf& predictions, const Eigen::MatrixXf& targets) -> float`: Validates shapes, caches the difference matrix `predictions - targets`, and returns the reduced squared error scalar.
   - `backward() const -> Eigen::MatrixXf`: Validates prior `forward()` state and returns the analytic gradient matrix `d_predictions` of shape `(B, D)`.
@@ -44,7 +46,7 @@ Namespace: `ai` | Types: `enum class Reduction`, `class NLLLoss`, `class CrossEn
 - All continuous runtime matrices use `Eigen::MatrixXf` (32-bit float, column-major default); classification targets use `Eigen::VectorXi` (32-bit signed integer).
 - **`NLLLoss` and `CrossEntropyLoss`:**
   - Input (`log_probs` or `logits`): `(B, C)` with `B >= 1` (mini-batch size) and `C >= 1` (number of classes).
-  - Targets (`targets`): length `B`, with each entry `targets(i)` in `[0, C - 1]`.
+  - Targets (`targets`): length `B`, with each entry `targets(i)` either equal to `ignore_index` (when engaged) or in `[0, C - 1]`.
   - Forward return: scalar `float`.
   - Backward return (`d_log_probs` or `d_logits`): `(B, C)`.
 - **`MSELoss`:**
@@ -58,18 +60,23 @@ Namespace: `ai` | Types: `enum class Reduction`, `class NLLLoss`, `class CrossEn
 
 ## 4. Mathematical Formulation & Numerical Invariants
 - **`NLLLoss`:**
-  - Let $\text{scale} = \frac{1}{B}$ for `Reduction::Mean` and $\text{scale} = 1$ for `Reduction::Sum`.
-  - Forward pass (accumulated in 64-bit `double` precision across all $B$ samples before applying `double` reduction scaling and casting to `float` to prevent float32 summation drift on large batches):
-    $$L = -\text{scale} \sum_{i=0}^{B-1} \text{log\_probs}_{i, y_i}$$
+  - Let $M = \{i \in [0, B - 1] : \neg(\text{ignore\_index} \text{ is set and } y_i = \text{ignore\_index})\}$ and $N_{\text{valid}} = |M|$.
+  - If $N_{\text{valid}} = 0$, $L = 0.0\text{f}$ and $(d\text{log\_probs})_{i, j} = 0.0\text{f}$ for all $i, j$ without `NaN`.
+  - Otherwise, let $\text{scale} = \frac{1}{N_{\text{valid}}}$ for `Reduction::Mean` and $\text{scale} = 1$ for `Reduction::Sum`.
+  - Forward pass (accumulated in 64-bit `double` precision across all $i \in M$ before applying `double` reduction scaling and casting to `float` to prevent float32 summation drift on large batches):
+    $$L = -\text{scale} \sum_{i \in M} \text{log\_probs}_{i, y_i}$$
   - Backward pass with respect to `log_probs`:
-    $$(d\text{log\_probs})_{i, j} = \begin{cases} -\text{scale} & \text{if } j = y_i \\ 0 & \text{otherwise} \end{cases}$$
+    $$(d\text{log\_probs})_{i, j} = \begin{cases} -\text{scale} & \text{if } i \in M \text{ and } j = y_i \\ 0 & \text{otherwise} \end{cases}$$
 - **`CrossEntropyLoss`:**
-  - Forward pass composes $Y = \text{LogSoftmax}(X)$ and $L = \text{NLLLoss}(Y, y)$:
-    $$L = -\text{scale} \sum_{i=0}^{B-1} Y_{i, y_i}$$
-  - Backward pass chains `LogSoftmax::backward(NLLLoss::backward())`, which analytically equals:
-    $$(dX)_{i, j} = \text{scale} \cdot \left(\text{Softmax}(X)_{i, j} - \mathbb{I}[j = y_i]\right)$$
+  - Let $Y = \text{LogSoftmax}(X)$, $P = \exp(Y) = \text{Softmax}(X)$, and $\varepsilon = \text{label\_smoothing} \in [0, 1)$.
+  - For each active sample $i \in M$, the smoothed target distribution is $q_{i, j} = (1 - \varepsilon)\mathbb{I}[j = y_i] + \frac{\varepsilon}{C}$.
+  - If $N_{\text{valid}} = 0$, $L = 0.0\text{f}$ and $(dX)_{i, j} = 0.0\text{f}$ for all $i, j$.
+  - Otherwise, forward pass accumulates in 64-bit `double`:
+    $$L = -\text{scale} \sum_{i \in M} \left((1 - \varepsilon) Y_{i, y_i} + \frac{\varepsilon}{C} \sum_{j=0}^{C-1} Y_{i, j}\right)$$
+  - Backward pass chains `LogSoftmax::backward(dY)` where $(dY)_{i, j} = -\text{scale} \cdot q_{i, j}$ for $i \in M$ and $0$ for $i \notin M$, which analytically equals:
+    $$(dX)_{i, j} = \begin{cases} \text{scale} \cdot \left(P_{i, j} - q_{i, j}\right) & \text{if } i \in M \\ 0 & \text{if } i \notin M \end{cases}$$
   - Numerical stability: All exponential and logarithm operations live inside `ai::LogSoftmax` using per-row max-shift stabilization, ensuring invariance to constant per-row logit shifts (including $\pm 10^4$) and preventing overflow, `NaN`, or `Inf`.
-  - For $C = 1$, `LogSoftmax` yields $0$, so `CrossEntropyLoss::forward` returns `0.0f` and `CrossEntropyLoss::backward` returns an all-zero `(B, 1)` matrix.
+  - For $C = 1$, `LogSoftmax` yields $0$, so `CrossEntropyLoss::forward` returns `0.0f` and `CrossEntropyLoss::backward` returns an all-zero `(B, 1)` matrix for all $\varepsilon \in [0, 1)$.
 - **`MSELoss`:**
   - Let $\Delta = \hat{Y} - Y \in \mathbb{R}^{B \times D}$, and let $\text{scale} = \frac{1}{B \cdot D}$ for `Reduction::Mean` and $\text{scale} = 1$ for `Reduction::Sum`.
   - Forward pass (casting $\Delta$ to 64-bit `double` to accumulate squared errors without float32 summation drift on large tensors before applying `double` scaling and casting to `float`):
@@ -83,9 +90,9 @@ Namespace: `ai` | Types: `enum class Reduction`, `class NLLLoss`, `class CrossEn
   - `±Inf` inputs propagate per IEEE-754 arithmetic (`NLLLoss` yields `+Inf` for `-Inf` target log-probability; `MSELoss` yields `+Inf`; `CrossEntropyLoss` yields `NaN` on `+Inf` or all-`-Inf` logit rows via `LogSoftmax` `Inf - Inf`).
 
 ## 5. Error Handling & Edge Cases
-- **Invalid `Reduction` enum:** Passing an out-of-range enumerator value (e.g., via `static_cast<Reduction>(99)`) to any loss constructor throws `std::invalid_argument`.
+- **Invalid `Reduction` or `label_smoothing`:** Passing an out-of-range `Reduction` enumerator to any loss constructor, or passing `!std::isfinite(label_smoothing)`, `label_smoothing < 0.0f`, or `label_smoothing >= 1.0f` to `CrossEntropyLoss`, throws `std::invalid_argument`.
 - **Empty inputs in `forward()`:** Throws `std::invalid_argument` if `rows() == 0` or `cols() == 0` for `log_probs`, `logits`, `predictions`, or `targets`.
-- **Classification target mismatch / out-of-bounds (`NLLLoss`, `CrossEntropyLoss`):** Throws `std::invalid_argument` if `targets.size() != rows` or if any `targets(i) < 0` or `targets(i) >= cols`.
+- **Classification target mismatch / out-of-bounds (`NLLLoss`, `CrossEntropyLoss`):** Throws `std::invalid_argument` if `targets.size() != rows` or if any non-ignored `targets(i) < 0` or `targets(i) >= cols`. Values equal to `ignore_index` (including `-100` or values `>= cols`) are permitted and ignored.
 - **Regression shape mismatch (`MSELoss`):** Throws `std::invalid_argument` if `targets.rows() != predictions.rows()` or `targets.cols() != predictions.cols()`.
 - **State preservation on failed `forward()`:** Input validation runs before mutating any internal cache (including `LogSoftmax` inside `CrossEntropyLoss`), so a failed `forward()` leaves any prior valid state intact—or leaves the loss uninitialized if no prior `forward()` succeeded.
 - **`backward()` before `forward()`:** Throws `std::logic_error` across all three loss classes if called before any successful `forward()` call.
@@ -97,7 +104,8 @@ Namespace: `ai` | Types: `enum class Reduction`, `class NLLLoss`, `class CrossEn
   - Extreme-logit numerical stability and row-shift invariance checks (`+1e4f`, `-1e4f`) for `CrossEntropyLoss` without `NaN` or `Inf`, large-batch `double`-accumulation precision checks for `NLLLoss` and `MSELoss` where float32 accumulation drifts, and explicit `NaN` / `±Inf` propagation checks.
   - Exact numerical equivalence between `CrossEntropyLoss` and manually chained `LogSoftmax` + `NLLLoss`.
   - Dynamic `(B, C)` / `(B, D)` shape changes across consecutive calls.
-  - Exhaustive error-handling checks: invalid `Reduction`, empty matrices, `targets.size() != B`, negative or `>= C` class indices, `MSELoss` shape mismatch, `backward()` before `forward()` (`std::logic_error`), and state preservation after a failed `forward()`.
+  - Exhaustive error-handling checks: invalid `Reduction`, invalid `label_smoothing` (`< 0`, `>= 1`, `NaN`, `Inf`), empty matrices, `targets.size() != B`, negative or `>= C` non-ignored class indices, `MSELoss` shape mismatch, `backward()` before `forward()` (`std::logic_error`), and state preservation after a failed `forward()`.
+  - Masking and label-smoothing checks: `NLLLoss` and `CrossEntropyLoss` with partial `ignore_index` batches (matching loss and gradients of an explicit unmasked sub-batch), 100%-ignored batches (`loss == 0.0f` and zero gradient without `NaN`), `CrossEntropyLoss` combining `ignore_index` and `label_smoothing`, and central finite-difference gradient verification on smoothed and partially masked inputs.
 - **Finite-difference gradient checks:**
   - Central finite differences ($\varepsilon = 10^{-3}$) verifying analytic input gradients for `NLLLoss`, `CrossEntropyLoss`, and `MSELoss` under both `Reduction::Mean` and `Reduction::Sum` (within relative tolerance `1e-3` and absolute tolerance `1e-4`).
 - **End-to-end integration checks:**
