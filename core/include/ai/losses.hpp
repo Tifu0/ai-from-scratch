@@ -8,6 +8,7 @@
 #include "ai/softmax.hpp"
 
 #include <Eigen/Core>
+#include <optional>
 
 namespace ai {
 
@@ -30,11 +31,13 @@ enum class Reduction {
 class NLLLoss {
 public:
     /**
-     * @brief Constructs an NLLLoss evaluator with the specified reduction mode.
+     * @brief Constructs an NLLLoss evaluator with the specified reduction mode and ignore index.
      * @param reduction Reduction policy (Reduction::Mean or Reduction::Sum).
+     * @param ignore_index Optional target class index to exclude from loss and gradients.
      * @throws std::invalid_argument If reduction is not a valid Reduction enumerator.
      */
-    explicit NLLLoss(Reduction reduction = Reduction::Mean);
+    explicit NLLLoss(Reduction reduction = Reduction::Mean,
+                     std::optional<int> ignore_index = std::nullopt);
 
     NLLLoss(const NLLLoss&) = delete;
     NLLLoss& operator=(const NLLLoss&) = delete;
@@ -44,16 +47,20 @@ public:
     /**
      * @brief Computes the reduced negative log-likelihood and caches targets for backward.
      * @param log_probs Log-probability matrix of shape (B, C) with B >= 1 and C >= 1.
-     * @param targets Integer class index vector of length B with entries in [0, C - 1].
-     * @return Scalar float32 loss reduced according to reduction().
+     * @param targets Integer class index vector of length B with entries in [0, C - 1] or
+     *        equal to ignore_index() when engaged.
+     * @return Scalar float32 loss reduced over active (non-ignored) samples, or 0.0f if all
+     *         samples are ignored.
      * @throws std::invalid_argument If log_probs is empty, targets.size() != B, or any
-     *         target index lies outside [0, C - 1]. Prior cached state is preserved on error.
+     *         non-ignored target index lies outside [0, C - 1]. Prior cached state is preserved
+     *         on error.
      */
     float forward(const Eigen::MatrixXf& log_probs, const Eigen::VectorXi& targets);
 
     /**
      * @brief Computes the gradient with respect to log_probs from the last forward() call.
-     * @return Gradient matrix of shape (B, C) with -scale at (i, targets(i)) and 0 elsewhere.
+     * @return Gradient matrix of shape (B, C) with -scale at active (i, targets(i)) entries,
+     *         0.0f on ignored rows, and all zeros when all samples are ignored.
      * @throws std::logic_error If called before a successful forward() call.
      */
     [[nodiscard]] Eigen::MatrixXf backward() const;
@@ -64,30 +71,44 @@ public:
      */
     [[nodiscard]] Reduction reduction() const noexcept;
 
+    /**
+     * @brief Returns the configured ignored target class index, if any.
+     * @return Optional ignored target index, or std::nullopt when no targets are ignored.
+     */
+    [[nodiscard]] std::optional<int> ignore_index() const noexcept;
+
 private:
     friend class CrossEntropyLoss;
 
     float forward_unchecked(const Eigen::MatrixXf& log_probs, const Eigen::VectorXi& targets);
 
     Reduction reduction_;
+    std::optional<int> ignore_index_{std::nullopt};
     Eigen::VectorXi cached_targets_;
     Eigen::Index cached_cols_{0};
+    Eigen::Index cached_valid_count_{0};
 };
 
 /**
  * @brief Numerically stable batched Cross-Entropy loss over raw logits and class indices.
  *
- * Internally composes LogSoftmax and NLLLoss without duplicating log-sum-exp
- * stabilization. Does not inherit from Module and is non-copyable and non-movable.
+ * Internally composes LogSoftmax and NLLLoss (or smoothed log-probability cross-entropy
+ * when label_smoothing > 0.0f) without duplicating log-sum-exp stabilization. Does not
+ * inherit from Module and is non-copyable and non-movable.
  */
 class CrossEntropyLoss {
 public:
     /**
-     * @brief Constructs a CrossEntropyLoss evaluator with the specified reduction mode.
+     * @brief Constructs a CrossEntropyLoss evaluator with reduction, ignore index, and smoothing.
      * @param reduction Reduction policy (Reduction::Mean or Reduction::Sum).
-     * @throws std::invalid_argument If reduction is not a valid Reduction enumerator.
+     * @param ignore_index Optional target class index to exclude from loss and gradients.
+     * @param label_smoothing Label smoothing factor in [0.0f, 1.0f).
+     * @throws std::invalid_argument If reduction is invalid or label_smoothing is non-finite
+     *         or outside [0.0f, 1.0f).
      */
-    explicit CrossEntropyLoss(Reduction reduction = Reduction::Mean);
+    explicit CrossEntropyLoss(Reduction reduction = Reduction::Mean,
+                              std::optional<int> ignore_index = std::nullopt,
+                              float label_smoothing = 0.0f);
 
     CrossEntropyLoss(const CrossEntropyLoss&) = delete;
     CrossEntropyLoss& operator=(const CrossEntropyLoss&) = delete;
@@ -95,18 +116,21 @@ public:
     CrossEntropyLoss& operator=(CrossEntropyLoss&&) = delete;
 
     /**
-     * @brief Computes numerically stable cross-entropy loss via LogSoftmax + NLLLoss.
+     * @brief Computes numerically stable cross-entropy loss over raw logits.
      * @param logits Raw unnormalized logit matrix of shape (B, C) with B >= 1 and C >= 1.
-     * @param targets Integer class index vector of length B with entries in [0, C - 1].
-     * @return Scalar float32 loss reduced according to reduction().
+     * @param targets Integer class index vector of length B with entries in [0, C - 1] or
+     *        equal to ignore_index() when engaged.
+     * @return Scalar float32 loss reduced over active (non-ignored) samples, or 0.0f if all
+     *         samples are ignored.
      * @throws std::invalid_argument If logits is empty, targets.size() != B, or any
-     *         target index lies outside [0, C - 1]. Prior cached state is preserved on error.
+     *         non-ignored target index lies outside [0, C - 1]. Prior cached state is preserved
+     *         on error.
      */
     float forward(const Eigen::MatrixXf& logits, const Eigen::VectorXi& targets);
 
     /**
-     * @brief Computes the gradient with respect to logits by chaining NLLLoss and LogSoftmax.
-     * @return Gradient matrix d_logits of shape (B, C).
+     * @brief Computes the gradient with respect to logits from the last forward() call.
+     * @return Gradient matrix d_logits of shape (B, C), strictly 0.0f on ignored rows.
      * @throws std::logic_error If called before a successful forward() call.
      */
     Eigen::MatrixXf backward();
@@ -117,9 +141,25 @@ public:
      */
     [[nodiscard]] Reduction reduction() const noexcept;
 
+    /**
+     * @brief Returns the configured ignored target class index, if any.
+     * @return Optional ignored target index, or std::nullopt when no targets are ignored.
+     */
+    [[nodiscard]] std::optional<int> ignore_index() const noexcept;
+
+    /**
+     * @brief Returns the configured label smoothing factor in [0.0f, 1.0f).
+     * @return Label smoothing epsilon value.
+     */
+    [[nodiscard]] float label_smoothing() const noexcept;
+
 private:
     LogSoftmax log_softmax_;
     NLLLoss nll_loss_;
+    float label_smoothing_{0.0f};
+    Eigen::VectorXi cached_targets_;
+    Eigen::Index cached_cols_{0};
+    Eigen::Index cached_valid_count_{0};
 };
 
 /**

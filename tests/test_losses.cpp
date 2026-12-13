@@ -11,6 +11,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -853,6 +855,174 @@ void test_end_to_end_sequential_integration() {
     }
 }
 
+void test_ignore_index_and_label_smoothing() {
+    // 1. NLLLoss with ignore_index: partial batch matches unmasked sub-batch,
+    //    ignored rows have strictly 0 gradient.
+    {
+        ai::NLLLoss nll_masked(ai::Reduction::Mean, -100);
+        ai::NLLLoss nll_sub(ai::Reduction::Mean);
+        AI_CHECK_MSG(nll_masked.ignore_index() == std::optional<int>{-100},
+              "NLLLoss ignore_index accessor mismatch");
+
+        Eigen::MatrixXf lp(4, 3);
+        lp << -0.5f, -1.2f, -2.0f,
+              -3.0f, -0.2f, -1.8f,
+              -0.9f, -1.1f, -0.4f,
+              -1.5f, -0.7f, -2.2f;
+        Eigen::VectorXi targets(4);
+        targets << 1, -100, 2, -100;
+
+        Eigen::MatrixXf lp_sub(2, 3);
+        lp_sub.row(0) = lp.row(0);
+        lp_sub.row(1) = lp.row(2);
+        Eigen::VectorXi targets_sub(2);
+        targets_sub << 1, 2;
+
+        const float loss_masked = nll_masked.forward(lp, targets);
+        const float loss_sub = nll_sub.forward(lp_sub, targets_sub);
+        AI_CHECK_MSG(approx_equal(loss_masked, loss_sub, 1e-6f, 1e-6f),
+              "NLLLoss masked Mean must match unmasked sub-batch Mean");
+
+        const Eigen::MatrixXf g_masked = nll_masked.backward();
+        const Eigen::MatrixXf g_sub = nll_sub.backward();
+        AI_CHECK_MSG(g_masked.row(0).isApprox(g_sub.row(0), 1e-6f), "NLLLoss active row 0 grad");
+        AI_CHECK_MSG(g_masked.row(1).isZero(0.0f), "NLLLoss ignored row 1 must have zero grad");
+        AI_CHECK_MSG(g_masked.row(2).isApprox(g_sub.row(1), 1e-6f), "NLLLoss active row 2 grad");
+        AI_CHECK_MSG(g_masked.row(3).isZero(0.0f), "NLLLoss ignored row 3 must have zero grad");
+
+        // 100%-ignored batch -> loss 0, grad 0, no NaN under Mean and Sum.
+        Eigen::VectorXi all_ignored = Eigen::VectorXi::Constant(4, -100);
+        AI_CHECK_MSG(nll_masked.forward(lp, all_ignored) == 0.0f,
+              "NLLLoss 100%-ignored Mean must return 0.0f");
+        AI_CHECK_MSG(nll_masked.backward().isZero(0.0f),
+              "NLLLoss 100%-ignored Mean backward must be all zeros");
+
+        ai::NLLLoss nll_sum_masked(ai::Reduction::Sum, -100);
+        AI_CHECK_MSG(nll_sum_masked.forward(lp, all_ignored) == 0.0f,
+              "NLLLoss 100%-ignored Sum must return 0.0f");
+        AI_CHECK_MSG(nll_sum_masked.backward().isZero(0.0f),
+              "NLLLoss 100%-ignored Sum backward must be all zeros");
+    }
+
+    // 2. CrossEntropyLoss with ignore_index + label_smoothing:
+    //    exact analytical values, C == 1, 100%-ignored, and finite-difference check.
+    {
+        ai::CrossEntropyLoss ce_smooth(ai::Reduction::Mean, -1, 0.1f);
+        ai::CrossEntropyLoss ce_smooth_sub(ai::Reduction::Mean, std::nullopt, 0.1f);
+        AI_CHECK_MSG(ce_smooth.ignore_index() == std::optional<int>{-1},
+              "CrossEntropyLoss ignore_index accessor mismatch");
+        AI_CHECK_MSG(approx_equal(ce_smooth.label_smoothing(), 0.1f, 1e-7f, 1e-6f),
+              "CrossEntropyLoss label_smoothing accessor mismatch");
+
+        Eigen::MatrixXf logits(3, 4);
+        logits <<  1.2f, -0.3f,  0.5f, -1.1f,
+                  -0.8f,  2.1f,  0.0f,  0.4f,
+                   0.3f,  0.7f, -1.5f,  1.9f;
+        Eigen::VectorXi targets(3);
+        targets << 0, -1, 3;
+
+        Eigen::MatrixXf logits_sub(2, 4);
+        logits_sub.row(0) = logits.row(0);
+        logits_sub.row(1) = logits.row(2);
+        Eigen::VectorXi targets_sub(2);
+        targets_sub << 0, 3;
+
+        const float l_masked = ce_smooth.forward(logits, targets);
+        const float l_sub = ce_smooth_sub.forward(logits_sub, targets_sub);
+        AI_CHECK_MSG(approx_equal(l_masked, l_sub, 1e-6f, 1e-6f),
+              "CrossEntropyLoss masked + smoothed Mean must match unmasked sub-batch");
+
+        const Eigen::MatrixXf dx_masked = ce_smooth.backward();
+        const Eigen::MatrixXf dx_sub = ce_smooth_sub.backward();
+        AI_CHECK_MSG(dx_masked.row(0).isApprox(dx_sub.row(0), 1e-6f), "CE smoothed active row 0");
+        AI_CHECK_MSG(dx_masked.row(1).isZero(0.0f), "CE smoothed ignored row 1 must be zero");
+        AI_CHECK_MSG(dx_masked.row(2).isApprox(dx_sub.row(1), 1e-6f), "CE smoothed active row 2");
+
+        // Central finite-difference check on CrossEntropyLoss with ignore_index + label_smoothing
+        constexpr float kEps = 1e-3f;
+        for (Eigen::Index r = 0; r < logits.rows(); ++r) {
+            for (Eigen::Index c = 0; c < logits.cols(); ++c) {
+                Eigen::MatrixXf lp = logits;
+                Eigen::MatrixXf lm = logits;
+                lp(r, c) += kEps;
+                lm(r, c) -= kEps;
+                const float num_grad =
+                    (ce_smooth.forward(lp, targets) - ce_smooth.forward(lm, targets)) /
+                    (2.0f * kEps);
+                AI_CHECK_MSG(approx_equal(dx_masked(r, c), num_grad, 1e-4f, 1e-3f),
+                      "CrossEntropyLoss(ignore_index + label_smoothing) finite-difference mismatch");
+            }
+        }
+
+        // Sum reduction finite-difference check
+        ai::CrossEntropyLoss ce_sum_smooth(ai::Reduction::Sum, -1, 0.2f);
+        (void)ce_sum_smooth.forward(logits, targets);
+        const Eigen::MatrixXf dx_sum = ce_sum_smooth.backward();
+        AI_CHECK_MSG(dx_sum.row(1).isZero(0.0f), "CE Sum ignored row must be zero");
+        for (Eigen::Index r = 0; r < logits.rows(); ++r) {
+            for (Eigen::Index c = 0; c < logits.cols(); ++c) {
+                Eigen::MatrixXf lp = logits;
+                Eigen::MatrixXf lm = logits;
+                lp(r, c) += kEps;
+                lm(r, c) -= kEps;
+                const float num_grad =
+                    (ce_sum_smooth.forward(lp, targets) - ce_sum_smooth.forward(lm, targets)) /
+                    (2.0f * kEps);
+                AI_CHECK_MSG(approx_equal(dx_sum(r, c), num_grad, 2e-4f, 1e-3f),
+                      "CrossEntropyLoss Sum (ignore_index + label_smoothing) finite-diff mismatch");
+            }
+        }
+
+        // 100%-ignored batch with label_smoothing > 0 -> 0.0f and zero grad without NaN.
+        Eigen::VectorXi all_ignored = Eigen::VectorXi::Constant(3, -1);
+        AI_CHECK_MSG(ce_smooth.forward(logits, all_ignored) == 0.0f,
+              "CE smoothed 100%-ignored Mean must return 0.0f");
+        AI_CHECK_MSG(ce_smooth.backward().isZero(0.0f),
+              "CE smoothed 100%-ignored Mean backward must be all zeros");
+
+        // C = 1 with label_smoothing > 0 -> 0.0f and zero grad.
+        Eigen::MatrixXf c1_logits(2, 1);
+        c1_logits << 2.0f, -3.0f;
+        Eigen::VectorXi c1_targets(2);
+        c1_targets << 0, 0;
+        AI_CHECK_MSG(ce_smooth.forward(c1_logits, c1_targets) == 0.0f,
+              "CE smoothed C=1 loss must be 0.0f");
+        AI_CHECK_MSG(ce_smooth.backward().isZero(0.0f),
+              "CE smoothed C=1 backward must be 0.0f");
+    }
+
+    // 3. Invalid label_smoothing and invalid non-ignored target state preservation.
+    {
+        const float nan_val = std::numeric_limits<float>::quiet_NaN();
+        expect_throws<std::invalid_argument>(
+            []() { ai::CrossEntropyLoss ce(ai::Reduction::Mean, std::nullopt, -0.01f); },
+            "negative label_smoothing must throw std::invalid_argument");
+        expect_throws<std::invalid_argument>(
+            []() { ai::CrossEntropyLoss ce(ai::Reduction::Mean, std::nullopt, 1.0f); },
+            "label_smoothing == 1.0 must throw std::invalid_argument");
+        expect_throws<std::invalid_argument>(
+            [&]() { ai::CrossEntropyLoss ce(ai::Reduction::Mean, std::nullopt, nan_val); },
+            "NaN label_smoothing must throw std::invalid_argument");
+
+        ai::CrossEntropyLoss ce(ai::Reduction::Mean, -100, 0.1f);
+        Eigen::MatrixXf valid_logits(2, 2);
+        valid_logits << 1.0f, 0.0f, 0.0f, 1.0f;
+        Eigen::VectorXi valid_targets(2);
+        valid_targets << 0, -100;
+        const float expected_loss = ce.forward(valid_logits, valid_targets);
+        const Eigen::MatrixXf expected_grad = ce.backward();
+
+        Eigen::VectorXi bad_targets(2);
+        bad_targets << -100, 2;  // 2 is out of range and != -100
+        expect_throws<std::invalid_argument>(
+            [&]() { (void)ce.forward(valid_logits, bad_targets); },
+            "non-ignored out-of-range target must throw std::invalid_argument");
+        AI_CHECK_MSG(ce.backward().isApprox(expected_grad, 1e-6f),
+              "failed forward() must preserve prior CrossEntropyLoss state");
+        (void)expected_loss;
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -866,6 +1036,7 @@ int main() {
     test_error_handling();
     test_finite_difference_gradients();
     test_end_to_end_sequential_integration();
+    test_ignore_index_and_label_smoothing();
 
     std::cout << "Loss tests passed.\n";
     return 0;
