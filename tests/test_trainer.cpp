@@ -8,6 +8,7 @@
 #include "ai/module.hpp"
 #include "ai/optimizers.hpp"
 #include "ai/regularization.hpp"
+#include "ai/schedulers.hpp"
 #include "ai/sequential.hpp"
 #include "ai/softmax.hpp"
 #include "test_utils.hpp"
@@ -610,6 +611,225 @@ void test_fit_validation_errors() {
     expect_throws<std::logic_error>(
         [&]() { static_cast<void>(ai::fit(empty_seq, empty_opt, valid_ds, cfg)); },
         "Empty Sequential passed to ai::fit must propagate std::logic_error");
+
+    ai::TrainConfig bad_accum = cfg;
+    bad_accum.grad_accum_steps = 0;
+    expect_throws<std::invalid_argument>(
+        [&]() { static_cast<void>(ai::fit(model, opt, valid_ds, bad_accum)); },
+        "grad_accum_steps == 0 must throw std::invalid_argument");
+
+    ai::TrainConfig bad_clip = cfg;
+    bad_clip.max_grad_norm = 0.0;
+    expect_throws<std::invalid_argument>(
+        [&]() { static_cast<void>(ai::fit(model, opt, valid_ds, bad_clip)); },
+        "max_grad_norm <= 0 must throw std::invalid_argument");
+
+    ai::TrainConfig nan_clip = cfg;
+    nan_clip.max_grad_norm = std::numeric_limits<double>::quiet_NaN();
+    expect_throws<std::invalid_argument>(
+        [&]() { static_cast<void>(ai::fit(model, opt, valid_ds, nan_clip)); },
+        "NaN max_grad_norm must throw std::invalid_argument");
+
+    ai::TrainConfig bad_sched_mode = cfg;
+    bad_sched_mode.scheduler_step_mode = static_cast<ai::SchedulerStepMode>(99);
+    expect_throws<std::invalid_argument>(
+        [&]() { static_cast<void>(ai::fit(model, opt, valid_ds, bad_sched_mode)); },
+        "Invalid SchedulerStepMode must throw std::invalid_argument");
+}
+
+void test_grad_accum_exact_equivalence_including_partial_remainder() {
+    auto build_two_layer = []() {
+        auto net = std::make_unique<ai::Sequential>();
+        net->add<ai::Linear>(4, 5, ai::InitStrategy::He, 101U, true);
+        net->add<ai::Tanh>();
+        net->add<ai::Linear>(5, 3, ai::InitStrategy::Xavier, 202U, true);
+        return net;
+    };
+
+    // Case 1: Exact full accumulation (N = 12, B = 3, K = 4 => 1 batch of size 12 vs 4 micro-batches of 3).
+    {
+        ai::RowMajorMatrixXf x(12, 4);
+        Eigen::VectorXi y(12);
+        for (Eigen::Index i = 0; i < 12; ++i) {
+            for (Eigen::Index j = 0; j < 4; ++j) {
+                x(i, j) = 0.1f * static_cast<float>((i * 5 + j) % 11 - 5);
+            }
+            y(i) = static_cast<int>(i % 3);
+        }
+        ai::TensorDataset ds(x, y);
+
+        auto m_big = build_two_layer();
+        auto m_accum = build_two_layer();
+        ai::AdamW opt_big(m_big->parameters(), 0.05f, 0.9f, 0.999f, 1e-8f, 0.01f);
+        ai::AdamW opt_accum(m_accum->parameters(), 0.05f, 0.9f, 0.999f, 1e-8f, 0.01f);
+
+        ai::TrainConfig cfg_big;
+        cfg_big.batch_size = 12;
+        cfg_big.epochs = 2;
+        cfg_big.shuffle = false;
+        cfg_big.grad_accum_steps = 1;
+
+        ai::TrainConfig cfg_accum = cfg_big;
+        cfg_accum.batch_size = 3;
+        cfg_accum.grad_accum_steps = 4;
+
+        std::size_t accum_step_calls = 0;
+        const ai::TrainSummary s_big = ai::fit(*m_big, opt_big, ds, cfg_big);
+        const ai::TrainSummary s_accum = ai::fit(
+            *m_accum,
+            opt_accum,
+            ds,
+            cfg_accum,
+            nullptr,
+            nullptr,
+            {},
+            nullptr,
+            [&](const ai::StepMetrics& sm) {
+                ++accum_step_calls;
+                AI_CHECK(sm.step == accum_step_calls);
+                AI_CHECK(sm.epoch_step == 1);
+            });
+
+        AI_CHECK_MSG(accum_step_calls == 2, "expected 1 optimizer step per epoch");
+        AI_CHECK_MSG(opt_big.step_count() == 2 && opt_accum.step_count() == 2,
+              "step_count mismatch between big batch and grad_accum_steps");
+        AI_CHECK_MSG(approx_equal(s_big.history.back().train_loss, s_accum.history.back().train_loss, 1e-5f),
+              "train_loss mismatch between 1x(B*K) and KxB");
+
+        const auto p_big = m_big->parameters();
+        const auto p_accum = m_accum->parameters();
+        for (std::size_t i = 0; i < p_big.size(); ++i) {
+            AI_CHECK_MSG(p_big[i]->data.isApprox(p_accum[i]->data, 1e-5f),
+                  "updated parameters must match between 1 batch (B*K) and K micro-batches of B");
+        }
+    }
+
+    // Case 2: Trailing partial accumulation window AND trailing partial micro-batch:
+    // N = 11, B = 3, K = 2 => micro-batches [3, 3, 3, 2] -> windows [6, 5].
+    // Compare directly against manual single-step updates on batch [0..6) and batch [6..11).
+    {
+        ai::RowMajorMatrixXf x(11, 4);
+        Eigen::VectorXi y(11);
+        for (Eigen::Index i = 0; i < 11; ++i) {
+            for (Eigen::Index j = 0; j < 4; ++j) {
+                x(i, j) = 0.15f * static_cast<float>((i * 3 + j) % 7 - 3);
+            }
+            y(i) = static_cast<int>(i % 3);
+        }
+        ai::TensorDataset ds(x, y);
+
+        auto m_ref = build_two_layer();
+        auto m_accum = build_two_layer();
+        ai::SGD opt_ref(m_ref->parameters(), 0.1f, 0.9f, 1e-3f, false);
+        ai::SGD opt_accum(m_accum->parameters(), 0.1f, 0.9f, 1e-3f, false);
+
+        ai::CrossEntropyLoss ce_ref(ai::Reduction::Mean);
+        for (const auto& [start, count] : std::vector<std::pair<Eigen::Index, Eigen::Index>>{{0, 6}, {6, 5}}) {
+            opt_ref.zero_grad();
+            const Eigen::MatrixXf logits = m_ref->forward(x.middleRows(start, count));
+            (void)ce_ref.forward(logits, y.segment(start, count));
+            (void)m_ref->backward(ce_ref.backward());
+            opt_ref.step();
+        }
+
+        ai::TrainConfig cfg_accum;
+        cfg_accum.batch_size = 3;
+        cfg_accum.epochs = 1;
+        cfg_accum.shuffle = false;
+        cfg_accum.drop_last = false;
+        cfg_accum.grad_accum_steps = 2;
+        (void)ai::fit(*m_accum, opt_accum, ds, cfg_accum);
+
+        const auto p_ref = m_ref->parameters();
+        const auto p_accum = m_accum->parameters();
+        for (std::size_t i = 0; i < p_ref.size(); ++i) {
+            AI_CHECK_MSG(p_ref[i]->data.isApprox(p_accum[i]->data, 1e-5f),
+                  "trailing partial window + partial micro-batch parameters must match exact effective batches");
+        }
+    }
+}
+
+void test_trainer_clipping_schedulers_and_step_callbacks() {
+    ai::RowMajorMatrixXf x(8, 3);
+    Eigen::VectorXi y(8);
+    for (Eigen::Index i = 0; i < 8; ++i) {
+        x(i, 0) = (i % 2 == 0) ? 2.0f : -2.0f;
+        x(i, 1) = 0.5f * static_cast<float>(i);
+        x(i, 2) = -0.25f * static_cast<float>(i);
+        y(i) = static_cast<int>(i % 2);
+    }
+    ai::TensorDataset ds(x, y);
+
+    // PerStep scheduler + max_grad_norm + StepCallback
+    {
+        ai::Linear model(3, 2, ai::InitStrategy::Xavier, 77U, true);
+        ai::SGD opt(model.parameters(), 0.2f);
+        ai::StepLR sched(opt, 2, 0.5f);  // step 0,1 -> 0.2; step 2,3 -> 0.1
+
+        ai::TrainConfig cfg;
+        cfg.batch_size = 4;  // 2 steps per epoch
+        cfg.epochs = 2;      // 4 total steps
+        cfg.shuffle = false;
+        cfg.max_grad_norm = 0.25;
+        cfg.scheduler_step_mode = ai::SchedulerStepMode::PerStep;
+
+        std::vector<ai::StepMetrics> steps;
+        (void)ai::fit(
+            model,
+            opt,
+            ds,
+            cfg,
+            nullptr,
+            nullptr,
+            {},
+            &sched,
+            [&](const ai::StepMetrics& sm) { steps.push_back(sm); });
+
+        AI_CHECK_MSG(steps.size() == 4, "expected 4 StepMetrics entries");
+        AI_CHECK_MSG(sched.step_count() == 4, "PerStep scheduler must advance 4 times");
+        AI_CHECK_MSG(approx_equal(steps[0].lr, 0.2f), "step 1 lr must be 0.2");
+        AI_CHECK_MSG(approx_equal(steps[1].lr, 0.2f), "step 2 lr must be 0.2");
+        AI_CHECK_MSG(approx_equal(steps[2].lr, 0.1f), "step 3 lr must be 0.1");
+        AI_CHECK_MSG(approx_equal(steps[3].lr, 0.1f), "step 4 lr must be 0.1");
+        for (const auto& sm : steps) {
+            AI_CHECK_MSG(sm.grad_norm.has_value() && std::isfinite(*sm.grad_norm),
+                  "grad_norm must be recorded when max_grad_norm is set");
+        }
+    }
+
+    // PerEpoch scheduler
+    {
+        ai::Linear model(3, 2, ai::InitStrategy::Xavier, 88U, true);
+        ai::SGD opt(model.parameters(), 0.4f);
+        ai::StepLR sched(opt, 1, 0.5f);
+
+        ai::TrainConfig cfg;
+        cfg.batch_size = 4;
+        cfg.epochs = 2;
+        cfg.shuffle = false;
+        cfg.scheduler_step_mode = ai::SchedulerStepMode::PerEpoch;
+
+        std::vector<ai::StepMetrics> steps;
+        (void)ai::fit(
+            model,
+            opt,
+            ds,
+            cfg,
+            nullptr,
+            nullptr,
+            {},
+            &sched,
+            [&](const ai::StepMetrics& sm) { steps.push_back(sm); });
+
+        AI_CHECK_MSG(steps.size() == 4, "expected 4 StepMetrics entries");
+        AI_CHECK_MSG(sched.step_count() == 2, "PerEpoch scheduler must advance once per epoch");
+        AI_CHECK_MSG(approx_equal(steps[0].lr, 0.4f) && approx_equal(steps[1].lr, 0.4f),
+              "epoch 1 steps must use lr=0.4");
+        AI_CHECK_MSG(approx_equal(steps[2].lr, 0.2f) && approx_equal(steps[3].lr, 0.2f),
+              "epoch 2 steps must use lr=0.2");
+        AI_CHECK_MSG(!steps[0].grad_norm.has_value(),
+              "grad_norm must be nullopt when max_grad_norm is not set");
+    }
 }
 
 }  // namespace
@@ -620,6 +840,8 @@ int main() {
     test_fit_weighted_loss_and_nll_overload();
     test_fit_callbacks_seed_reproducibility_and_drop_last();
     test_fit_validation_errors();
+    test_grad_accum_exact_equivalence_including_partial_remainder();
+    test_trainer_clipping_schedulers_and_step_callbacks();
 
     std::cout << "All trainer and factory tests passed!\n";
     return 0;

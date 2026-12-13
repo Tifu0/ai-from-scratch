@@ -3,6 +3,7 @@
 #include "classification_epoch.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -34,7 +35,9 @@ TrainSummary fit_impl(Module& model,
                       const TrainConfig& config,
                       const Dataset* val_dataset,
                       const Dataset* test_dataset,
-                      const EpochCallback& on_epoch) {
+                      const EpochCallback& on_epoch,
+                      LRScheduler* scheduler,
+                      const StepCallback& on_step) {
     if (train_dataset.size() <= 0 || train_dataset.feature_dim() <= 0) {
         throw std::invalid_argument("fit requires a non-empty train_dataset");
     }
@@ -43,6 +46,17 @@ TrainSummary fit_impl(Module& model,
     }
     if (config.epochs <= 0) {
         throw std::invalid_argument("TrainConfig::epochs must be > 0");
+    }
+    if (config.grad_accum_steps == 0) {
+        throw std::invalid_argument("TrainConfig::grad_accum_steps must be >= 1");
+    }
+    if (config.max_grad_norm.has_value() &&
+        (!std::isfinite(*config.max_grad_norm) || *config.max_grad_norm <= 0.0)) {
+        throw std::invalid_argument("TrainConfig::max_grad_norm must be finite and > 0.0");
+    }
+    if (config.scheduler_step_mode != SchedulerStepMode::PerStep &&
+        config.scheduler_step_mode != SchedulerStepMode::PerEpoch) {
+        throw std::invalid_argument("TrainConfig::scheduler_step_mode is invalid");
     }
 
     const Eigen::Index feature_dim = train_dataset.feature_dim();
@@ -70,13 +84,26 @@ TrainSummary fit_impl(Module& model,
 
     TrainSummary summary;
     summary.history.reserve(static_cast<std::size_t>(config.epochs));
+    std::size_t global_step = 0;
 
     for (int epoch = 1; epoch <= config.epochs; ++epoch) {
         const auto epoch_start = std::chrono::steady_clock::now();
         model.set_training(true);
 
         const EvaluationResult train_res = detail::run_classification_epoch(
-            model, train_loader, loss_fn, /*reset_loader=*/epoch > 1, "fit", &optimizer);
+            model,
+            train_loader,
+            loss_fn,
+            /*reset_loader=*/epoch > 1,
+            "fit",
+            &optimizer,
+            epoch,
+            &global_step,
+            config.grad_accum_steps,
+            config.max_grad_norm,
+            scheduler,
+            config.scheduler_step_mode,
+            on_step);
 
         EpochMetrics metrics;
         metrics.epoch = epoch;
@@ -85,6 +112,10 @@ TrainSummary fit_impl(Module& model,
 
         if (val_loader) {
             metrics.val_metrics = evaluate(model, *val_loader, loss_fn);
+        }
+
+        if (scheduler != nullptr && config.scheduler_step_mode == SchedulerStepMode::PerEpoch) {
+            scheduler->step();
         }
 
         const auto epoch_end = std::chrono::steady_clock::now();
@@ -112,10 +143,20 @@ TrainSummary fit(Module& model,
                  const TrainConfig& config,
                  const Dataset* val_dataset,
                  const Dataset* test_dataset,
-                 const EpochCallback& on_epoch) {
+                 const EpochCallback& on_epoch,
+                 LRScheduler* scheduler,
+                 const StepCallback& on_step) {
     CrossEntropyLoss default_loss(Reduction::Mean);
-    return fit_impl(
-        model, optimizer, default_loss, train_dataset, config, val_dataset, test_dataset, on_epoch);
+    return fit_impl(model,
+                    optimizer,
+                    default_loss,
+                    train_dataset,
+                    config,
+                    val_dataset,
+                    test_dataset,
+                    on_epoch,
+                    scheduler,
+                    on_step);
 }
 
 TrainSummary fit(Module& model,
@@ -125,9 +166,19 @@ TrainSummary fit(Module& model,
                  const TrainConfig& config,
                  const Dataset* val_dataset,
                  const Dataset* test_dataset,
-                 const EpochCallback& on_epoch) {
-    return fit_impl(
-        model, optimizer, loss_fn, train_dataset, config, val_dataset, test_dataset, on_epoch);
+                 const EpochCallback& on_epoch,
+                 LRScheduler* scheduler,
+                 const StepCallback& on_step) {
+    return fit_impl(model,
+                    optimizer,
+                    loss_fn,
+                    train_dataset,
+                    config,
+                    val_dataset,
+                    test_dataset,
+                    on_epoch,
+                    scheduler,
+                    on_step);
 }
 
 TrainSummary fit(Module& model,
@@ -137,9 +188,19 @@ TrainSummary fit(Module& model,
                  const TrainConfig& config,
                  const Dataset* val_dataset,
                  const Dataset* test_dataset,
-                 const EpochCallback& on_epoch) {
-    return fit_impl(
-        model, optimizer, loss_fn, train_dataset, config, val_dataset, test_dataset, on_epoch);
+                 const EpochCallback& on_epoch,
+                 LRScheduler* scheduler,
+                 const StepCallback& on_step) {
+    return fit_impl(model,
+                    optimizer,
+                    loss_fn,
+                    train_dataset,
+                    config,
+                    val_dataset,
+                    test_dataset,
+                    on_epoch,
+                    scheduler,
+                    on_step);
 }
 
 }  // namespace ai
