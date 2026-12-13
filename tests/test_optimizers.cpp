@@ -1118,6 +1118,242 @@ void test_sequential_cross_entropy_integration() {
         40, "Sequential(ReLU) + CrossEntropy + AdamW training failed");
 }
 
+void test_param_groups_sgd_adam_and_adamw() {
+    // AdamW: Group 0 has weight_decay = 0.0f (no decay even with zero grad),
+    // Group 1 has weight_decay = 0.1f (decays with zero grad), and different LRs.
+    {
+        ai::Parameter p_no_decay(Eigen::MatrixXf::Constant(2, 2, 10.0f));
+        ai::Parameter p_decay(Eigen::MatrixXf::Constant(2, 2, 10.0f));
+        p_no_decay.grad.setZero();
+        p_decay.grad.setZero();
+
+        ai::ParamGroups groups{
+            ai::ParamGroup{{&p_no_decay}, 0.1f, 0.0f},
+            ai::ParamGroup{{&p_decay}, 0.2f, 0.1f},
+        };
+        ai::AdamW opt(std::move(groups), 1e-3f, 0.9f, 0.999f, 1e-8f, 0.5f);
+        AI_CHECK_MSG(opt.num_param_groups() == 2, "expected 2 param groups");
+        AI_CHECK_MSG(approx_equal(opt.lr(), 0.1f, 1e-7f, 1e-6f), "lr() must match group 0");
+        AI_CHECK_MSG(approx_equal(opt.param_groups()[1].lr.value(), 0.2f, 1e-7f, 1e-6f),
+              "group 1 lr mismatch");
+
+        opt.step();
+        AI_CHECK_MSG(p_no_decay.data.isApprox(Eigen::MatrixXf::Constant(2, 2, 10.0f), 0.0f),
+              "AdamW group with weight_decay=0 must not decay");
+        const float expected_decayed = 10.0f * (1.0f - 0.2f * 0.1f);
+        AI_CHECK_MSG(p_decay.data.isApprox(Eigen::MatrixXf::Constant(2, 2, expected_decayed), 1e-5f),
+              "AdamW group with weight_decay>0 must decay with group lr");
+
+        opt.set_group_lr(0, 0.05f);
+        AI_CHECK_MSG(approx_equal(opt.param_groups()[0].lr.value(), 0.05f, 1e-7f, 1e-6f),
+              "set_group_lr(0) mismatch");
+        AI_CHECK_MSG(approx_equal(opt.param_groups()[1].lr.value(), 0.2f, 1e-7f, 1e-6f),
+              "set_group_lr(0) must not alter group 1");
+
+        opt.set_lr(0.01f);
+        AI_CHECK_MSG(approx_equal(opt.param_groups()[0].lr.value(), 0.01f, 1e-7f, 1e-6f),
+              "set_lr must update group 0");
+        AI_CHECK_MSG(approx_equal(opt.param_groups()[1].lr.value(), 0.01f, 1e-7f, 1e-6f),
+              "set_lr must update group 1");
+    }
+
+    // SGD and Adam multi-group distinct lr and inherited defaults.
+    {
+        ai::Parameter p0(Eigen::MatrixXf::Constant(1, 2, 2.0f));
+        ai::Parameter p1(Eigen::MatrixXf::Constant(1, 2, 2.0f));
+        p0.grad.setConstant(1.0f);
+        p1.grad.setConstant(1.0f);
+
+        ai::SGD sgd(ai::ParamGroups{
+                        ai::ParamGroup{{&p0}, std::nullopt, 0.0f},
+                        ai::ParamGroup{{&p1}, 0.5f, std::nullopt},
+                    },
+                    0.1f,
+                    0.0f,
+                    1.0f,
+                    false);
+        sgd.step();
+        // Group 0: lr=0.1, wd=0.0 => 2.0 - 0.1 * 1.0 = 1.9
+        // Group 1: lr=0.5, wd=1.0 => 2.0 - 0.5 * (1.0 + 1.0 * 2.0) = 0.5
+        AI_CHECK_MSG(p0.data.isApprox(Eigen::MatrixXf::Constant(1, 2, 1.9f), 1e-6f),
+              "SGD group 0 inherited lr / overridden wd mismatch");
+        AI_CHECK_MSG(p1.data.isApprox(Eigen::MatrixXf::Constant(1, 2, 0.5f), 1e-6f),
+              "SGD group 1 overridden lr / inherited wd mismatch");
+    }
+
+    {
+        ai::Parameter p0(Eigen::MatrixXf::Constant(1, 1, 3.0f));
+        ai::Parameter p1(Eigen::MatrixXf::Constant(1, 1, 3.0f));
+        p0.grad.setConstant(2.0f);
+        p1.grad.setConstant(2.0f);
+        ai::Adam adam(ai::ParamGroups{
+                          ai::ParamGroup{{&p0}, 0.1f, 0.0f},
+                          ai::ParamGroup{{&p1}, 0.2f, 0.0f},
+                      },
+                      0.05f);
+        adam.step();
+        // Step 1 with bias correction: Adam takes -lr * sign(g) (roughly -lr).
+        AI_CHECK_MSG(approx_equal(p0.data(0, 0), 2.9f, 1e-4f, 1e-4f),
+              "Adam group 0 step mismatch");
+        AI_CHECK_MSG(approx_equal(p1.data(0, 0), 2.8f, 1e-4f, 1e-4f),
+              "Adam group 1 step mismatch");
+    }
+
+    // Validation errors for ParamGroups and set_group_lr.
+    {
+        ai::Parameter p0(1, 1);
+        ai::Parameter p1(1, 1);
+        expect_throws<std::invalid_argument>(
+            [&]() {
+                ai::AdamW opt(ai::ParamGroups{ai::ParamGroup{{&p0}}, ai::ParamGroup{{&p0}}});
+            },
+            "duplicate Parameter* across ParamGroups must throw std::invalid_argument");
+        expect_throws<std::invalid_argument>(
+            [&]() {
+                ai::SGD opt(ai::ParamGroups{ai::ParamGroup{{&p0}, -0.1f, 0.0f}}, 0.1f);
+            },
+            "negative group lr must throw std::invalid_argument");
+        expect_throws<std::invalid_argument>(
+            [&]() {
+                ai::AdamW opt(ai::ParamGroups{ai::ParamGroup{{&p0}, 0.1f, -0.01f}});
+            },
+            "negative group weight_decay must throw std::invalid_argument");
+
+        ai::SGD opt(ai::ParamGroups{ai::ParamGroup{{&p0}}, ai::ParamGroup{{&p1}}}, 0.1f);
+        expect_throws<std::out_of_range>(
+            [&]() { opt.set_group_lr(2, 0.05f); },
+            "out-of-range set_group_lr must throw std::out_of_range");
+        expect_throws<std::invalid_argument>(
+            [&]() { opt.set_group_lr(0, std::numeric_limits<float>::quiet_NaN()); },
+            "NaN set_group_lr must throw std::invalid_argument");
+    }
+}
+
+void test_gradient_clipping_norm_and_value() {
+    // 1. L2 clip_grad_norm: norm > max_norm scales down exactly to max_norm.
+    {
+        ai::Parameter p0(1, 2);
+        ai::Parameter p1(1, 1);
+        p0.grad << 3.0f, 0.0f;
+        p1.grad << 4.0f;
+        // Total L2 norm = sqrt(9 + 16) = 5.0
+        const double pre_norm = ai::clip_grad_norm({&p0, &p1}, 2.5, 2.0);
+        AI_CHECK_MSG(std::abs(pre_norm - 5.0) < 1e-6, "pre-clip L2 norm must be 5.0");
+        AI_CHECK_MSG(approx_equal(p0.grad(0, 0), 1.5f, 1e-6f, 1e-6f), "clipped grad p0(0,0)");
+        AI_CHECK_MSG(approx_equal(p0.grad(0, 1), 0.0f, 1e-6f, 1e-6f), "clipped grad p0(0,1)");
+        AI_CHECK_MSG(approx_equal(p1.grad(0, 0), 2.0f, 1e-6f, 1e-6f), "clipped grad p1(0,0)");
+    }
+
+    // 2. Norm < max_norm leaves gradients completely intact.
+    {
+        ai::Parameter p(1, 2);
+        p.grad << 1.0f, -2.0f;
+        const Eigen::MatrixXf saved = p.grad;
+        const double pre_norm = ai::clip_grad_norm({&p}, 10.0, 2.0);
+        AI_CHECK_MSG(std::abs(pre_norm - std::sqrt(5.0)) < 1e-6, "pre-clip norm mismatch");
+        AI_CHECK_MSG(p.grad.isApprox(saved, 0.0f), "grad < max_norm must remain untouched");
+    }
+
+    // 3. L1 and L_inf norms + zero norm + double precision overflow guard.
+    {
+        ai::Parameter p(1, 2);
+        p.grad << -3.0f, 5.0f;
+        const double l1 = ai::clip_grad_norm({&p}, 4.0, 1.0);
+        AI_CHECK_MSG(std::abs(l1 - 8.0) < 1e-6, "L1 norm mismatch");
+        AI_CHECK_MSG(approx_equal(p.grad(0, 0), -1.5f, 1e-6f, 1e-6f), "L1 clipped p(0,0)");
+        AI_CHECK_MSG(approx_equal(p.grad(0, 1), 2.5f, 1e-6f, 1e-6f), "L1 clipped p(0,1)");
+
+        p.grad << -4.0f, 1.0f;
+        const double linf =
+            ai::clip_grad_norm({&p}, 2.0, std::numeric_limits<double>::infinity());
+        AI_CHECK_MSG(std::abs(linf - 4.0) < 1e-6, "L_inf norm mismatch");
+        AI_CHECK_MSG(approx_equal(p.grad(0, 0), -2.0f, 1e-6f, 1e-6f), "L_inf clipped p(0,0)");
+
+        p.grad.setZero();
+        const double zero_norm = ai::clip_grad_norm({&p}, 1.0, 2.0);
+        AI_CHECK_MSG(zero_norm == 0.0, "zero grad norm must return 0.0");
+        AI_CHECK_MSG(p.grad.isZero(0.0f), "zero grad must remain zero");
+
+        // Large float32 values whose squares overflow float32 (1e20^2 = 1e40 > FLT_MAX),
+        // but stay exact in double.
+        p.grad << 3.0e20f, 4.0e20f;
+        const double huge_norm = ai::clip_grad_norm({&p}, 5.0e19, 2.0);
+        AI_CHECK_MSG(std::isfinite(huge_norm) && std::abs(huge_norm - 5.0e20) < 1.0e15,
+              "double accumulation must prevent float32 squared overflow");
+        AI_CHECK_MSG(approx_equal(p.grad(0, 0), 3.0e19f, 1e14f, 1e-5f),
+              "clipped huge grad mismatch");
+    }
+
+    // 4. Non-finite gradients (+Inf / NaN) must not turn Inf into NaN via Inf * 0.
+    {
+        ai::Parameter p(1, 2);
+        p.grad << std::numeric_limits<float>::infinity(), 1.0f;
+        const double inf_norm = ai::clip_grad_norm({&p}, 1.0, 2.0);
+        AI_CHECK_MSG(std::isinf(inf_norm), "Inf grad must yield Inf norm");
+        AI_CHECK_MSG(std::isinf(p.grad(0, 0)), "Inf grad must not be corrupted into NaN");
+        AI_CHECK_MSG(p.grad(0, 1) == 1.0f, "finite entry must remain untouched on non-finite norm");
+
+        p.grad << std::numeric_limits<float>::quiet_NaN(), 2.0f;
+        const double nan_norm = ai::clip_grad_norm({&p}, 1.0, 2.0);
+        AI_CHECK_MSG(std::isnan(nan_norm), "NaN grad must yield NaN norm");
+        AI_CHECK_MSG(p.grad(0, 1) == 2.0f, "finite entry must remain untouched on NaN norm");
+    }
+
+    // 5. clip_grad_norm error handling + empty params.
+    {
+        AI_CHECK_MSG(ai::clip_grad_norm({}, 1.0, 2.0) == 0.0,
+              "empty params clip_grad_norm must return 0.0");
+        ai::Parameter p(1, 1);
+        p.grad.setConstant(1.0f);
+        expect_throws<std::invalid_argument>(
+            [&]() { (void)ai::clip_grad_norm({&p}, 0.0, 2.0); },
+            "max_norm == 0 must throw std::invalid_argument");
+        expect_throws<std::invalid_argument>(
+            [&]() { (void)ai::clip_grad_norm({&p}, -1.0, 2.0); },
+            "max_norm < 0 must throw std::invalid_argument");
+        expect_throws<std::invalid_argument>(
+            [&]() { (void)ai::clip_grad_norm({&p}, std::numeric_limits<double>::infinity(), 2.0); },
+            "Inf max_norm must throw std::invalid_argument");
+        expect_throws<std::invalid_argument>(
+            [&]() { (void)ai::clip_grad_norm({&p}, 1.0, 0.0); },
+            "norm_type == 0 must throw std::invalid_argument");
+        expect_throws<std::invalid_argument>(
+            [&]() { (void)ai::clip_grad_norm({&p}, 1.0, -2.0); },
+            "norm_type < 0 must throw std::invalid_argument");
+        expect_throws<std::invalid_argument>(
+            [&]() { (void)ai::clip_grad_norm({nullptr}, 1.0, 2.0); },
+            "nullptr in clip_grad_norm must throw std::invalid_argument");
+    }
+
+    // 6. clip_grad_value symmetric clamping, NaN preservation, and validation.
+    {
+        ai::Parameter p(1, 4);
+        p.grad << -5.0f, -0.5f, 0.5f, 3.0f;
+        ai::clip_grad_value({&p}, 1.25f);
+        AI_CHECK_MSG(approx_equal(p.grad(0, 0), -1.25f, 1e-6f, 1e-6f), "clip_grad_value lower bound");
+        AI_CHECK_MSG(approx_equal(p.grad(0, 1), -0.5f, 1e-6f, 1e-6f), "clip_grad_value interior neg");
+        AI_CHECK_MSG(approx_equal(p.grad(0, 2), 0.5f, 1e-6f, 1e-6f), "clip_grad_value interior pos");
+        AI_CHECK_MSG(approx_equal(p.grad(0, 3), 1.25f, 1e-6f, 1e-6f), "clip_grad_value upper bound");
+
+        p.grad << std::numeric_limits<float>::quiet_NaN(), 2.0f, -2.0f, 0.0f;
+        ai::clip_grad_value({&p}, 1.0f);
+        AI_CHECK_MSG(std::isnan(p.grad(0, 0)), "clip_grad_value must preserve NaN");
+        AI_CHECK_MSG(p.grad(0, 1) == 1.0f && p.grad(0, 2) == -1.0f,
+              "clip_grad_value must clamp finite entries alongside NaN");
+
+        ai::clip_grad_value({}, 1.0f);
+        expect_throws<std::invalid_argument>(
+            [&]() { ai::clip_grad_value({&p}, -0.1f); },
+            "negative clip_value must throw std::invalid_argument");
+        expect_throws<std::invalid_argument>(
+            [&]() { ai::clip_grad_value({&p}, std::numeric_limits<float>::quiet_NaN()); },
+            "NaN clip_value must throw std::invalid_argument");
+        expect_throws<std::invalid_argument>(
+            [&]() { ai::clip_grad_value({nullptr}, 1.0f); },
+            "nullptr in clip_grad_value must throw std::invalid_argument");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1133,6 +1369,8 @@ int main() {
     test_atomic_runtime_corruption_errors();
     test_quadratic_minimization_integration();
     test_sequential_cross_entropy_integration();
+    test_param_groups_sgd_adam_and_adamw();
+    test_gradient_clipping_norm_and_value();
 
     std::cout << "Optimizer tests passed.\n";
     return 0;
