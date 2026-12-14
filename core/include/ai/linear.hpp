@@ -1,12 +1,14 @@
 /**
  * @file linear.hpp
- * @brief Fully connected affine layer and weight initialization strategies.
+ * @brief Fully connected affine layer over N-D Row-Major Tensors and initialization strategies.
  */
 
 #pragma once
 
 #include "ai/init.hpp"
 #include "ai/module.hpp"
+#include "ai/parameter.hpp"
+#include "ai/tensor.hpp"
 
 #include <Eigen/Core>
 #include <cstdint>
@@ -15,11 +17,12 @@
 namespace ai {
 
 /**
- * @brief Batched fully connected affine transformation layer: Y = X * W^T (+ 1_B * b).
+ * @brief Batched fully connected affine transformation layer: Y = X * W^T (+ b).
  *
- * Operates on 2D mini-batch matrices of shape (B, in_features) and produces
- * (B, out_features). Inherits non-copyable, non-movable semantics from Module
- * so Parameter addresses remain stable for external optimizers.
+ * Operates on N-D Row-Major Tensor inputs of any rank >= 2 with shape (d_0, ..., d_{k-2}, in_features)
+ * by projecting leading dimensions via O(1) flatten_last_dim() and restoring the logical shape
+ * (d_0, ..., d_{k-2}, out_features) on output. Inherits non-copyable, non-movable semantics from
+ * Module so Parameter addresses remain stable for external optimizers.
  */
 class Linear : public Module {
 public:
@@ -29,7 +32,7 @@ public:
      * @param out_features Number of output features per sample (must be > 0).
      * @param init_strategy Weight initialization distribution strategy (He or Xavier).
      * @param seed Explicit RNG seed passed to std::mt19937 for reproducibility.
-     * @param use_bias Whether to allocate and apply a zero-initialized bias vector.
+     * @param use_bias Whether to allocate and apply a zero-initialized 1D bias vector.
      * @throws std::invalid_argument If in_features <= 0, out_features <= 0, or init_strategy is invalid.
      */
     Linear(Eigen::Index in_features,
@@ -39,21 +42,21 @@ public:
            bool use_bias = true);
 
     /**
-     * @brief Computes the batched affine forward pass and caches input for backward.
-     * @param input Input activation matrix of shape (B, in_features) with B >= 1.
-     * @return Output activation matrix of shape (B, out_features).
-     * @throws std::invalid_argument If input has zero rows or input.cols() != in_features().
+     * @brief Computes the batched affine forward pass and caches input when grad is enabled.
+     * @param input Non-empty input Tensor of rank >= 2 with last dimension == in_features().
+     * @return Contiguous output Tensor with leading dims preserved and last dim == out_features().
+     * @throws std::invalid_argument If input is empty, rank < 2, or trailing dim != in_features().
      */
-    Eigen::MatrixXf forward(const Eigen::MatrixXf& input) override;
+    Tensor forward(const Tensor& input) override;
 
     /**
      * @brief Computes input gradients and accumulates weight and bias gradients.
-     * @param grad_output Upstream gradient matrix of shape (B, out_features) matching last forward.
-     * @return Gradient matrix with respect to input of shape (B, in_features).
-     * @throws std::logic_error If called before a successful forward() call.
-     * @throws std::invalid_argument If grad_output shape differs from (B, out_features).
+     * @param grad_output Upstream gradient Tensor matching the last forward() output shape.
+     * @return Input gradient Tensor matching the last forward() input shape.
+     * @throws std::logic_error If called before a grad-enabled forward() or parameter invariants fail.
+     * @throws std::invalid_argument If grad_output shape differs from the last forward() output shape.
      */
-    Eigen::MatrixXf backward(const Eigen::MatrixXf& grad_output) override;
+    Tensor backward(const Tensor& grad_output) override;
 
     /**
      * @brief Returns mutable non-owning pointers to owned trainable parameters.
@@ -86,8 +89,8 @@ public:
     [[nodiscard]] const Parameter& weight() const noexcept;
 
     /**
-     * @brief Returns read-only access to the bias parameter.
-     * @return Const reference to the bias Parameter of shape (1, D_out), or empty if !has_bias().
+     * @brief Returns read-only access to the 1D bias parameter.
+     * @return Const reference to the bias Parameter of shape (D_out), or empty if !has_bias().
      */
     [[nodiscard]] const Parameter& bias() const noexcept;
 
@@ -97,7 +100,7 @@ private:
     bool use_bias_;
     Parameter weight_;
     Parameter bias_;
-    Eigen::MatrixXf cached_input_;
+    Tensor cached_input_;
 };
 
 }  // namespace ai

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace ai {
 
@@ -30,6 +31,22 @@ void Module::set_training(bool training) {
 
 bool Module::is_training() const noexcept {
     return training_;
+}
+
+std::vector<Parameter*> collect_unique_parameters(std::span<Parameter* const> params) {
+    std::vector<Parameter*> unique;
+    unique.reserve(params.size());
+    std::unordered_set<const Parameter*> seen;
+    seen.reserve(params.size());
+    for (Parameter* param : params) {
+        if (param == nullptr) {
+            throw std::logic_error("Module::parameters() returned a null Parameter pointer");
+        }
+        if (seen.insert(param).second) {
+            unique.push_back(param);
+        }
+    }
+    return unique;
 }
 
 bool is_grad_enabled() noexcept {

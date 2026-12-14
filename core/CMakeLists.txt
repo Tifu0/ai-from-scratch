@@ -13,6 +13,7 @@ add_library(ai_core STATIC
     src/schedulers.cpp
     src/sequential.cpp
     src/softmax.cpp
+    src/tensor.cpp
     src/trainer.cpp
 )
 

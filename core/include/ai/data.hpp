@@ -1,9 +1,11 @@
 /**
  * @file data.hpp
- * @brief Dataset-agnostic mini-batching abstractions and portable binary IDX data loaders.
+ * @brief Dataset-agnostic Row-Major mini-batching abstractions and portable binary IDX loaders.
  */
 
 #pragma once
+
+#include "ai/tensor.hpp"
 
 #include <Eigen/Core>
 #include <cstdint>
@@ -16,19 +18,16 @@
 
 namespace ai {
 
-/// Row-major float32 matrix type used for sample-contiguous dataset storage.
-using RowMajorMatrixXf = Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
-
 /**
- * @brief Mini-batch pair holding batched feature rows and integer class targets.
+ * @brief Mini-batch pair holding Row-Major N-D input Tensors and type-safe IntTensor targets.
  */
 struct Batch {
-    Eigen::MatrixXf inputs;   ///< Input feature matrix of shape (B, D).
-    Eigen::VectorXi targets;  ///< Ground-truth integer class indices of length B.
+    Tensor inputs;      ///< Contiguous Row-Major input batch Tensor of shape (B, ...sample_shape).
+    IntTensor targets;  ///< Contiguous integer targets IntTensor of shape (B, ...).
 };
 
 /**
- * @brief Abstract base interface for indexable datasets yielding mini-batches.
+ * @brief Abstract base interface for indexable datasets yielding N-D mini-batches.
  *
  * Copying and moving are deleted on the base interface to prevent object slicing
  * when datasets are referenced polymorphically by DataLoader.
@@ -52,24 +51,39 @@ public:
     [[nodiscard]] virtual Eigen::Index size() const noexcept = 0;
 
     /**
-     * @brief Returns the feature dimensionality of each sample.
-     * @return Feature width D per sample.
+     * @brief Returns the flattened scalar feature width of each sample.
+     * @return Total scalar feature elements D per sample.
      */
     [[nodiscard]] virtual Eigen::Index feature_dim() const noexcept = 0;
 
     /**
+     * @brief Returns the per-sample logical shape excluding the leading sample axis.
+     * @return TensorShape of one sample (defaults to {feature_dim()} when feature_dim() > 0).
+     */
+    [[nodiscard]] virtual TensorShape sample_shape() const;
+
+    /**
      * @brief Extracts a mini-batch corresponding to the requested sample indices.
      * @param indices Non-empty span of zero-based sample indices in [0, size() - 1].
-     * @return Batch with inputs of shape (indices.size(), feature_dim()) and matching targets.
+     * @return Batch with inputs of shape (indices.size(), ...sample_shape) and matching targets.
      * @throws std::invalid_argument If indices is empty.
      * @throws std::out_of_range If any index lies outside [0, size() - 1].
      */
     [[nodiscard]] virtual Batch get_batch(std::span<const Eigen::Index> indices) const = 0;
 
     /**
+     * @brief Populates an existing Batch for the requested indices, reusing its buffer capacity.
+     * @param indices Non-empty span of zero-based sample indices in [0, size() - 1].
+     * @param out Destination Batch whose Tensor buffers are resized in place and overwritten.
+     * @throws std::invalid_argument If indices is empty.
+     * @throws std::out_of_range If any index lies outside [0, size() - 1].
+     */
+    virtual void get_batch_into(std::span<const Eigen::Index> indices, Batch& out) const;
+
+    /**
      * @brief Convenience overload forwarding a braced index list to get_batch(std::span).
      * @param indices Braced list of zero-based sample indices in [0, size() - 1].
-     * @return Batch with inputs of shape (indices.size(), feature_dim()) and matching targets.
+     * @return Batch with inputs of shape (indices.size(), ...sample_shape) and matching targets.
      * @throws std::invalid_argument If indices is empty.
      * @throws std::out_of_range If any index lies outside [0, size() - 1].
      */
@@ -85,21 +99,22 @@ protected:
 };
 
 /**
- * @brief In-memory Eigen-backed Dataset owning an (N, D) feature matrix and length-N target vector.
+ * @brief In-memory Row-Major Tensor-backed Dataset owning N-D inputs and IntTensor targets.
  *
- * Non-copyable to avoid accidental deep copies of large datasets, while supporting
- * efficient noexcept move construction and move assignment so loaders can return
- * instances by value.
+ * Copies contiguous sample slices directly into Batch buffers via std::memcpy without
+ * column-major transposition, and reuses Batch storage capacity across get_batch_into() calls.
+ * Non-copyable to avoid accidental deep copies of large datasets, while supporting noexcept moves.
  */
 class TensorDataset final : public Dataset {
 public:
     /**
      * @brief Constructs a TensorDataset taking ownership of inputs and targets.
-     * @param inputs Row-major feature matrix of shape (N, D) with N > 0 and D > 0.
-     * @param targets Integer target vector of length N.
-     * @throws std::invalid_argument If inputs has zero rows or columns, or targets.size() != inputs.rows().
+     * @param inputs Non-empty Row-Major Tensor of rank >= 2 with shape (N, ...sample_shape).
+     * @param targets Non-empty IntTensor of rank >= 1 with leading extent == N.
+     * @throws std::invalid_argument If inputs is empty or rank < 2, targets is empty,
+     *         or targets.dim(0) != inputs.dim(0).
      */
-    TensorDataset(RowMajorMatrixXf inputs, Eigen::VectorXi targets);
+    TensorDataset(Tensor inputs, IntTensor targets);
 
     TensorDataset(const TensorDataset&) = delete;
     TensorDataset& operator=(const TensorDataset&) = delete;
@@ -118,48 +133,63 @@ public:
     TensorDataset& operator=(TensorDataset&& other) noexcept;
 
     /**
-     * @brief Destroys the TensorDataset and its owned matrices.
+     * @brief Destroys the TensorDataset and its owned Tensors.
      */
     ~TensorDataset() override = default;
 
     /**
      * @brief Returns the number of stored samples N.
-     * @return Row count of inputs() (0 if moved-from).
+     * @return Leading dimension of inputs() (0 if moved-from).
      */
     [[nodiscard]] Eigen::Index size() const noexcept override;
 
     /**
-     * @brief Returns the feature dimensionality D per sample.
-     * @return Column count of inputs() (0 if moved-from).
+     * @brief Returns the flattened scalar feature width D per sample.
+     * @return Product of sample_shape() extents (0 if moved-from).
      */
     [[nodiscard]] Eigen::Index feature_dim() const noexcept override;
+
+    /**
+     * @brief Returns the N-D per-sample shape (excluding the leading sample count axis).
+     * @return TensorShape of each sample (empty if moved-from).
+     */
+    [[nodiscard]] TensorShape sample_shape() const override;
 
     using Dataset::get_batch;
 
     /**
-     * @brief Gathers a mini-batch of rows and targets for the specified sample indices.
+     * @brief Gathers a mini-batch of inputs and targets into a newly constructed Batch.
      * @param indices Non-empty sample index span with entries in [0, size() - 1].
-     * @return Batch containing copied rows (B, D) and targets (B).
+     * @return Batch containing copied sample slices (B, ...sample_shape) and targets (B, ...).
      * @throws std::invalid_argument If indices is empty.
      * @throws std::out_of_range If any index is negative or >= size().
      */
     [[nodiscard]] Batch get_batch(std::span<const Eigen::Index> indices) const override;
 
     /**
-     * @brief Returns read-only access to the underlying row-major (N, D) feature matrix.
-     * @return Const reference to the stored row-major inputs matrix.
+     * @brief Gathers a mini-batch into out via std::memcpy, reusing existing Batch capacity.
+     * @param indices Non-empty sample index span with entries in [0, size() - 1].
+     * @param out Destination Batch whose Tensor buffers are resized in place and overwritten.
+     * @throws std::invalid_argument If indices is empty.
+     * @throws std::out_of_range If any index is negative or >= size().
      */
-    [[nodiscard]] const RowMajorMatrixXf& inputs() const noexcept;
+    void get_batch_into(std::span<const Eigen::Index> indices, Batch& out) const override;
 
     /**
-     * @brief Returns read-only access to the underlying length-N target vector.
-     * @return Const reference to the stored targets vector.
+     * @brief Returns read-only access to the underlying contiguous Row-Major inputs Tensor.
+     * @return Const reference to the stored inputs Tensor.
      */
-    [[nodiscard]] const Eigen::VectorXi& targets() const noexcept;
+    [[nodiscard]] const Tensor& inputs() const noexcept;
+
+    /**
+     * @brief Returns read-only access to the underlying contiguous IntTensor targets.
+     * @return Const reference to the stored targets IntTensor.
+     */
+    [[nodiscard]] const IntTensor& targets() const noexcept;
 
 private:
-    RowMajorMatrixXf inputs_;
-    Eigen::VectorXi targets_;
+    Tensor inputs_;
+    IntTensor targets_;
 };
 
 /**
@@ -222,8 +252,15 @@ public:
     [[nodiscard]] bool has_next() const noexcept;
 
     /**
+     * @brief Populates out with the next mini-batch, reusing its buffers, and advances the cursor.
+     * @param out Destination Batch populated via Dataset::get_batch_into().
+     * @throws std::out_of_range If !has_next().
+     */
+    void next(Batch& out);
+
+    /**
      * @brief Returns the next mini-batch in the current epoch and advances the cursor.
-     * @return Batch of shape (B_actual, D) and length B_actual.
+     * @return Batch of shape (B_actual, ...sample_shape) and targets (B_actual, ...).
      * @throws std::out_of_range If !has_next().
      */
     Batch next();
@@ -281,31 +318,31 @@ public:
     MNISTLoader() = delete;
 
     /**
-     * @brief Reads an idx3-ubyte binary image file into a row-flattened (N_out, rows * cols) matrix.
+     * @brief Reads an idx3-ubyte binary image file into a Row-Major Tensor (N_out, rows * cols).
      * @param images_path Path to the idx3-ubyte binary file.
      * @param normalize If true, scales pixel values by 1.0f / 255.0f to [0.0f, 1.0f];
      *        otherwise converts uint8 values directly to [0.0f, 255.0f].
      * @param max_samples Optional cap limiting loaded samples to min(count, *max_samples)
      *        after validating complete file integrity.
-     * @return Float32 matrix of shape (N_out, rows * cols) in row-major pixel flattening order.
+     * @return Row-Major float32 Tensor of shape (N_out, rows * cols).
      * @throws std::invalid_argument If max_samples has a value <= 0.
      * @throws std::runtime_error If the file cannot be opened or fails IDX header/payload validation.
      */
-    [[nodiscard]] static Eigen::MatrixXf load_images(
+    [[nodiscard]] static Tensor load_images(
         const std::filesystem::path& images_path,
         bool normalize = true,
         std::optional<Eigen::Index> max_samples = std::nullopt);
 
     /**
-     * @brief Reads an idx1-ubyte binary label file into an Eigen::VectorXi of length N_out.
+     * @brief Reads an idx1-ubyte binary label file into a 1D IntTensor of shape (N_out).
      * @param labels_path Path to the idx1-ubyte binary file.
      * @param max_samples Optional cap limiting loaded labels to min(count, *max_samples)
      *        after validating complete file integrity.
-     * @return Integer vector of length N_out preserving raw uint8 labels in [0, 255].
+     * @return Contiguous 1D IntTensor of shape (N_out) preserving uint8 labels in [0, 255].
      * @throws std::invalid_argument If max_samples has a value <= 0.
      * @throws std::runtime_error If the file cannot be opened or fails IDX header/payload validation.
      */
-    [[nodiscard]] static Eigen::VectorXi load_labels(
+    [[nodiscard]] static IntTensor load_labels(
         const std::filesystem::path& labels_path,
         std::optional<Eigen::Index> max_samples = std::nullopt);
 
@@ -317,7 +354,7 @@ public:
      *        otherwise preserves [0.0f, 255.0f].
      * @param max_samples Optional cap limiting loaded samples after validating both files
      *        and verifying total image count == total label count.
-     * @return TensorDataset owning the loaded (N_out, rows * cols) inputs and length-N_out targets.
+     * @return TensorDataset owning the loaded (N_out, rows * cols) inputs and (N_out) targets.
      * @throws std::invalid_argument If max_samples has a value <= 0.
      * @throws std::runtime_error If either file fails I/O or IDX validation, or if total counts differ.
      */

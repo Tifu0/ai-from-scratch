@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <numeric>
@@ -32,6 +33,15 @@ std::uint32_t decode_be_u32(const unsigned char* bytes) noexcept {
            (static_cast<std::uint32_t>(bytes[1]) << 16) |
            (static_cast<std::uint32_t>(bytes[2]) << 8) |
            static_cast<std::uint32_t>(bytes[3]);
+}
+
+TensorShape replace_leading_dim(const TensorShape& full_shape, std::size_t new_leading) {
+    std::array<std::size_t, kMaxTensorRank> dims{};
+    dims[0] = new_leading;
+    for (std::size_t i = 1; i < full_shape.rank(); ++i) {
+        dims[i] = full_shape[i];
+    }
+    return TensorShape(std::span<const std::size_t>(dims.data(), full_shape.rank()));
 }
 
 struct IdxFileHandle {
@@ -119,10 +129,13 @@ IdxFileHandle open_and_validate_idx(const std::filesystem::path& path,
     const std::uint64_t total_payload_bytes = count_u64 * item_bytes_u64;
     const std::uint64_t decoded_element_bytes =
         has_2d_dims ? static_cast<std::uint64_t>(sizeof(float))
-                    : static_cast<std::uint64_t>(sizeof(int));
-    const std::uint64_t max_index = static_cast<std::uint64_t>(std::numeric_limits<Eigen::Index>::max());
-    const std::uint64_t max_size = static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max());
-    const std::uint64_t max_stream = static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max());
+                    : static_cast<std::uint64_t>(sizeof(std::int32_t));
+    const std::uint64_t max_index =
+        static_cast<std::uint64_t>(std::numeric_limits<Eigen::Index>::max());
+    const std::uint64_t max_size =
+        static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max());
+    const std::uint64_t max_stream =
+        static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max());
     if (count_u64 > max_index || item_bytes_u64 > max_index ||
         total_payload_bytes > max_size / decoded_element_bytes ||
         total_payload_bytes > max_stream) {
@@ -166,76 +179,116 @@ std::vector<std::uint8_t> read_raw_payload(IdxFileHandle& handle,
     return raw;
 }
 
-RowMajorMatrixXf decode_images_payload(IdxFileHandle& handle,
-                                         const std::filesystem::path& path,
-                                         bool normalize,
-                                         std::optional<Eigen::Index> max_samples) {
+Tensor decode_images_payload(IdxFileHandle& handle,
+                             const std::filesystem::path& path,
+                             bool normalize,
+                             std::optional<Eigen::Index> max_samples) {
     Eigen::Index out_count = 0;
     const std::vector<std::uint8_t> raw =
         read_raw_payload(handle, path, max_samples, out_count);
 
+    Tensor images(TensorShape({static_cast<std::size_t>(out_count),
+                               static_cast<std::size_t>(handle.item_bytes)}));
     using RowMajorMatrixU8 =
         Eigen::Matrix<std::uint8_t, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
     const Eigen::Map<const RowMajorMatrixU8> mapped(
         raw.data(), out_count, handle.item_bytes);
+    auto dst = images.as_row_major_matrix(out_count, handle.item_bytes);
     if (normalize) {
-        return (mapped.cast<float>().array() * (1.0f / 255.0f)).matrix();
+        dst = (mapped.cast<float>().array() * (1.0f / 255.0f)).matrix();
+    } else {
+        dst = mapped.cast<float>();
     }
-    return mapped.cast<float>();
+    return images;
 }
 
-Eigen::VectorXi decode_labels_payload(IdxFileHandle& handle,
-                                      const std::filesystem::path& path,
-                                      std::optional<Eigen::Index> max_samples) {
+IntTensor decode_labels_payload(IdxFileHandle& handle,
+                                const std::filesystem::path& path,
+                                std::optional<Eigen::Index> max_samples) {
     Eigen::Index out_count = 0;
     const std::vector<std::uint8_t> raw =
         read_raw_payload(handle, path, max_samples, out_count);
 
+    IntTensor labels(TensorShape({static_cast<std::size_t>(out_count)}));
     const Eigen::Map<const Eigen::Matrix<std::uint8_t, Eigen::Dynamic, 1>> mapped(
         raw.data(), out_count);
-    return mapped.cast<int>();
+    labels.as_vector() = mapped.cast<std::int32_t>();
+    return labels;
 }
 
 }  // namespace
 
-TensorDataset::TensorDataset(RowMajorMatrixXf inputs, Eigen::VectorXi targets) {
-    if (inputs.rows() <= 0 || inputs.cols() <= 0) {
-        throw std::invalid_argument("TensorDataset inputs must have positive rows and columns");
+TensorShape Dataset::sample_shape() const {
+    const Eigen::Index dim = feature_dim();
+    if (dim <= 0) {
+        return TensorShape{};
     }
-    if (targets.size() != inputs.rows()) {
+    return TensorShape({static_cast<std::size_t>(dim)});
+}
+
+void Dataset::get_batch_into(std::span<const Eigen::Index> indices, Batch& out) const {
+    out = get_batch(indices);
+}
+
+TensorDataset::TensorDataset(Tensor inputs, IntTensor targets) {
+    if (inputs.empty() || inputs.rank() < 2) {
         throw std::invalid_argument(
-            "TensorDataset targets length must match inputs row count");
+            "TensorDataset inputs must be non-empty with rank >= 2");
     }
-    inputs_ = std::move(inputs);
-    targets_ = std::move(targets);
+    if (targets.empty() || targets.rank() < 1) {
+        throw std::invalid_argument(
+            "TensorDataset targets must be non-empty with rank >= 1");
+    }
+    if (targets.dim(0) != inputs.dim(0)) {
+        throw std::invalid_argument(
+            "TensorDataset targets leading extent must match inputs sample count");
+    }
+    inputs_ = inputs.contiguous();
+    targets_ = targets.contiguous();
 }
 
 TensorDataset::TensorDataset(TensorDataset&& other) noexcept
     : inputs_(std::move(other.inputs_)),
       targets_(std::move(other.targets_)) {
-    other.inputs_.resize(0, 0);
-    other.targets_.resize(0);
+    other.inputs_ = Tensor{};
+    other.targets_ = IntTensor{};
 }
 
 TensorDataset& TensorDataset::operator=(TensorDataset&& other) noexcept {
     if (this != &other) {
         inputs_ = std::move(other.inputs_);
         targets_ = std::move(other.targets_);
-        other.inputs_.resize(0, 0);
-        other.targets_.resize(0);
+        other.inputs_ = Tensor{};
+        other.targets_ = IntTensor{};
     }
     return *this;
 }
 
 Eigen::Index TensorDataset::size() const noexcept {
-    return inputs_.rows();
+    return inputs_.empty() ? 0 : static_cast<Eigen::Index>(inputs_.dim(0));
+}
+
+TensorShape TensorDataset::sample_shape() const {
+    if (inputs_.empty()) {
+        return TensorShape{};
+    }
+    return TensorShape(inputs_.shape().dims().subspan(1));
 }
 
 Eigen::Index TensorDataset::feature_dim() const noexcept {
-    return inputs_.cols();
+    if (inputs_.empty()) {
+        return 0;
+    }
+    return static_cast<Eigen::Index>(inputs_.numel() / inputs_.dim(0));
 }
 
 Batch TensorDataset::get_batch(std::span<const Eigen::Index> indices) const {
+    Batch batch;
+    get_batch_into(indices, batch);
+    return batch;
+}
+
+void TensorDataset::get_batch_into(std::span<const Eigen::Index> indices, Batch& out) const {
     if (indices.empty()) {
         throw std::invalid_argument("TensorDataset::get_batch indices must not be empty");
     }
@@ -246,24 +299,43 @@ Batch TensorDataset::get_batch(std::span<const Eigen::Index> indices) const {
         }
     }
 
-    const Eigen::Index batch_size = static_cast<Eigen::Index>(indices.size());
-    const Eigen::Index cols = inputs_.cols();
-    Batch batch;
-    batch.inputs.resize(batch_size, cols);
-    batch.targets.resize(batch_size);
-    for (Eigen::Index r = 0; r < batch_size; ++r) {
-        const Eigen::Index src_idx = indices[static_cast<std::size_t>(r)];
-        batch.inputs.row(r) = inputs_.row(src_idx);
-        batch.targets(r) = targets_(src_idx);
+    const std::size_t batch_size = indices.size();
+    const TensorShape batch_in_shape = replace_leading_dim(inputs_.shape(), batch_size);
+    const TensorShape batch_tgt_shape = replace_leading_dim(targets_.shape(), batch_size);
+
+    out.inputs.resize_in_place(batch_in_shape);
+    out.targets.resize_in_place(batch_tgt_shape);
+
+    const std::size_t sample_in_elems = inputs_.numel() / inputs_.dim(0);
+    const std::size_t sample_in_bytes = sample_in_elems * sizeof(float);
+    const std::size_t sample_tgt_elems = targets_.numel() / targets_.dim(0);
+    const std::size_t sample_tgt_bytes = sample_tgt_elems * sizeof(std::int32_t);
+
+    const float* src_in = inputs_.data();
+    float* dst_in = out.inputs.data();
+    const std::int32_t* src_tgt = targets_.data();
+    std::int32_t* dst_tgt = out.targets.data();
+
+    for (std::size_t r = 0; r < batch_size; ++r) {
+        const std::size_t src_idx = static_cast<std::size_t>(indices[r]);
+        std::memcpy(dst_in + r * sample_in_elems,
+                    src_in + src_idx * sample_in_elems,
+                    sample_in_bytes);
+        if (sample_tgt_elems == 1) {
+            dst_tgt[r] = src_tgt[src_idx];
+        } else {
+            std::memcpy(dst_tgt + r * sample_tgt_elems,
+                        src_tgt + src_idx * sample_tgt_elems,
+                        sample_tgt_bytes);
+        }
     }
-    return batch;
 }
 
-const RowMajorMatrixXf& TensorDataset::inputs() const noexcept {
+const Tensor& TensorDataset::inputs() const noexcept {
     return inputs_;
 }
 
-const Eigen::VectorXi& TensorDataset::targets() const noexcept {
+const IntTensor& TensorDataset::targets() const noexcept {
     return targets_;
 }
 
@@ -305,7 +377,7 @@ bool DataLoader::has_next() const noexcept {
     return cursor_ < n;
 }
 
-Batch DataLoader::next() {
+void DataLoader::next(Batch& out) {
     if (!has_next()) {
         throw std::out_of_range("DataLoader::next called when no batches remain in epoch");
     }
@@ -315,8 +387,13 @@ Batch DataLoader::next() {
         indices_.data() + static_cast<std::size_t>(cursor_),
         static_cast<std::size_t>(take));
 
-    Batch batch = dataset_.get_batch(batch_indices);
+    dataset_.get_batch_into(batch_indices, out);
     cursor_ += take;
+}
+
+Batch DataLoader::next() {
+    Batch batch;
+    next(batch);
     return batch;
 }
 
@@ -340,16 +417,16 @@ bool DataLoader::drop_last() const noexcept {
     return drop_last_;
 }
 
-Eigen::MatrixXf MNISTLoader::load_images(const std::filesystem::path& images_path,
-                                         bool normalize,
-                                         std::optional<Eigen::Index> max_samples) {
+Tensor MNISTLoader::load_images(const std::filesystem::path& images_path,
+                                bool normalize,
+                                std::optional<Eigen::Index> max_samples) {
     validate_max_samples(max_samples);
     IdxFileHandle handle = open_and_validate_idx(images_path, kIdxImageMagic, true);
     return decode_images_payload(handle, images_path, normalize, max_samples);
 }
 
-Eigen::VectorXi MNISTLoader::load_labels(const std::filesystem::path& labels_path,
-                                         std::optional<Eigen::Index> max_samples) {
+IntTensor MNISTLoader::load_labels(const std::filesystem::path& labels_path,
+                                   std::optional<Eigen::Index> max_samples) {
     validate_max_samples(max_samples);
     IdxFileHandle handle = open_and_validate_idx(labels_path, kIdxLabelMagic, false);
     return decode_labels_payload(handle, labels_path, max_samples);
@@ -369,9 +446,9 @@ TensorDataset MNISTLoader::load(const std::filesystem::path& images_path,
             "') and labels ('" + labels_path.string() + "')");
     }
 
-    RowMajorMatrixXf images =
+    Tensor images =
         decode_images_payload(image_handle, images_path, normalize, max_samples);
-    Eigen::VectorXi labels =
+    IntTensor labels =
         decode_labels_payload(label_handle, labels_path, max_samples);
     return TensorDataset(std::move(images), std::move(labels));
 }

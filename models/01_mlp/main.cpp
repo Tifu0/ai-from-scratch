@@ -4,6 +4,8 @@
 
 #include "ai/data.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <exception>
 #include <iomanip>
 #include <iostream>
@@ -51,8 +53,14 @@ int main(int argc, char* argv[]) {
                 "Training and test IDX datasets have mismatched feature dimensions");
         }
 
-        const int train_min_target = train_dataset.targets().minCoeff();
-        const int train_max_target = train_dataset.targets().maxCoeff();
+        if (train_dataset.targets().numel() == 0) {
+            throw std::invalid_argument("Training dataset must contain class labels");
+        }
+        const auto [train_min_it, train_max_it] = std::minmax_element(
+            train_dataset.targets().data(),
+            train_dataset.targets().data() + train_dataset.targets().numel());
+        const std::int32_t train_min_target = *train_min_it;
+        const std::int32_t train_max_target = *train_max_it;
         if (train_min_target < 0) {
             throw std::invalid_argument("Training dataset contains negative class label");
         }
@@ -70,8 +78,14 @@ int main(int argc, char* argv[]) {
                 " outside [0, " + std::to_string(config.mlp.num_classes - 1) + "]");
         }
 
-        const int test_min_target = test_dataset.targets().minCoeff();
-        const int test_max_target = test_dataset.targets().maxCoeff();
+        if (test_dataset.targets().numel() == 0) {
+            throw std::invalid_argument("Test dataset must contain class labels");
+        }
+        const auto [test_min_it, test_max_it] = std::minmax_element(
+            test_dataset.targets().data(),
+            test_dataset.targets().data() + test_dataset.targets().numel());
+        const std::int32_t test_min_target = *test_min_it;
+        const std::int32_t test_max_target = *test_max_it;
         if (test_min_target < 0 ||
             static_cast<Eigen::Index>(test_max_target) >= config.mlp.num_classes) {
             throw std::invalid_argument(

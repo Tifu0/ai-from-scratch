@@ -6,9 +6,10 @@
 #include "ai/optimizers.hpp"
 #include "ai/parameter.hpp"
 #include "ai/sequential.hpp"
+#include "grad_check.hpp"
 #include "test_utils.hpp"
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -120,28 +121,10 @@ static_assert(!std::is_constructible_v<ai::DataLoader,
                                      std::uint32_t>,
               "ai::DataLoader must not be constructible from const rvalue Dataset&& (4 args)");
 
-template <typename ExceptionType, typename Fn>
-void expect_throws(Fn&& fn, const char* message) {
-    bool threw = false;
-    try {
-        fn();
-    } catch (const ExceptionType&) {
-        threw = true;
-    }
-    AI_CHECK_MSG(threw, message);
-}
-
-bool approx_equal(float a, float b, float abs_tol, float rel_tol) {
-    const float diff = std::abs(a - b);
-    const float scale = std::max(std::abs(a), std::abs(b));
-    return diff <= abs_tol || diff <= rel_tol * scale;
-}
-
-void check_all_finite(const Eigen::MatrixXf& m, const char* message) {
-    for (Eigen::Index r = 0; r < m.rows(); ++r) {
-        for (Eigen::Index c = 0; c < m.cols(); ++c) {
-            AI_CHECK_MSG(std::isfinite(m(r, c)), message);
-        }
+void check_all_finite(const ai::Tensor& t, const char* message) {
+    const ai::Tensor tc = t.contiguous();
+    for (std::size_t i = 0; i < tc.numel(); ++i) {
+        AI_CHECK_MSG(std::isfinite(tc.data()[i]), message);
     }
 }
 
@@ -242,123 +225,195 @@ void write_idx_labels_file(const std::filesystem::path& path,
 }
 
 ai::TensorDataset make_sequential_id_dataset(Eigen::Index n, Eigen::Index d) {
-    Eigen::MatrixXf x(n, d);
-    Eigen::VectorXi y(n);
+    ai::Tensor x(ai::TensorShape({static_cast<std::size_t>(n), static_cast<std::size_t>(d)}));
+    ai::IntTensor y(ai::TensorShape({static_cast<std::size_t>(n)}));
     for (Eigen::Index r = 0; r < n; ++r) {
         for (Eigen::Index c = 0; c < d; ++c) {
-            x(r, c) = static_cast<float>(r * 10 + c);
+            x.data()[static_cast<std::size_t>(r * d + c)] = static_cast<float>(r * 10 + c);
         }
-        y(r) = static_cast<int>(r);
+        y.data()[static_cast<std::size_t>(r)] = static_cast<std::int32_t>(r);
     }
     return ai::TensorDataset(std::move(x), std::move(y));
 }
 
-std::vector<int> collect_epoch_order(ai::DataLoader& loader) {
-    std::vector<int> order;
+std::vector<std::int32_t> collect_epoch_order(ai::DataLoader& loader) {
+    std::vector<std::int32_t> order;
+    ai::Batch batch;
     while (loader.has_next()) {
-        const ai::Batch batch = loader.next();
-        for (Eigen::Index i = 0; i < batch.targets.size(); ++i) {
-            order.push_back(batch.targets(i));
+        loader.next(batch);
+        for (std::size_t i = 0; i < batch.targets.numel(); ++i) {
+            order.push_back(batch.targets.data()[i]);
         }
     }
     return order;
 }
 
 void test_tensor_dataset_and_batch_extraction() {
-    Eigen::MatrixXf inputs(4, 3);
-    inputs << 1.0f,  2.0f,  3.0f,
-              4.0f,  5.0f,  6.0f,
-              7.0f,  8.0f,  9.0f,
-             10.0f, 11.0f, 12.0f;
-    Eigen::VectorXi targets(4);
-    targets << 10, 20, 30, 40;
+    const ai::Tensor inputs(
+        ai::TensorShape({4, 3}),
+        std::vector<float>{
+            1.0f,  2.0f,  3.0f,
+            4.0f,  5.0f,  6.0f,
+            7.0f,  8.0f,  9.0f,
+           10.0f, 11.0f, 12.0f});
+    const ai::IntTensor targets(
+        ai::TensorShape({4}), std::vector<std::int32_t>{10, 20, 30, 40});
 
     ai::TensorDataset ds(inputs, targets);
     AI_CHECK_MSG(ds.size() == 4, "TensorDataset size mismatch");
     AI_CHECK_MSG(ds.feature_dim() == 3, "TensorDataset feature_dim mismatch");
-    AI_CHECK_MSG(ds.inputs().isApprox(inputs, 0.0f), "TensorDataset inputs() getter mismatch");
-    AI_CHECK_MSG(ds.targets() == targets, "TensorDataset targets() getter mismatch");
+    AI_CHECK_MSG(ds.sample_shape() == ai::TensorShape({3}), "TensorDataset sample_shape mismatch");
+    AI_CHECK_MSG(ai::test::tensors_approx_equal(ds.inputs(), inputs, 0.0f, 0.0f),
+                 "TensorDataset inputs() getter mismatch");
+    AI_CHECK_MSG(ds.targets().shape() == targets.shape(),
+                 "TensorDataset targets() shape mismatch");
+    for (std::size_t i = 0; i < targets.numel(); ++i) {
+        AI_CHECK_MSG(ds.targets().data()[i] == targets.data()[i],
+                     "TensorDataset targets() getter mismatch");
+    }
 
     // Polymorphic access via const ai::Dataset&
     const ai::Dataset& base_ref = ds;
     AI_CHECK_MSG(base_ref.size() == 4 && base_ref.feature_dim() == 3,
-          "Dataset polymorphic size/feature_dim mismatch");
+                 "Dataset polymorphic size/feature_dim mismatch");
 
     const ai::Batch batch = base_ref.get_batch({3, 0, 3, 1});
-    AI_CHECK_MSG(batch.inputs.rows() == 4 && batch.inputs.cols() == 3,
-          "get_batch inputs shape mismatch");
-    AI_CHECK_MSG(batch.targets.size() == 4, "get_batch targets length mismatch");
-    AI_CHECK_MSG(batch.inputs.row(0).isApprox(inputs.row(3), 0.0f) && batch.targets(0) == 40,
-          "get_batch row 0 mismatch");
-    AI_CHECK_MSG(batch.inputs.row(1).isApprox(inputs.row(0), 0.0f) && batch.targets(1) == 10,
-          "get_batch row 1 mismatch");
-    AI_CHECK_MSG(batch.inputs.row(2).isApprox(inputs.row(3), 0.0f) && batch.targets(2) == 40,
-          "get_batch repeated index row 2 mismatch");
-    AI_CHECK_MSG(batch.inputs.row(3).isApprox(inputs.row(1), 0.0f) && batch.targets(3) == 20,
-          "get_batch row 3 mismatch");
+    AI_CHECK_MSG(batch.inputs.shape() == ai::TensorShape({4, 3}),
+                 "get_batch inputs shape mismatch");
+    AI_CHECK_MSG(batch.targets.shape() == ai::TensorShape({4}),
+                 "get_batch targets shape mismatch");
+    const auto batch_mat = batch.inputs.flatten_last_dim();
+    const auto inputs_mat = inputs.flatten_last_dim();
+    AI_CHECK_MSG(batch_mat.row(0).isApprox(inputs_mat.row(3), 0.0f) && batch.targets.data()[0] == 40,
+                 "get_batch row 0 mismatch");
+    AI_CHECK_MSG(batch_mat.row(1).isApprox(inputs_mat.row(0), 0.0f) && batch.targets.data()[1] == 10,
+                 "get_batch row 1 mismatch");
+    AI_CHECK_MSG(batch_mat.row(2).isApprox(inputs_mat.row(3), 0.0f) && batch.targets.data()[2] == 40,
+                 "get_batch repeated index row 2 mismatch");
+    AI_CHECK_MSG(batch_mat.row(3).isApprox(inputs_mat.row(1), 0.0f) && batch.targets.data()[3] == 20,
+                 "get_batch row 3 mismatch");
 
-    // Non-owning std::span<const Eigen::Index> extraction (array, subspan, vector).
+    // Non-owning std::span<const Eigen::Index> extraction + get_batch_into pointer stability.
     const std::array<Eigen::Index, 3> span_backing = {2, 1, 0};
     const std::span<const Eigen::Index> full_span(span_backing);
-    const ai::Batch span_batch = base_ref.get_batch(full_span);
-    AI_CHECK_MSG(span_batch.inputs.rows() == 3 && span_batch.inputs.cols() == 3,
-          "span get_batch shape mismatch");
-    AI_CHECK_MSG(span_batch.inputs.row(0).isApprox(inputs.row(2), 0.0f) && span_batch.targets(0) == 30,
-          "span get_batch row 0 mismatch");
-    AI_CHECK_MSG(span_batch.inputs.row(2).isApprox(inputs.row(0), 0.0f) && span_batch.targets(2) == 10,
-          "span get_batch row 2 mismatch");
+    ai::Batch reused_batch;
+    base_ref.get_batch_into(full_span, reused_batch);
+    const float* const reused_inputs_ptr = reused_batch.inputs.data();
+    const std::int32_t* const reused_targets_ptr = reused_batch.targets.data();
+    AI_CHECK_MSG(reused_batch.inputs.shape() == ai::TensorShape({3, 3}),
+                 "span get_batch_into shape mismatch");
+    AI_CHECK_MSG(reused_batch.inputs.flatten_last_dim().row(0).isApprox(inputs_mat.row(2), 0.0f) &&
+                     reused_batch.targets.data()[0] == 30,
+                 "span get_batch_into row 0 mismatch");
+    AI_CHECK_MSG(reused_batch.inputs.flatten_last_dim().row(2).isApprox(inputs_mat.row(0), 0.0f) &&
+                     reused_batch.targets.data()[2] == 10,
+                 "span get_batch_into row 2 mismatch");
 
-    const ai::Batch subspan_batch = ds.get_batch(full_span.subspan(1, 2));
-    AI_CHECK_MSG(subspan_batch.inputs.rows() == 2 && subspan_batch.targets(0) == 20 &&
-              subspan_batch.targets(1) == 10,
-          "subspan get_batch mismatch");
+    // Same-shape second call must preserve allocation pointers without reallocation.
+    const std::array<Eigen::Index, 3> span_same_size = {0, 3, 1};
+    base_ref.get_batch_into(span_same_size, reused_batch);
+    AI_CHECK_MSG(reused_batch.inputs.data() == reused_inputs_ptr,
+                 "get_batch_into with same batch size must reuse input buffer without reallocation");
+    AI_CHECK_MSG(reused_batch.targets.data() == reused_targets_ptr,
+                 "get_batch_into with same batch size must reuse target buffer without reallocation");
+    AI_CHECK_MSG(reused_batch.inputs.flatten_last_dim().row(1).isApprox(inputs_mat.row(3), 0.0f) &&
+                     reused_batch.targets.data()[1] == 40,
+                 "same-size get_batch_into mismatch");
 
-    expect_throws<std::invalid_argument>(
-        [&]() { (void)base_ref.get_batch(std::span<const Eigen::Index>{}); },
+    base_ref.get_batch_into(full_span.subspan(1, 2), reused_batch);
+    AI_CHECK_MSG(reused_batch.inputs.shape() == ai::TensorShape({2, 3}) &&
+                     reused_batch.targets.data()[0] == 20 &&
+                     reused_batch.targets.data()[1] == 10,
+                 "subspan get_batch_into mismatch");
+
+    ai::test::expect_throws<std::invalid_argument>(
+        [&]() { static_cast<void>(base_ref.get_batch(std::span<const Eigen::Index>{})); },
         "get_batch with empty span must throw std::invalid_argument");
+
+    // 4D (N, C, H, W) TensorDataset check
+    {
+        ai::Tensor img_inputs(ai::TensorShape({5, 2, 3, 2}));
+        ai::IntTensor img_targets(ai::TensorShape({5}));
+        for (std::size_t n = 0; n < 5; ++n) {
+            img_targets.data()[n] = static_cast<std::int32_t>(n + 100);
+            for (std::size_t j = 0; j < 12; ++j) {
+                img_inputs.data()[n * 12 + j] = static_cast<float>(n * 100 + j);
+            }
+        }
+        ai::TensorDataset img_ds(img_inputs, img_targets);
+        AI_CHECK_MSG(img_ds.size() == 5, "4D TensorDataset size mismatch");
+        AI_CHECK_MSG(img_ds.sample_shape() == ai::TensorShape({2, 3, 2}),
+                     "4D TensorDataset sample_shape must be (C, H, W)");
+        AI_CHECK_MSG(img_ds.feature_dim() == 12, "4D TensorDataset feature_dim mismatch");
+
+        const ai::Batch img_batch = img_ds.get_batch({4, 1, 2});
+        AI_CHECK_MSG(img_batch.inputs.shape() == ai::TensorShape({3, 2, 3, 2}),
+                     "4D get_batch inputs shape mismatch");
+        AI_CHECK_MSG(img_batch.targets.shape() == ai::TensorShape({3}),
+                     "4D get_batch targets shape mismatch");
+        AI_CHECK_MSG(img_batch.targets.data()[0] == 104 &&
+                         img_batch.targets.data()[1] == 101 &&
+                         img_batch.targets.data()[2] == 102,
+                     "4D get_batch target values mismatch");
+        for (std::size_t j = 0; j < 12; ++j) {
+            AI_CHECK_MSG(ai::test::approx_equal(img_batch.inputs.data()[j], static_cast<float>(400 + j), 0.0f, 0.0f),
+                         "4D get_batch sample 0 data mismatch");
+            AI_CHECK_MSG(ai::test::approx_equal(img_batch.inputs.data()[12 + j], static_cast<float>(100 + j), 0.0f, 0.0f),
+                         "4D get_batch sample 1 data mismatch");
+            AI_CHECK_MSG(ai::test::approx_equal(img_batch.inputs.data()[24 + j], static_cast<float>(200 + j), 0.0f, 0.0f),
+                         "4D get_batch sample 2 data mismatch");
+        }
+    }
 
     // Move construction and move assignment
     ai::TensorDataset moved_ds = std::move(ds);
     AI_CHECK_MSG(moved_ds.size() == 4 && moved_ds.feature_dim() == 3,
-          "move-constructed TensorDataset size mismatch");
+                 "move-constructed TensorDataset size mismatch");
     AI_CHECK_MSG(ds.size() == 0 && ds.feature_dim() == 0,
-          "moved-from TensorDataset must be empty");
+                 "moved-from TensorDataset must be empty");
 
-    ai::TensorDataset assigned_ds(Eigen::MatrixXf::Ones(1, 1), Eigen::VectorXi::Zero(1));
+    ai::TensorDataset assigned_ds(
+        ai::Tensor(ai::TensorShape({1, 1}), 1.0f), ai::IntTensor(ai::TensorShape({1}), std::int32_t{0}));
     assigned_ds = std::move(moved_ds);
     AI_CHECK_MSG(assigned_ds.size() == 4 && assigned_ds.feature_dim() == 3,
-          "move-assigned TensorDataset size mismatch");
-    AI_CHECK_MSG(assigned_ds.targets() == targets,
-          "move-assigned TensorDataset targets mismatch");
+                 "move-assigned TensorDataset size mismatch");
+    for (std::size_t i = 0; i < targets.numel(); ++i) {
+        AI_CHECK_MSG(assigned_ds.targets().data()[i] == targets.data()[i],
+                     "move-assigned TensorDataset targets mismatch");
+    }
 
     // Error cases
-    expect_throws<std::invalid_argument>(
-        [&]() {
-            ai::TensorDataset bad(Eigen::MatrixXf(0, 3), Eigen::VectorXi(0));
+    ai::test::expect_throws<std::invalid_argument>(
+        []() {
+            ai::TensorDataset bad(ai::Tensor{}, ai::IntTensor{});
         },
-        "TensorDataset with 0 rows must throw std::invalid_argument");
-    expect_throws<std::invalid_argument>(
-        [&]() {
-            ai::TensorDataset bad(Eigen::MatrixXf(3, 0), Eigen::VectorXi::Zero(3));
+        "TensorDataset with empty tensors must throw std::invalid_argument");
+    ai::test::expect_throws<std::invalid_argument>(
+        []() {
+            ai::TensorDataset bad(
+                ai::Tensor(ai::TensorShape({3}), 1.0f),
+                ai::IntTensor(ai::TensorShape({3}), std::int32_t{0}));
         },
-        "TensorDataset with 0 cols must throw std::invalid_argument");
-    expect_throws<std::invalid_argument>(
-        [&]() {
-            ai::TensorDataset bad(Eigen::MatrixXf::Ones(3, 2), Eigen::VectorXi::Zero(2));
+        "TensorDataset with rank < 2 inputs must throw std::invalid_argument");
+    ai::test::expect_throws<std::invalid_argument>(
+        []() {
+            ai::TensorDataset bad(
+                ai::Tensor(ai::TensorShape({3, 2}), 1.0f),
+                ai::IntTensor(ai::TensorShape({2}), std::int32_t{0}));
         },
-        "TensorDataset with mismatched target length must throw std::invalid_argument");
+        "TensorDataset with mismatched target leading dim must throw std::invalid_argument");
 
-    expect_throws<std::invalid_argument>(
-        [&]() { (void)assigned_ds.get_batch({}); },
+    ai::test::expect_throws<std::invalid_argument>(
+        [&]() { static_cast<void>(assigned_ds.get_batch({})); },
         "get_batch with empty indices must throw std::invalid_argument");
-    expect_throws<std::out_of_range>(
-        [&]() { (void)assigned_ds.get_batch({0, -1}); },
+    ai::test::expect_throws<std::out_of_range>(
+        [&]() { static_cast<void>(assigned_ds.get_batch({0, -1})); },
         "get_batch with negative index must throw std::out_of_range");
-    expect_throws<std::out_of_range>(
-        [&]() { (void)assigned_ds.get_batch({1, 4}); },
+    ai::test::expect_throws<std::out_of_range>(
+        [&]() { static_cast<void>(assigned_ds.get_batch({1, 4})); },
         "get_batch with index == size() must throw std::out_of_range");
-    expect_throws<std::out_of_range>(
-        [&]() { (void)ds.get_batch({0}); },
+    ai::test::expect_throws<std::out_of_range>(
+        [&]() { static_cast<void>(ds.get_batch({0})); },
         "get_batch on moved-from TensorDataset must throw std::out_of_range");
 }
 
@@ -374,33 +429,43 @@ void test_dataloader_sequential_and_drop_last() {
         AI_CHECK_MSG(!loader.shuffle(), "shuffle getter mismatch");
         AI_CHECK_MSG(!loader.drop_last(), "drop_last getter mismatch");
 
+        ai::Batch reused;
         AI_CHECK_MSG(loader.has_next(), "has_next must be true at start of epoch");
-        const ai::Batch b0 = loader.next();
-        AI_CHECK_MSG(b0.inputs.rows() == 3 && b0.inputs.cols() == 2, "batch 0 shape mismatch");
-        AI_CHECK_MSG(b0.targets == (Eigen::VectorXi(3) << 0, 1, 2).finished(), "batch 0 targets mismatch");
+        loader.next(reused);
+        const float* const buf_in = reused.inputs.data();
+        const std::int32_t* const buf_tgt = reused.targets.data();
+        AI_CHECK_MSG(reused.inputs.shape() == ai::TensorShape({3, 2}), "batch 0 shape mismatch");
+        AI_CHECK_MSG(reused.targets.data()[0] == 0 && reused.targets.data()[1] == 1 &&
+                         reused.targets.data()[2] == 2,
+                     "batch 0 targets mismatch");
 
         AI_CHECK_MSG(loader.has_next(), "has_next must be true before batch 1");
-        const ai::Batch b1 = loader.next();
-        AI_CHECK_MSG(b1.inputs.rows() == 3 && b1.inputs.cols() == 2, "batch 1 shape mismatch");
-        AI_CHECK_MSG(b1.targets == (Eigen::VectorXi(3) << 3, 4, 5).finished(), "batch 1 targets mismatch");
+        loader.next(reused);
+        AI_CHECK_MSG(reused.inputs.data() == buf_in && reused.targets.data() == buf_tgt,
+                     "DataLoader::next(Batch&) must reuse allocated buffers on batch 1");
+        AI_CHECK_MSG(reused.inputs.shape() == ai::TensorShape({3, 2}), "batch 1 shape mismatch");
+        AI_CHECK_MSG(reused.targets.data()[0] == 3 && reused.targets.data()[1] == 4 &&
+                         reused.targets.data()[2] == 5,
+                     "batch 1 targets mismatch");
 
         AI_CHECK_MSG(loader.has_next(), "has_next must be true before trailing partial batch");
-        const ai::Batch b2 = loader.next();
-        AI_CHECK_MSG(b2.inputs.rows() == 1 && b2.inputs.cols() == 2, "partial batch 2 shape mismatch");
-        AI_CHECK_MSG(b2.targets == (Eigen::VectorXi(1) << 6).finished(), "partial batch 2 target mismatch");
-        AI_CHECK_MSG(approx_equal(b2.inputs(0, 0), 60.0f, 0.0f, 0.0f) &&
-                  approx_equal(b2.inputs(0, 1), 61.0f, 0.0f, 0.0f),
-              "partial batch 2 input values mismatch");
+        loader.next(reused);
+        AI_CHECK_MSG(reused.inputs.shape() == ai::TensorShape({1, 2}), "partial batch 2 shape mismatch");
+        AI_CHECK_MSG(reused.targets.shape() == ai::TensorShape({1}) && reused.targets.data()[0] == 6,
+                     "partial batch 2 target mismatch");
+        AI_CHECK_MSG(ai::test::approx_equal(reused.inputs.data()[0], 60.0f, 0.0f, 0.0f) &&
+                         ai::test::approx_equal(reused.inputs.data()[1], 61.0f, 0.0f, 0.0f),
+                     "partial batch 2 input values mismatch");
 
         AI_CHECK_MSG(!loader.has_next(), "has_next must be false at end of epoch");
-        expect_throws<std::out_of_range>(
-            [&]() { (void)loader.next(); },
+        ai::test::expect_throws<std::out_of_range>(
+            [&]() { static_cast<void>(loader.next()); },
             "next() at end of epoch must throw std::out_of_range");
 
         loader.reset();
         AI_CHECK_MSG(loader.has_next(), "has_next must be true after reset()");
-        AI_CHECK_MSG(collect_epoch_order(loader) == std::vector<int>({0, 1, 2, 3, 4, 5, 6}),
-              "sequential order after reset() must remain identical");
+        AI_CHECK_MSG(collect_epoch_order(loader) == std::vector<std::int32_t>({0, 1, 2, 3, 4, 5, 6}),
+                     "sequential order after reset() must remain identical");
     }
 
     // shuffle = false, drop_last = true (7 samples, batch_size = 3 -> sizes 3, 3)
@@ -408,10 +473,10 @@ void test_dataloader_sequential_and_drop_last() {
         ai::DataLoader loader(ds, 3, false, 42U, true);
         AI_CHECK_MSG(loader.num_batches() == 2, "num_batches with drop_last=true mismatch");
         AI_CHECK_MSG(loader.drop_last(), "drop_last true getter mismatch");
-        AI_CHECK_MSG(collect_epoch_order(loader) == std::vector<int>({0, 1, 2, 3, 4, 5}),
-              "drop_last=true must omit trailing partial batch");
-        expect_throws<std::out_of_range>(
-            [&]() { (void)loader.next(); },
+        AI_CHECK_MSG(collect_epoch_order(loader) == std::vector<std::int32_t>({0, 1, 2, 3, 4, 5}),
+                     "drop_last=true must omit trailing partial batch");
+        ai::test::expect_throws<std::out_of_range>(
+            [&]() { static_cast<void>(loader.next()); },
             "next() after full drop_last batches must throw std::out_of_range");
     }
 
@@ -421,51 +486,72 @@ void test_dataloader_sequential_and_drop_last() {
 
         ai::DataLoader drop_loader(small_ds, 5, false, 7U, true);
         AI_CHECK_MSG(drop_loader.num_batches() == 0,
-              "batch_size > N with drop_last=true must yield num_batches() == 0");
+                     "batch_size > N with drop_last=true must yield num_batches() == 0");
         AI_CHECK_MSG(!drop_loader.has_next(),
-              "batch_size > N with drop_last=true must have has_next() == false");
-        expect_throws<std::out_of_range>(
-            [&]() { (void)drop_loader.next(); },
+                     "batch_size > N with drop_last=true must have has_next() == false");
+        ai::test::expect_throws<std::out_of_range>(
+            [&]() { static_cast<void>(drop_loader.next()); },
             "next() with num_batches() == 0 must throw std::out_of_range");
 
         ai::DataLoader keep_loader(small_ds, 5, false, 7U, false);
         AI_CHECK_MSG(keep_loader.num_batches() == 1,
-              "batch_size > N with drop_last=false must yield num_batches() == 1");
+                     "batch_size > N with drop_last=false must yield num_batches() == 1");
         AI_CHECK_MSG(keep_loader.has_next(), "keep_loader must have 1 partial batch");
         const ai::Batch b = keep_loader.next();
-        AI_CHECK_MSG(b.inputs.rows() == 3 && b.targets.size() == 3,
-              "keep_loader partial batch size mismatch");
+        AI_CHECK_MSG(b.inputs.dim(0) == 3 && b.targets.numel() == 3,
+                     "keep_loader partial batch size mismatch");
         AI_CHECK_MSG(!keep_loader.has_next(), "keep_loader must be exhausted after 1 batch");
     }
+
     // Custom Dataset implementation passed to DataLoader (proving decoupling from TensorDataset)
     class ProceduralDataset final : public ai::Dataset {
     public:
-        ProceduralDataset(Eigen::Index n, Eigen::Index d) : n_(n), d_(d) {}
+        ProceduralDataset(Eigen::Index n, Eigen::Index d)
+            : n_(n),
+              sample_shape_({static_cast<std::size_t>(d)}) {}
+
         Eigen::Index size() const noexcept override { return n_; }
-        Eigen::Index feature_dim() const noexcept override { return d_; }
-        ai::Batch get_batch(std::span<const Eigen::Index> indices) const override {
-            ai::Batch batch;
-            batch.inputs.resize(static_cast<Eigen::Index>(indices.size()), d_);
-            batch.targets.resize(static_cast<Eigen::Index>(indices.size()));
-            for (std::size_t r = 0; r < indices.size(); ++r) {
-                const Eigen::Index idx = indices[r];
-                for (Eigen::Index c = 0; c < d_; ++c) {
-                    batch.inputs(static_cast<Eigen::Index>(r), c) = static_cast<float>(idx * 10 + c);
-                }
-                batch.targets(static_cast<Eigen::Index>(r)) = static_cast<int>(idx);
-            }
-            return batch;
+        Eigen::Index feature_dim() const noexcept override {
+            return static_cast<Eigen::Index>(sample_shape_[0]);
         }
+        ai::TensorShape sample_shape() const override { return sample_shape_; }
+
+        ai::Batch get_batch(std::span<const Eigen::Index> indices) const override {
+            ai::Batch out;
+            get_batch_into(indices, out);
+            return out;
+        }
+
+        void get_batch_into(std::span<const Eigen::Index> indices, ai::Batch& out) const override {
+            const std::size_t b = indices.size();
+            const std::size_t d = sample_shape_[0];
+            const ai::TensorShape target_in_shape({b, d});
+            const ai::TensorShape target_lbl_shape({b});
+            if (out.inputs.shape() != target_in_shape || !out.inputs.is_contiguous()) {
+                out.inputs = ai::Tensor(target_in_shape);
+            }
+            if (out.targets.shape() != target_lbl_shape || !out.targets.is_contiguous()) {
+                out.targets = ai::IntTensor(target_lbl_shape);
+            }
+            for (std::size_t r = 0; r < b; ++r) {
+                const Eigen::Index idx = indices[r];
+                for (std::size_t c = 0; c < d; ++c) {
+                    out.inputs.data()[r * d + c] = static_cast<float>(idx);
+                }
+                out.targets.data()[r] = static_cast<std::int32_t>(idx);
+            }
+        }
+
     private:
         Eigen::Index n_;
-        Eigen::Index d_;
+        ai::TensorShape sample_shape_;
     };
 
     ProceduralDataset custom_ds(5, 2);
     ai::DataLoader custom_loader(custom_ds, 2, false, 1U, false);
     AI_CHECK_MSG(custom_loader.num_batches() == 3, "DataLoader on custom Dataset num_batches mismatch");
-    AI_CHECK_MSG(collect_epoch_order(custom_loader) == std::vector<int>({0, 1, 2, 3, 4}),
-          "DataLoader on custom Dataset sequence mismatch");
+    AI_CHECK_MSG(collect_epoch_order(custom_loader) == std::vector<std::int32_t>({0, 1, 2, 3, 4}),
+                 "DataLoader on custom Dataset sequence mismatch");
 }
 
 void test_dataloader_shuffling_determinism_and_errors() {
@@ -479,71 +565,70 @@ void test_dataloader_shuffling_determinism_and_errors() {
     AI_CHECK_MSG(loader_a.shuffle(), "shuffle true getter mismatch");
     AI_CHECK_MSG(loader_a.num_batches() == 3, "shuffled num_batches mismatch");
 
-    std::vector<int> expected_all;
-    for (int i = 0; i < kSamples; ++i) {
+    std::vector<std::int32_t> expected_all;
+    for (std::int32_t i = 0; i < kSamples; ++i) {
         expected_all.push_back(i);
     }
 
-    const std::vector<int> ep0_a = collect_epoch_order(loader_a);
-    const std::vector<int> ep0_b = collect_epoch_order(loader_b);
-    const std::vector<int> ep0_diff = collect_epoch_order(loader_diff);
+    const std::vector<std::int32_t> ep0_a = collect_epoch_order(loader_a);
+    const std::vector<std::int32_t> ep0_b = collect_epoch_order(loader_b);
+    const std::vector<std::int32_t> ep0_diff = collect_epoch_order(loader_diff);
 
     AI_CHECK_MSG(ep0_a == ep0_b,
-          "DataLoaders with identical seed must produce identical shuffled epoch 0");
+                 "DataLoaders with identical seed must produce identical shuffled epoch 0");
     AI_CHECK_MSG(ep0_a != ep0_diff,
-          "DataLoaders with distinct seeds must produce distinct shuffled epochs");
+                 "DataLoaders with distinct seeds must produce distinct shuffled epochs");
     AI_CHECK_MSG(ep0_a != expected_all,
-          "shuffled epoch 0 should differ from unshuffled identity order");
+                 "shuffled epoch 0 should differ from unshuffled identity order");
 
-    std::vector<int> sorted_ep0 = ep0_a;
+    std::vector<std::int32_t> sorted_ep0 = ep0_a;
     std::sort(sorted_ep0.begin(), sorted_ep0.end());
     AI_CHECK_MSG(sorted_ep0 == expected_all,
-          "shuffled epoch 0 must visit every index [0, N-1] exactly once");
+                 "shuffled epoch 0 must visit every index [0, N-1] exactly once");
 
-    // Subsequent epochs via reset() must remain reproducible across same-seed loaders
-    // while differing across consecutive epochs on the same loader.
     loader_a.reset();
     loader_b.reset();
-    const std::vector<int> ep1_a = collect_epoch_order(loader_a);
-    const std::vector<int> ep1_b = collect_epoch_order(loader_b);
+    const std::vector<std::int32_t> ep1_a = collect_epoch_order(loader_a);
+    const std::vector<std::int32_t> ep1_b = collect_epoch_order(loader_b);
     AI_CHECK_MSG(ep1_a == ep1_b,
-          "DataLoaders with identical seed must remain identical in epoch 1");
+                 "DataLoaders with identical seed must remain identical in epoch 1");
     AI_CHECK_MSG(ep1_a != ep0_a,
-          "consecutive epochs after reset() must yield distinct deterministic permutations");
+                 "consecutive epochs after reset() must yield distinct deterministic permutations");
 
-    std::vector<int> sorted_ep1 = ep1_a;
+    std::vector<std::int32_t> sorted_ep1 = ep1_a;
     std::sort(sorted_ep1.begin(), sorted_ep1.end());
     AI_CHECK_MSG(sorted_ep1 == expected_all,
-          "shuffled epoch 1 must visit every index [0, N-1] exactly once");
+                 "shuffled epoch 1 must visit every index [0, N-1] exactly once");
 
     loader_a.reset();
-    const std::vector<int> ep2_a = collect_epoch_order(loader_a);
+    const std::vector<std::int32_t> ep2_a = collect_epoch_order(loader_a);
     AI_CHECK_MSG(ep2_a != ep1_a,
-          "epoch 2 after reset() must yield another distinct permutation");
+                 "epoch 2 after reset() must yield another distinct permutation");
 
     // Verify input rows strictly align with their shuffled target IDs
     loader_a.reset();
     while (loader_a.has_next()) {
         const ai::Batch b = loader_a.next();
-        for (Eigen::Index r = 0; r < b.inputs.rows(); ++r) {
-            const int id = b.targets(r);
-            AI_CHECK_MSG(approx_equal(b.inputs(r, 0), static_cast<float>(id * 10), 0.0f, 0.0f) &&
-                      approx_equal(b.inputs(r, 1), static_cast<float>(id * 10 + 1), 0.0f, 0.0f),
-                  "shuffled batch row features must stay paired with corresponding target");
+        const auto in_mat = b.inputs.flatten_last_dim();
+        for (Eigen::Index r = 0; r < in_mat.rows(); ++r) {
+            const std::int32_t id = b.targets.data()[static_cast<std::size_t>(r)];
+            AI_CHECK_MSG(ai::test::approx_equal(in_mat(r, 0), static_cast<float>(id * 10), 0.0f, 0.0f) &&
+                             ai::test::approx_equal(in_mat(r, 1), static_cast<float>(id * 10 + 1), 0.0f, 0.0f),
+                         "shuffled batch row features must stay paired with corresponding target");
         }
     }
 
     // Error cases
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { ai::DataLoader bad(ds, 0, false, 1U); },
         "DataLoader with batch_size == 0 must throw std::invalid_argument");
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { ai::DataLoader bad(ds, -4, true, 1U); },
         "DataLoader with negative batch_size must throw std::invalid_argument");
 
     ai::TensorDataset moved_source = make_sequential_id_dataset(2, 2);
     ai::TensorDataset moved_dest = std::move(moved_source);
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { ai::DataLoader bad(moved_source, 1, false, 1U); },
         "DataLoader on empty/moved-from Dataset must throw std::invalid_argument");
 }
@@ -576,47 +661,51 @@ void test_mnist_loader_valid_formats_and_options() {
         write_idx_images_file(img_path, 0x00000803u, kCount, kRows, kCols, img_bytes);
         write_idx_labels_file(lbl_path, 0x00000801u, kCount, lbl_bytes);
 
-        const Eigen::MatrixXf norm_imgs = ai::MNISTLoader::load_images(img_path, true);
-        AI_CHECK_MSG(norm_imgs.rows() == 4 && norm_imgs.cols() == 784,
-              "28x28 load_images shape mismatch");
-        AI_CHECK_MSG(approx_equal(norm_imgs(0, 0), 0.0f, 0.0f, 0.0f),
-              "normalized pixel 0 must equal 0.0f");
-        AI_CHECK_MSG(approx_equal(norm_imgs(0, 1), 1.0f, 1e-6f, 0.0f),
-              "normalized pixel 255 must equal 1.0f");
+        const ai::Tensor norm_imgs = ai::MNISTLoader::load_images(img_path, true);
+        AI_CHECK_MSG(norm_imgs.shape() == ai::TensorShape({4, 784}),
+                     "28x28 load_images shape mismatch");
+        const auto norm_mat = norm_imgs.flatten_last_dim();
+        AI_CHECK_MSG(ai::test::approx_equal(norm_mat(0, 0), 0.0f, 0.0f, 0.0f),
+                     "normalized pixel 0 must equal 0.0f");
+        AI_CHECK_MSG(ai::test::approx_equal(norm_mat(0, 1), 1.0f, 1e-6f, 0.0f),
+                     "normalized pixel 255 must equal 1.0f");
         for (std::uint32_t n = 0; n < kCount; ++n) {
             for (std::uint32_t j = 0; j < kDim; ++j) {
                 const float expected = static_cast<float>(img_bytes[n * kDim + j]) * (1.0f / 255.0f);
-                AI_CHECK_MSG(approx_equal(norm_imgs(static_cast<Eigen::Index>(n), static_cast<Eigen::Index>(j)),
-                                   expected, 1e-6f, 0.0f),
-                      "normalized 28x28 pixel value mismatch");
+                AI_CHECK_MSG(ai::test::approx_equal(
+                                 norm_mat(static_cast<Eigen::Index>(n), static_cast<Eigen::Index>(j)),
+                                 expected, 1e-6f, 0.0f),
+                             "normalized 28x28 pixel value mismatch");
             }
         }
 
-        const Eigen::MatrixXf raw_imgs = ai::MNISTLoader::load_images(img_path, false);
-        AI_CHECK_MSG(approx_equal(raw_imgs(0, 1), 255.0f, 0.0f, 0.0f),
-              "unnormalized pixel 255 must equal 255.0f");
+        const ai::Tensor raw_imgs = ai::MNISTLoader::load_images(img_path, false);
+        const auto raw_mat = raw_imgs.flatten_last_dim();
+        AI_CHECK_MSG(ai::test::approx_equal(raw_mat(0, 1), 255.0f, 0.0f, 0.0f),
+                     "unnormalized pixel 255 must equal 255.0f");
         for (std::uint32_t n = 0; n < kCount; ++n) {
             for (std::uint32_t j = 0; j < kDim; ++j) {
                 const float expected = static_cast<float>(img_bytes[n * kDim + j]);
-                AI_CHECK_MSG(approx_equal(raw_imgs(static_cast<Eigen::Index>(n), static_cast<Eigen::Index>(j)),
-                                   expected, 0.0f, 0.0f),
-                      "unnormalized 28x28 pixel value mismatch");
+                AI_CHECK_MSG(ai::test::approx_equal(
+                                 raw_mat(static_cast<Eigen::Index>(n), static_cast<Eigen::Index>(j)),
+                                 expected, 0.0f, 0.0f),
+                             "unnormalized 28x28 pixel value mismatch");
             }
         }
 
-        const Eigen::VectorXi labels = ai::MNISTLoader::load_labels(lbl_path);
-        AI_CHECK_MSG(labels.size() == 4 && labels(0) == 3 && labels(1) == 9 &&
-                  labels(2) == 0 && labels(3) == 7,
-              "load_labels values mismatch");
+        const ai::IntTensor labels = ai::MNISTLoader::load_labels(lbl_path);
+        AI_CHECK_MSG(labels.shape() == ai::TensorShape({4}) &&
+                         labels.data()[0] == 3 && labels.data()[1] == 9 &&
+                         labels.data()[2] == 0 && labels.data()[3] == 7,
+                     "load_labels values mismatch");
 
-        // Verify MNISTLoader::load preserves exact [0, 1] pixel values in TensorDataset storage and get_batch.
         const ai::TensorDataset norm_ds = ai::MNISTLoader::load(img_path, lbl_path, true);
-        AI_CHECK_MSG(norm_ds.inputs().isApprox(norm_imgs, 0.0f),
-              "MNISTLoader::load normalized TensorDataset inputs mismatch");
+        AI_CHECK_MSG(ai::test::tensors_approx_equal(norm_ds.inputs(), norm_imgs, 0.0f, 0.0f),
+                     "MNISTLoader::load normalized TensorDataset inputs mismatch");
         const ai::Batch norm_batch = norm_ds.get_batch({0, 3});
-        AI_CHECK_MSG(norm_batch.inputs.row(0).isApprox(norm_imgs.row(0), 0.0f) &&
-                  norm_batch.inputs.row(1).isApprox(norm_imgs.row(3), 0.0f),
-              "MNISTLoader::load get_batch normalized pixel preservation mismatch");
+        AI_CHECK_MSG(norm_batch.inputs.flatten_last_dim().row(0).isApprox(norm_mat.row(0), 0.0f) &&
+                         norm_batch.inputs.flatten_last_dim().row(1).isApprox(norm_mat.row(3), 0.0f),
+                     "MNISTLoader::load get_batch normalized pixel preservation mismatch");
     }
 
     // 2. Arbitrary 4x5 resolution, labels > 9 (0..255), max_samples, and composition with DataLoader
@@ -637,90 +726,88 @@ void test_mnist_loader_valid_formats_and_options() {
         write_idx_images_file(img_path, 0x00000803u, kCount, kRows, kCols, img_bytes);
         write_idx_labels_file(lbl_path, 0x00000801u, kCount, lbl_bytes);
 
-        // max_samples < count
         const ai::TensorDataset subset = ai::MNISTLoader::load(img_path, lbl_path, true, 3);
         AI_CHECK_MSG(subset.size() == 3 && subset.feature_dim() == 20,
-              "MNISTLoader::load with max_samples=3 shape mismatch");
-        AI_CHECK_MSG(subset.targets() == (Eigen::VectorXi(3) << 0, 10, 15).finished(),
-              "MNISTLoader::load with max_samples=3 labels mismatch");
+                     "MNISTLoader::load with max_samples=3 shape mismatch");
+        AI_CHECK_MSG(subset.targets().data()[0] == 0 &&
+                         subset.targets().data()[1] == 10 &&
+                         subset.targets().data()[2] == 15,
+                     "MNISTLoader::load with max_samples=3 labels mismatch");
 
-        // max_samples > count clamps to count; full uint8 range preserved
         const ai::TensorDataset full = ai::MNISTLoader::load(img_path, lbl_path, false, 100);
         AI_CHECK_MSG(full.size() == 6 && full.feature_dim() == 20,
-              "MNISTLoader::load with max_samples > count shape mismatch");
-        AI_CHECK_MSG(full.targets() == (Eigen::VectorXi(6) << 0, 10, 15, 25, 128, 255).finished(),
-              "MNISTLoader::load must preserve uint8 labels > 9 up to 255");
+                     "MNISTLoader::load with max_samples > count shape mismatch");
+        const std::vector<std::int32_t> expected_full = {0, 10, 15, 25, 128, 255};
+        for (std::size_t i = 0; i < expected_full.size(); ++i) {
+            AI_CHECK_MSG(full.targets().data()[i] == expected_full[i],
+                         "MNISTLoader::load must preserve uint8 labels > 9 up to 255");
+        }
 
-        // Direct composition with DataLoader
         ai::DataLoader loader(full, 4, false, 1U, false);
         AI_CHECK_MSG(loader.num_batches() == 2, "MNISTLoader -> DataLoader num_batches mismatch");
         const ai::Batch b0 = loader.next();
         const ai::Batch b1 = loader.next();
-        AI_CHECK_MSG(b0.inputs.rows() == 4 && b0.inputs.cols() == 20,
-              "MNISTLoader -> DataLoader batch 0 shape mismatch");
-        AI_CHECK_MSG(b1.inputs.rows() == 2 && b1.targets(0) == 128 && b1.targets(1) == 255,
-              "MNISTLoader -> DataLoader batch 1 labels mismatch");
+        AI_CHECK_MSG(b0.inputs.shape() == ai::TensorShape({4, 20}),
+                     "MNISTLoader -> DataLoader batch 0 shape mismatch");
+        AI_CHECK_MSG(b1.inputs.dim(0) == 2 &&
+                         b1.targets.data()[0] == 128 &&
+                         b1.targets.data()[1] == 255,
+                     "MNISTLoader -> DataLoader batch 1 labels mismatch");
     }
 }
 
 void test_mnist_loader_error_handling() {
     TempDirGuard tmp;
 
-    // Missing file paths and directory paths
-    expect_throws<std::runtime_error>(
-        [&]() { (void)ai::MNISTLoader::load_images(tmp.file("does_not_exist.idx3-ubyte")); },
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::MNISTLoader::load_images(tmp.file("does_not_exist.idx3-ubyte"))); },
         "load_images on missing file must throw std::runtime_error");
-    expect_throws<std::runtime_error>(
-        [&]() { (void)ai::MNISTLoader::load_labels(tmp.file("does_not_exist.idx1-ubyte")); },
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::MNISTLoader::load_labels(tmp.file("does_not_exist.idx1-ubyte"))); },
         "load_labels on missing file must throw std::runtime_error");
-    expect_throws<std::runtime_error>(
-        [&]() { (void)ai::MNISTLoader::load_images(tmp.file("")); },
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::MNISTLoader::load_images(tmp.file(""))); },
         "load_images on directory path must throw std::runtime_error");
 
-    // Valid pair for invalid max_samples and mismatch tests
     const auto valid_img = tmp.file("valid.idx3-ubyte");
     const auto valid_lbl = tmp.file("valid.idx1-ubyte");
     write_idx_images_file(valid_img, 0x00000803u, 3, 2, 2, std::vector<std::uint8_t>(12, 1u));
     write_idx_labels_file(valid_lbl, 0x00000801u, 3, {0u, 1u, 2u});
 
-    // Invalid max_samples <= 0 -> std::invalid_argument
     for (Eigen::Index bad_max : {Eigen::Index{0}, Eigen::Index{-5}}) {
-        expect_throws<std::invalid_argument>(
-            [&]() { (void)ai::MNISTLoader::load_images(valid_img, true, bad_max); },
+        ai::test::expect_throws<std::invalid_argument>(
+            [&]() { static_cast<void>(ai::MNISTLoader::load_images(valid_img, true, bad_max)); },
             "load_images with max_samples <= 0 must throw std::invalid_argument");
-        expect_throws<std::invalid_argument>(
-            [&]() { (void)ai::MNISTLoader::load_labels(valid_lbl, bad_max); },
+        ai::test::expect_throws<std::invalid_argument>(
+            [&]() { static_cast<void>(ai::MNISTLoader::load_labels(valid_lbl, bad_max)); },
             "load_labels with max_samples <= 0 must throw std::invalid_argument");
-        expect_throws<std::invalid_argument>(
-            [&]() { (void)ai::MNISTLoader::load(valid_img, valid_lbl, true, bad_max); },
+        ai::test::expect_throws<std::invalid_argument>(
+            [&]() { static_cast<void>(ai::MNISTLoader::load(valid_img, valid_lbl, true, bad_max)); },
             "load with max_samples <= 0 must throw std::invalid_argument");
     }
 
-    // Wrong magic numbers
     const auto bad_img_magic = tmp.file("bad_magic.idx3-ubyte");
     const auto bad_lbl_magic = tmp.file("bad_magic.idx1-ubyte");
     write_idx_images_file(bad_img_magic, 0x00000801u, 2, 2, 2, std::vector<std::uint8_t>(8, 0u));
     write_idx_labels_file(bad_lbl_magic, 0x00000803u, 2, {0u, 1u});
-    expect_throws<std::runtime_error>(
-        [&]() { (void)ai::MNISTLoader::load_images(bad_img_magic); },
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::MNISTLoader::load_images(bad_img_magic)); },
         "load_images with wrong magic must throw std::runtime_error");
-    expect_throws<std::runtime_error>(
-        [&]() { (void)ai::MNISTLoader::load_labels(bad_lbl_magic); },
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::MNISTLoader::load_labels(bad_lbl_magic)); },
         "load_labels with wrong magic must throw std::runtime_error");
 
-    // Truncated headers
     const auto trunc_img_hdr = tmp.file("trunc_hdr.idx3-ubyte");
     const auto trunc_lbl_hdr = tmp.file("trunc_hdr.idx1-ubyte");
     write_raw_bytes(trunc_img_hdr, {0x00u, 0x00u, 0x08u, 0x03u, 0x00u, 0x00u, 0x00u, 0x02u});
     write_raw_bytes(trunc_lbl_hdr, {0x00u, 0x00u, 0x08u, 0x01u, 0x00u});
-    expect_throws<std::runtime_error>(
-        [&]() { (void)ai::MNISTLoader::load_images(trunc_img_hdr); },
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::MNISTLoader::load_images(trunc_img_hdr)); },
         "load_images with truncated header must throw std::runtime_error");
-    expect_throws<std::runtime_error>(
-        [&]() { (void)ai::MNISTLoader::load_labels(trunc_lbl_hdr); },
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::MNISTLoader::load_labels(trunc_lbl_hdr)); },
         "load_labels with truncated header must throw std::runtime_error");
 
-    // Zero dimensions / count
     const auto zero_count_img = tmp.file("zero_count.idx3-ubyte");
     const auto zero_rows_img = tmp.file("zero_rows.idx3-ubyte");
     const auto zero_cols_img = tmp.file("zero_cols.idx3-ubyte");
@@ -729,69 +816,62 @@ void test_mnist_loader_error_handling() {
     write_idx_images_file(zero_rows_img, 0x00000803u, 2, 0, 2, {});
     write_idx_images_file(zero_cols_img, 0x00000803u, 2, 2, 0, {});
     write_idx_labels_file(zero_count_lbl, 0x00000801u, 0, {});
-    expect_throws<std::runtime_error>(
-        [&]() { (void)ai::MNISTLoader::load_images(zero_count_img); },
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::MNISTLoader::load_images(zero_count_img)); },
         "load_images with count == 0 must throw std::runtime_error");
-    expect_throws<std::runtime_error>(
-        [&]() { (void)ai::MNISTLoader::load_images(zero_rows_img); },
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::MNISTLoader::load_images(zero_rows_img)); },
         "load_images with rows == 0 must throw std::runtime_error");
-    expect_throws<std::runtime_error>(
-        [&]() { (void)ai::MNISTLoader::load_images(zero_cols_img); },
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::MNISTLoader::load_images(zero_cols_img)); },
         "load_images with cols == 0 must throw std::runtime_error");
-    expect_throws<std::runtime_error>(
-        [&]() { (void)ai::MNISTLoader::load_labels(zero_count_lbl); },
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::MNISTLoader::load_labels(zero_count_lbl)); },
         "load_labels with count == 0 must throw std::runtime_error");
 
-    // Truncated payload (even when max_samples = 1 < count)
     const auto trunc_img_payload = tmp.file("trunc_payload.idx3-ubyte");
     const auto trunc_lbl_payload = tmp.file("trunc_payload.idx1-ubyte");
     write_idx_images_file(trunc_img_payload, 0x00000803u, 3, 2, 2, std::vector<std::uint8_t>(11, 5u));
     write_idx_labels_file(trunc_lbl_payload, 0x00000801u, 3, {0u, 1u});
-    expect_throws<std::runtime_error>(
-        [&]() { (void)ai::MNISTLoader::load_images(trunc_img_payload, true, 1); },
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::MNISTLoader::load_images(trunc_img_payload, true, 1)); },
         "load_images with truncated payload must throw even when max_samples < count");
-    expect_throws<std::runtime_error>(
-        [&]() { (void)ai::MNISTLoader::load_labels(trunc_lbl_payload, 1); },
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::MNISTLoader::load_labels(trunc_lbl_payload, 1)); },
         "load_labels with truncated payload must throw even when max_samples < count");
 
-    // Trailing extra bytes (even when max_samples = 1 < count)
     const auto extra_img_bytes = tmp.file("extra_bytes.idx3-ubyte");
     const auto extra_lbl_bytes = tmp.file("extra_bytes.idx1-ubyte");
     write_idx_images_file(extra_img_bytes, 0x00000803u, 3, 2, 2, std::vector<std::uint8_t>(12, 5u), {0xAAu});
     write_idx_labels_file(extra_lbl_bytes, 0x00000801u, 3, {0u, 1u, 2u}, {0xBBu});
-    expect_throws<std::runtime_error>(
-        [&]() { (void)ai::MNISTLoader::load_images(extra_img_bytes, true, 1); },
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::MNISTLoader::load_images(extra_img_bytes, true, 1)); },
         "load_images with trailing extra bytes must throw even when max_samples < count");
-    expect_throws<std::runtime_error>(
-        [&]() { (void)ai::MNISTLoader::load_labels(extra_lbl_bytes, 1); },
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::MNISTLoader::load_labels(extra_lbl_bytes, 1)); },
         "load_labels with trailing extra bytes must throw even when max_samples < count");
 
-    // Count mismatch between images (4) and labels (3) in load(...)
     const auto four_imgs = tmp.file("four.idx3-ubyte");
     write_idx_images_file(four_imgs, 0x00000803u, 4, 2, 2, std::vector<std::uint8_t>(16, 2u));
-    expect_throws<std::runtime_error>(
-        [&]() { (void)ai::MNISTLoader::load(four_imgs, valid_lbl); },
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::MNISTLoader::load(four_imgs, valid_lbl)); },
         "MNISTLoader::load with N_images != N_labels must throw std::runtime_error");
-    expect_throws<std::runtime_error>(
-        [&]() { (void)ai::MNISTLoader::load(four_imgs, valid_lbl, true, 2); },
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::MNISTLoader::load(four_imgs, valid_lbl, true, 2)); },
         "MNISTLoader::load with N_images != N_labels must throw even with smaller max_samples");
 
-    // Allocation product overflow guard (AUD-020): total_payload_bytes > SIZE_MAX / sizeof(float).
-    // 2^30 * 2^16 * 2^16 = 2^62 bytes fits in uint64_t / size_t / streamsize on 64-bit,
-    // but 2^62 * sizeof(float) overflows SIZE_MAX (and on 32-bit exceeds SIZE_MAX directly).
     const auto overflow_img = tmp.file("overflow_alloc.idx3-ubyte");
     write_idx_images_file(overflow_img, 0x00000803u, 0x40000000u, 0x00010000u, 0x00010000u, {});
     bool threw_limit = false;
     try {
-        (void)ai::MNISTLoader::load_images(overflow_img);
+        static_cast<void>(ai::MNISTLoader::load_images(overflow_img));
     } catch (const std::runtime_error& ex) {
         const std::string msg(ex.what());
         threw_limit = (msg.find("exceed platform limits") != std::string::npos);
     }
     AI_CHECK_MSG(threw_limit,
-          "load_images with total_payload_bytes > SIZE_MAX / sizeof(float) must fail platform-limit check");
+                 "load_images with total_payload_bytes > SIZE_MAX / sizeof(float) must fail platform-limit check");
 
-    // Non-regular file rejection (AUD-020): character device on Windows / FIFO on POSIX.
     {
         std::filesystem::path non_regular;
         bool ready = false;
@@ -807,41 +887,42 @@ void test_mnist_loader_error_handling() {
         if (ready) {
             bool threw_non_regular = false;
             try {
-                (void)ai::MNISTLoader::load_images(non_regular);
+                static_cast<void>(ai::MNISTLoader::load_images(non_regular));
             } catch (const std::runtime_error& ex) {
                 const std::string msg(ex.what());
                 threw_non_regular = (msg.find("not a regular file") != std::string::npos);
             }
             AI_CHECK_MSG(threw_non_regular,
-                  "load_images on non-regular file must throw std::runtime_error mentioning not a regular file");
+                         "load_images on non-regular file must throw std::runtime_error mentioning not a regular file");
         }
     }
 }
 
 void test_end_to_end_dataloader_training_integration() {
-    // 18 samples across 3 well-separated clusters in R^4
-    constexpr Eigen::Index kSamples = 18;
-    constexpr Eigen::Index kFeatures = 4;
-    Eigen::MatrixXf x(kSamples, kFeatures);
-    Eigen::VectorXi y(kSamples);
+    constexpr std::size_t kSamples = 18;
+    constexpr std::size_t kFeatures = 4;
+    ai::Tensor x(ai::TensorShape({kSamples, kFeatures}));
+    ai::IntTensor y(ai::TensorShape({kSamples}));
 
-    const Eigen::MatrixXf centers =
-        (Eigen::MatrixXf(3, 4) <<  1.5f,  0.2f, -1.2f,  0.4f,
-                                  -1.3f,  1.4f,  0.3f, -0.5f,
-                                   0.1f, -1.4f,  1.5f,  0.8f).finished();
+    const std::array<std::array<float, 4>, 3> centers = {{
+        { 1.5f,  0.2f, -1.2f,  0.4f},
+        {-1.3f,  1.4f,  0.3f, -0.5f},
+        { 0.1f, -1.4f,  1.5f,  0.8f}}};
 
-    for (Eigen::Index i = 0; i < kSamples; ++i) {
-        const Eigen::Index cls = i % 3;
-        const float offset = 0.08f * static_cast<float>((i / 3) - 2);
-        x.row(i) = centers.row(cls).array() + offset;
-        y(i) = static_cast<int>(cls);
+    for (std::size_t i = 0; i < kSamples; ++i) {
+        const std::size_t cls = i % 3;
+        const float offset = 0.08f * (static_cast<float>(i / 3) - 2.0f);
+        for (std::size_t j = 0; j < kFeatures; ++j) {
+            x.data()[i * kFeatures + j] = centers[cls][j] + offset;
+        }
+        y.data()[i] = static_cast<std::int32_t>(cls);
     }
 
     ai::TensorDataset dataset(std::move(x), std::move(y));
     ai::DataLoader loader(dataset, 6, true, 2026U, false);
 
     ai::Sequential net;
-    net.add<ai::Linear>(kFeatures, 12, ai::InitStrategy::He, 7U, true);
+    net.add<ai::Linear>(static_cast<Eigen::Index>(kFeatures), 12, ai::InitStrategy::He, 7U, true);
     net.add<ai::ReLU>();
     net.add<ai::Linear>(12, 3, ai::InitStrategy::Xavier, 11U, true);
 
@@ -851,6 +932,7 @@ void test_end_to_end_dataloader_training_integration() {
     float first_epoch_loss = 0.0f;
     float last_epoch_loss = 0.0f;
     constexpr int kEpochs = 20;
+    ai::Batch batch;
 
     for (int epoch = 0; epoch < kEpochs; ++epoch) {
         if (epoch > 0) {
@@ -859,13 +941,13 @@ void test_end_to_end_dataloader_training_integration() {
         float epoch_loss_sum = 0.0f;
         Eigen::Index batches_seen = 0;
         while (loader.has_next()) {
-            const ai::Batch batch = loader.next();
+            loader.next(batch);
             opt.zero_grad();
-            const Eigen::MatrixXf logits = net.forward(batch.inputs);
+            const ai::Tensor logits = net.forward(batch.inputs);
             check_all_finite(logits, "training logits must remain finite");
             const float loss = ce.forward(logits, batch.targets);
             AI_CHECK_MSG(std::isfinite(loss), "training batch loss must remain finite");
-            (void)net.backward(ce.backward());
+            static_cast<void>(net.backward(ce.backward()));
             opt.step();
             epoch_loss_sum += loss;
             ++batches_seen;
@@ -879,7 +961,7 @@ void test_end_to_end_dataloader_training_integration() {
     }
 
     AI_CHECK_MSG(last_epoch_loss < first_epoch_loss * 0.2f,
-          "DataLoader + Sequential + AdamW end-to-end training must reduce loss substantially");
+                 "DataLoader + Sequential + AdamW end-to-end training must reduce loss substantially");
     for (const ai::Parameter* param : net.parameters()) {
         check_all_finite(param->data, "trained parameters must remain finite");
     }

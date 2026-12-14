@@ -1,4 +1,5 @@
 #include "ai/module.hpp"
+#include "grad_check.hpp"
 #include "test_utils.hpp"
 
 #include <cstdlib>
@@ -23,15 +24,13 @@ static_assert(!std::is_move_constructible_v<ai::Module>,
 static_assert(!std::is_move_assignable_v<ai::Module>,
               "ai::Module must not be move-assignable");
 
-template <typename ExceptionType, typename Fn>
-void expect_throws(Fn&& fn, const char* message) {
-    bool threw = false;
-    try {
-        fn();
-    } catch (const ExceptionType&) {
-        threw = true;
-    }
-    AI_CHECK_MSG(threw, message);
+ai::Tensor scale_tensor(const ai::Tensor& t, float factor) {
+    const ai::Tensor tc = t.contiguous();
+    ai::Tensor out(tc.shape());
+    const Eigen::Index n = static_cast<Eigen::Index>(tc.numel());
+    Eigen::Map<Eigen::ArrayXf>(out.data(), n) =
+        Eigen::Map<const Eigen::ArrayXf>(tc.data(), n) * factor;
+    return out;
 }
 
 class StatelessScaleModule final : public ai::Module {
@@ -45,12 +44,10 @@ public:
         }
     }
 
-    Eigen::MatrixXf forward(const Eigen::MatrixXf& input) override {
-        return input * scale_;
-    }
+    ai::Tensor forward(const ai::Tensor& input) override { return scale_tensor(input, scale_); }
 
-    Eigen::MatrixXf backward(const Eigen::MatrixXf& grad_output) override {
-        return grad_output * scale_;
+    ai::Tensor backward(const ai::Tensor& grad_output) override {
+        return scale_tensor(grad_output, scale_);
     }
 
 private:
@@ -60,29 +57,40 @@ private:
 
 class ParameterizedAffineModule final : public ai::Module {
 public:
-    explicit ParameterizedAffineModule(Eigen::Index features)
-        : weight_(Eigen::MatrixXf::Constant(1, features, 2.0f)),
-          bias_(Eigen::MatrixXf::Constant(1, features, 1.0f)) {}
+    explicit ParameterizedAffineModule(std::size_t features)
+        : weight_(ai::Tensor(ai::TensorShape({1, features}), 2.0f)),
+          bias_(ai::Tensor(ai::TensorShape({1, features}), 1.0f)) {}
 
-    Eigen::MatrixXf forward(const Eigen::MatrixXf& input) override {
-        last_input_ = input;
-        Eigen::MatrixXf output = input.array().rowwise() * weight_.data.row(0).array();
-        output.array().rowwise() += bias_.data.row(0).array();
-        return output;
+    ai::Tensor forward(const ai::Tensor& input) override {
+        last_input_.copy_from(input);
+        const auto x_mat = last_input_.flatten_last_dim();
+        ai::Tensor out(last_input_.shape());
+        auto out_mat = out.flatten_last_dim();
+        const Eigen::Index cols = static_cast<Eigen::Index>(weight_.shape()[1]);
+        const auto w_row = Eigen::Map<const Eigen::RowVectorXf>(weight_.data.data(), cols);
+        const auto b_row = Eigen::Map<const Eigen::RowVectorXf>(bias_.data.data(), cols);
+        out_mat = (x_mat.array().rowwise() * w_row.array()).matrix();
+        out_mat.rowwise() += b_row;
+        return out;
     }
 
-    Eigen::MatrixXf backward(const Eigen::MatrixXf& grad_output) override {
-        const Eigen::MatrixXf d_weight =
-            (grad_output.array() * last_input_.array()).colwise().sum().matrix();
-        const Eigen::MatrixXf d_bias = grad_output.colwise().sum();
-        weight_.accumulate_grad(d_weight);
-        bias_.accumulate_grad(d_bias);
-        return (grad_output.array().rowwise() * weight_.data.row(0).array()).matrix();
+    ai::Tensor backward(const ai::Tensor& grad_output) override {
+        const ai::Tensor dy_c = grad_output.contiguous();
+        const auto dy_mat = dy_c.flatten_last_dim();
+        const auto x_mat = last_input_.flatten_last_dim();
+        const Eigen::Index cols = static_cast<Eigen::Index>(weight_.shape()[1]);
+
+        weight_.accumulate_grad_noalias(
+            (dy_mat.array() * x_mat.array()).colwise().sum().matrix());
+        bias_.accumulate_grad_noalias(dy_mat.colwise().sum());
+
+        ai::Tensor dx(dy_c.shape());
+        const auto w_row = Eigen::Map<const Eigen::RowVectorXf>(weight_.data.data(), cols);
+        dx.flatten_last_dim() = (dy_mat.array().rowwise() * w_row.array()).matrix();
+        return dx;
     }
 
-    std::vector<ai::Parameter*> parameters() override {
-        return {&weight_, &bias_};
-    }
+    std::vector<ai::Parameter*> parameters() override { return {&weight_, &bias_}; }
 
     const ai::Parameter& weight() const noexcept { return weight_; }
     const ai::Parameter& bias() const noexcept { return bias_; }
@@ -90,35 +98,28 @@ public:
 private:
     ai::Parameter weight_;
     ai::Parameter bias_;
-    Eigen::MatrixXf last_input_;
+    ai::Tensor last_input_;
 };
 
 class TrainingModeModule final : public ai::Module {
 public:
-    Eigen::MatrixXf forward(const Eigen::MatrixXf& input) override {
-        return is_training() ? (input * 2.0f) : input;
+    ai::Tensor forward(const ai::Tensor& input) override {
+        return is_training() ? scale_tensor(input, 2.0f) : input.clone();
     }
 
-    Eigen::MatrixXf backward(const Eigen::MatrixXf& grad_output) override {
-        return is_training() ? (grad_output * 2.0f) : grad_output;
+    ai::Tensor backward(const ai::Tensor& grad_output) override {
+        return is_training() ? scale_tensor(grad_output, 2.0f) : grad_output.clone();
     }
 };
 
 class BrokenNullParamModule final : public ai::Module {
 public:
-    BrokenNullParamModule() : valid_param_(1, 2) {}
+    BrokenNullParamModule() : valid_param_(ai::TensorShape({1, 2})) {}
 
-    Eigen::MatrixXf forward(const Eigen::MatrixXf& input) override {
-        return input;
-    }
+    ai::Tensor forward(const ai::Tensor& input) override { return input.clone(); }
+    ai::Tensor backward(const ai::Tensor& grad_output) override { return grad_output.clone(); }
 
-    Eigen::MatrixXf backward(const Eigen::MatrixXf& grad_output) override {
-        return grad_output;
-    }
-
-    std::vector<ai::Parameter*> parameters() override {
-        return {&valid_param_, nullptr};
-    }
+    std::vector<ai::Parameter*> parameters() override { return {&valid_param_, nullptr}; }
 
 private:
     ai::Parameter valid_param_;
@@ -131,19 +132,19 @@ void test_polymorphic_destruction_and_stateless_defaults() {
             std::make_unique<StatelessScaleModule>(3.0f, &destroyed);
 
         AI_CHECK_MSG(mod->parameters().empty(),
-              "default parameters() should return an empty vector");
+                     "default parameters() should return an empty vector");
         mod->zero_grad();
 
-        Eigen::MatrixXf x(2, 3);
-        x << 1.0f, -2.0f, 0.5f,
-             3.0f,  0.0f, -1.0f;
+        const ai::Tensor x(ai::TensorShape({2, 3}),
+                           std::vector<float>{1.0f, -2.0f, 0.5f, 3.0f, 0.0f, -1.0f});
+        const ai::Tensor y = mod->forward(x);
+        AI_CHECK_MSG(ai::test::tensors_approx_equal(y, scale_tensor(x, 3.0f), 1e-6f, 0.0f),
+                     "polymorphic forward mismatch");
 
-        const Eigen::MatrixXf y = mod->forward(x);
-        AI_CHECK_MSG(y.isApprox(x * 3.0f, 1e-6f), "polymorphic forward mismatch");
-
-        const Eigen::MatrixXf dy = Eigen::MatrixXf::Ones(2, 3);
-        const Eigen::MatrixXf dx = mod->backward(dy);
-        AI_CHECK_MSG(dx.isApprox(dy * 3.0f, 1e-6f), "polymorphic backward mismatch");
+        const ai::Tensor dy(ai::TensorShape({2, 3}), 1.0f);
+        const ai::Tensor dx = mod->backward(dy);
+        AI_CHECK_MSG(ai::test::tensors_approx_equal(dx, scale_tensor(dy, 3.0f), 1e-6f, 0.0f),
+                     "polymorphic backward mismatch");
         AI_CHECK_MSG(!destroyed, "module must not be destroyed before unique_ptr reset");
     }
     AI_CHECK_MSG(destroyed, "virtual destructor must run when deleting via unique_ptr<Module>");
@@ -159,69 +160,61 @@ void test_parameterized_forward_backward_and_zero_grad() {
     AI_CHECK_MSG(params[0] == &raw_affine->weight(), "first parameter pointer mismatch");
     AI_CHECK_MSG(params[1] == &raw_affine->bias(), "second parameter pointer mismatch");
 
-    Eigen::MatrixXf x(2, 2);
-    x << 1.0f, 2.0f,
-         3.0f, 4.0f;
+    // Verify 3D N-D Tensor input (2, 1, 2) through polymorphic Module
+    const ai::Tensor x(ai::TensorShape({2, 1, 2}), std::vector<float>{1.0f, 2.0f, 3.0f, 4.0f});
+    const ai::Tensor y = mod->forward(x);
+    const ai::Tensor expected_y(ai::TensorShape({2, 1, 2}),
+                                std::vector<float>{3.0f, 5.0f, 7.0f, 9.0f});
+    AI_CHECK_MSG(ai::test::tensors_approx_equal(y, expected_y, 1e-6f, 0.0f),
+                 "batched 3D affine forward mismatch");
 
-    const Eigen::MatrixXf y = mod->forward(x);
-    Eigen::MatrixXf expected_y(2, 2);
-    expected_y << 3.0f, 5.0f,
-                  7.0f, 9.0f;
-    AI_CHECK_MSG(y.isApprox(expected_y, 1e-6f), "batched affine forward mismatch");
+    const ai::Tensor dy(ai::TensorShape({2, 1, 2}), std::vector<float>{1.0f, -1.0f, 0.5f, 2.0f});
+    const ai::Tensor dx = mod->backward(dy);
+    AI_CHECK_MSG(ai::test::tensors_approx_equal(dx, scale_tensor(dy, 2.0f), 1e-6f, 0.0f),
+                 "batched 3D affine backward dx mismatch");
 
-    Eigen::MatrixXf dy(2, 2);
-    dy << 1.0f, -1.0f,
-          0.5f,  2.0f;
-
-    const Eigen::MatrixXf dx = mod->backward(dy);
-    const Eigen::MatrixXf expected_dx = dy * 2.0f;
-    AI_CHECK_MSG(dx.isApprox(expected_dx, 1e-6f), "batched affine backward dx mismatch");
-
-    Eigen::MatrixXf expected_dw(1, 2);
-    expected_dw << 2.5f, 6.0f;
-    Eigen::MatrixXf expected_db(1, 2);
-    expected_db << 1.5f, 1.0f;
-    AI_CHECK_MSG(raw_affine->weight().grad.isApprox(expected_dw, 1e-6f),
-          "weight grad accumulation mismatch");
-    AI_CHECK_MSG(raw_affine->bias().grad.isApprox(expected_db, 1e-6f),
-          "bias grad accumulation mismatch");
+    const ai::Tensor expected_dw(ai::TensorShape({1, 2}), std::vector<float>{2.5f, 6.0f});
+    const ai::Tensor expected_db(ai::TensorShape({1, 2}), std::vector<float>{1.5f, 1.0f});
+    AI_CHECK_MSG(ai::test::tensors_approx_equal(raw_affine->weight().grad, expected_dw, 1e-6f, 0.0f),
+                 "weight grad accumulation mismatch");
+    AI_CHECK_MSG(ai::test::tensors_approx_equal(raw_affine->bias().grad, expected_db, 1e-6f, 0.0f),
+                 "bias grad accumulation mismatch");
 
     mod->zero_grad();
-    AI_CHECK_MSG(raw_affine->weight().grad.isZero(0.0f),
-          "Module::zero_grad() must clear weight grad");
-    AI_CHECK_MSG(raw_affine->bias().grad.isZero(0.0f),
-          "Module::zero_grad() must clear bias grad");
+    for (std::size_t i = 0; i < raw_affine->weight().numel(); ++i) {
+        AI_CHECK_MSG(raw_affine->weight().grad.data()[i] == 0.0f,
+                     "Module::zero_grad() must clear weight grad");
+        AI_CHECK_MSG(raw_affine->bias().grad.data()[i] == 0.0f,
+                     "Module::zero_grad() must clear bias grad");
+    }
 }
 
 void test_training_mode_switching() {
     std::unique_ptr<ai::Module> mod = std::make_unique<TrainingModeModule>();
     AI_CHECK_MSG(mod->is_training(), "Module must default to training mode (true)");
 
-    Eigen::MatrixXf x(2, 2);
-    x << 1.0f, -2.0f,
-         3.0f,  4.0f;
-
-    AI_CHECK_MSG(mod->forward(x).isApprox(x * 2.0f, 1e-6f),
-          "training mode forward mismatch");
-    AI_CHECK_MSG(mod->backward(x).isApprox(x * 2.0f, 1e-6f),
-          "training mode backward mismatch");
+    const ai::Tensor x(ai::TensorShape({2, 2}), std::vector<float>{1.0f, -2.0f, 3.0f, 4.0f});
+    AI_CHECK_MSG(ai::test::tensors_approx_equal(mod->forward(x), scale_tensor(x, 2.0f), 1e-6f, 0.0f),
+                 "training mode forward mismatch");
+    AI_CHECK_MSG(ai::test::tensors_approx_equal(mod->backward(x), scale_tensor(x, 2.0f), 1e-6f, 0.0f),
+                 "training mode backward mismatch");
 
     mod->set_training(false);
     AI_CHECK_MSG(!mod->is_training(), "set_training(false) must disable training mode");
-    AI_CHECK_MSG(mod->forward(x).isApprox(x, 1e-6f),
-          "eval mode forward mismatch");
-    AI_CHECK_MSG(mod->backward(x).isApprox(x, 1e-6f),
-          "eval mode backward mismatch");
+    AI_CHECK_MSG(ai::test::tensors_approx_equal(mod->forward(x), x, 1e-6f, 0.0f),
+                 "eval mode forward mismatch");
+    AI_CHECK_MSG(ai::test::tensors_approx_equal(mod->backward(x), x, 1e-6f, 0.0f),
+                 "eval mode backward mismatch");
 
     mod->set_training(true);
     AI_CHECK_MSG(mod->is_training(), "set_training(true) must re-enable training mode");
-    AI_CHECK_MSG(mod->forward(x).isApprox(x * 2.0f, 1e-6f),
-          "re-enabled training mode forward mismatch");
+    AI_CHECK_MSG(ai::test::tensors_approx_equal(mod->forward(x), scale_tensor(x, 2.0f), 1e-6f, 0.0f),
+                 "re-enabled training mode forward mismatch");
 }
 
 void test_null_parameter_pointer_error() {
     std::unique_ptr<ai::Module> broken = std::make_unique<BrokenNullParamModule>();
-    expect_throws<std::logic_error>(
+    ai::test::expect_throws<std::logic_error>(
         [&]() { broken->zero_grad(); },
         "zero_grad() must throw std::logic_error when parameters() contains nullptr");
 }
@@ -270,6 +263,23 @@ void test_no_grad_guard_nesting_exceptions_and_threads() {
     AI_CHECK_MSG(ai::is_grad_enabled(), "grad must be restored across exception unwinding");
 }
 
+void test_collect_unique_parameters_deduplication_and_null_error() {
+    ai::Parameter p1(ai::TensorShape({2, 2}));
+    ai::Parameter p2(ai::TensorShape({1, 3}));
+    ai::Parameter p3(ai::TensorShape({3, 1}));
+
+    std::vector<ai::Parameter*> raw = {&p2, &p1, &p2, &p3, &p1};
+    const std::vector<ai::Parameter*> unique = ai::collect_unique_parameters(raw);
+    AI_CHECK_MSG(unique.size() == 3, "collect_unique_parameters must deduplicate");
+    AI_CHECK_MSG(unique[0] == &p2 && unique[1] == &p1 && unique[2] == &p3,
+                 "collect_unique_parameters must preserve first-appearance order");
+
+    const std::vector<ai::Parameter*> with_null = {&p1, nullptr, &p2};
+    ai::test::expect_throws<std::logic_error>(
+        [&]() { static_cast<void>(ai::collect_unique_parameters(with_null)); },
+        "collect_unique_parameters must throw std::logic_error on nullptr");
+}
+
 }  // namespace
 
 int main() {
@@ -278,6 +288,7 @@ int main() {
     test_training_mode_switching();
     test_null_parameter_pointer_error();
     test_no_grad_guard_nesting_exceptions_and_threads();
+    test_collect_unique_parameters_deduplication_and_null_error();
 
     std::cout << "Module tests passed.\n";
     return 0;

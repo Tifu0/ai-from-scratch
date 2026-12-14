@@ -63,9 +63,9 @@ Namespace: `ai::mlp`
   - Parses CLI arguments, prints usage on `show_help`, loads IDX train and test datasets via `ai::MNISTLoader::load`, checks feature-dimension agreement, infers `num_classes = train_dataset.targets().maxCoeff() + 1` strictly from `train_dataset` when `CLIConfig::num_classes` is omitted (never peeking at `test_dataset` labels), validates before building the model or starting Epoch 1 that every label in both `train_dataset` and `test_dataset` falls in `[0, num_classes - 1]`, builds the MLP and optimizer, runs `train_mlp` printing epoch metrics, prints the final test summary, and reports any exceptions to `std::cerr` with exit code `1`.
 
 ## 3. Tensor / Matrix Shapes & Memory Layout
-- Input mini-batches have shape `(B, input_dim)` in `Eigen::MatrixXf`, where `input_dim == train_dataset.feature_dim()` (for 28x28 IDX images, `784`).
+- Input mini-batches have shape `(B, input_dim)` in Row-Major `ai::Tensor`, where `input_dim == train_dataset.feature_dim()` (for 28x28 IDX images, `784`).
 - Hidden layers transform `(B, D_prev)` to `(B, h)` sequentially; the final `Linear` layer outputs raw logits of shape `(B, num_classes)`.
-- Targets are `Eigen::VectorXi` of length `B` with class indices in `[0, num_classes - 1]`.
+- Targets are 1D `ai::IntTensor` of shape `(B)` with `std::int32_t` class indices in `[0, num_classes - 1]`.
 - `build_optimizer` holds non-owning `ai::Parameter*` pointers owned by the `ai::Sequential` instance; the `ai::Sequential` instance must outlive both the `ai::Optimizer` and any `train_mlp` call.
 
 ## 4. Mathematical Formulation & Numerical Invariants

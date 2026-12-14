@@ -8,7 +8,7 @@
 ## 1. Overview & Scope
 `ai_core` provides batched, parameterless element-wise activation modules inheriting from `ai::Module`: the base set (`ReLU`, `Sigmoid`, `Tanh`, `Identity`) and the extended set (`LeakyReLU`, `ELU`, `SiLU`, `GELU`). Together they provide uniform differentiable primitives for MLPs, CNNs, and Transformer blocks inside sequential containers or dynamic activation selectors.
 
-- **In scope (`core/`):** Batched vectorized `forward` and `backward` passes over 2D `Eigen::MatrixXf` inputs for `ReLU`, `Sigmoid`, `Tanh`, `Identity`, `LeakyReLU`, `ELU`, `SiLU`, and `GELU`; hyperparameter validation and inspection getters where applicable (`LeakyReLU`, `ELU`, `GELU`); internal state caching for backpropagation; dynamic `(B, D)` shape flexibility across consecutive `forward()` calls; and input/state validation.
+- **In scope (`core/`):** Batched vectorized `forward` and `backward` passes over Row-Major `ai::Tensor` inputs of any rank `>= 1` (covering 2D `(B, D)`, 3D `(B, T, D)`, 4D `(B, C, H, W)`), preserving logical shape across output and gradient tensors; hyperparameter validation and inspection getters; buffer-reusing internal state caching; and input/state validation.
 - **Out of scope:** Trainable parameters (`parameters()` remains empty via `ai::Module`), output probability/loss activations (`Softmax`, `LogSoftmax`), learnable activations (`PReLU` with trainable slope), and optimizer logic.
 
 ## 2. Public API & Contracts
@@ -24,21 +24,18 @@ Namespace: `ai` | Types: `enum class GeluApproximation`, `class ReLU`, `class Si
   - `enum class GeluApproximation { Exact, Tanh }`: selects between the exact `erf`-based formulation and the `tanh` approximation (explicitly typed enum chosen over a raw boolean flag for call-site clarity, consistent with `InitStrategy`).
   - `GELU(GeluApproximation approximation = GeluApproximation::Exact)`: validates the enum value (`Exact` or `Tanh`); exposes `approximation() const noexcept -> GeluApproximation`.
 - **Overridden `Module` interface (common to all eight classes):**
-  - `forward(const Eigen::MatrixXf& input) -> Eigen::MatrixXf`: validates that `input` has `rows() >= 1` and `cols() >= 1`, updates internal cached state for backpropagation, and returns the element-wise transformed matrix of identical shape `(B, D)`.
-  - `backward(const Eigen::MatrixXf& grad_output) -> Eigen::MatrixXf`: validates that a prior `forward()` call has cached state and that `grad_output` matches the shape `(B, D)` of the most recent `forward()` call, then returns the input gradient `dX` of shape `(B, D)`.
+  - `forward(const Tensor& input) -> Tensor`: validates `!input.empty()` (rank `>= 1` with positive dimensions), updates internal cached state via buffer-reusing `copy_from` / `resize_in_place` when `is_grad_enabled()` is true (leaving caches untouched under `NoGradGuard`), and returns the element-wise transformed `Tensor` preserving `input.shape()`.
+  - `backward(const Tensor& grad_output) -> Tensor`: validates that a prior `forward()` call cached state and that `grad_output.shape()` matches the cached logical shape, then returns the input gradient `dX` preserving that shape.
 - **Per-class caching behavior:**
-  - `ReLU`, `LeakyReLU`, `GELU`: cache the forward input `X` of shape `(B, D)`.
-  - `Sigmoid`, `Tanh`, `ELU`: cache the forward output `Y` of shape `(B, D)`.
-  - `SiLU`: caches the forward input `X` and intermediate `sigmoid(X)` of shape `(B, D)` to avoid recomputing exponentials in `backward`.
-  - `Identity`: stores only the cached row and column counts (`0, 0` prior to the first `forward()`), avoiding redundant matrix allocation.
+  - `ReLU`, `LeakyReLU`, `GELU`: cache the forward input `X` in a contiguous `Tensor`.
+  - `Sigmoid`, `Tanh`, `ELU`: cache the forward output `Y` in a contiguous `Tensor`.
+  - `SiLU`: caches the forward input `X` and intermediate `sigmoid(X)` as contiguous `Tensor` buffers.
+  - `Identity`: caches only `cached_shape_` (`TensorShape`), avoiding redundant tensor buffer allocation, and returns `input.clone()` so mutating the output never aliases caller input.
 
 ## 3. Tensor / Matrix Shapes & Memory Layout
-- All runtime tensors use `Eigen::MatrixXf` (32-bit float, column-major default).
-- **Input (`X`):** `(B, D)` where `B >= 1` is the mini-batch size and `D >= 1` is the feature dimension.
-- **Output (`Y`):** `(B, D)` matching the exact input dimensions.
-- **Upstream gradient (`grad_output` / `dY`):** `(B, D)` matching the most recent `forward()` dimensions.
-- **Input gradient (`dX`):** `(B, D)` returned by `backward()`.
-- **Dynamic shape adaptation:** Consecutive `forward()` calls may change `B`, `D`, or both freely (provided `B >= 1` and `D >= 1`); each `forward()` overwrites the cached state to match the new `(B, D)`.
+- All runtime tensors use Row-Major `ai::Tensor` (32-bit float, ranks `1..8`), mapped O(1) via `Eigen::Map` over contiguous elements (or materializing `.contiguous()` for non-contiguous views).
+- **Input (`X`) / Output (`Y`) / Gradients (`dY`, `dX`):** Any non-empty shape `(d_0, ..., d_{k-1})` with `k >= 1` and all dimensions `>= 1`; output and gradient shapes always equal input shape identically.
+- **Dynamic shape adaptation:** Consecutive `forward()` calls may change rank or dimensions freely (provided `!empty()`); each `forward()` reuses existing cache buffer capacity when the element count does not exceed capacity.
 
 ## 4. Mathematical Formulation & Numerical Invariants
 All operations are fully vectorized over `(B, D)` matrices using Eigen array expressions, with zero per-sample loops.
@@ -83,9 +80,9 @@ All operations are fully vectorized over `(B, D)` matrices using Eigen array exp
   - `LeakyReLU`: throws `std::invalid_argument` if `negative_slope < 0.0f` or `!std::isfinite(negative_slope)` (`NaN`, `+Inf`, `-Inf`).
   - `ELU`: throws `std::invalid_argument` if `alpha <= 0.0f` or `!std::isfinite(alpha)` (`0.0f`, negative, `NaN`, `+Inf`, `-Inf`).
   - `GELU`: throws `std::invalid_argument` if `approximation` is not `GeluApproximation::Exact` or `GeluApproximation::Tanh`.
-- **Invalid dimensions in `forward()`:** Throws `std::invalid_argument` if `input.rows() == 0` or `input.cols() == 0`. On failure, previously cached state is left unmodified (or remains uninitialized if no prior `forward()` succeeded).
+- **Invalid dimensions in `forward()`:** Throws `std::invalid_argument` if `input.empty()` (rank 0 or any dimension equals `0`). On failure, previously cached state is left unmodified (or remains uninitialized if no prior `forward()` succeeded).
 - **`backward()` before `forward()`:** Throws `std::logic_error` if called before any successful `forward()` call.
-- **Shape mismatch in `backward()`:** Throws `std::invalid_argument` if `grad_output.rows()` or `grad_output.cols()` does not match the `(B, D)` shape of the most recent successful `forward()` call (including empty `grad_output` with zero rows or zero columns).
+- **Shape mismatch in `backward()`:** Throws `std::invalid_argument` if `grad_output.shape()` does not match the logical `TensorShape` of the most recent successful `forward()` call (including empty tensors).
 - **Non-differentiable point at `0` (`ReLU`, `LeakyReLU`, and `ELU` for $\alpha \neq 1$):** Analytic derivative uses strict `x > 0` (`0` for `ReLU`, `negative_slope` for `LeakyReLU`, and `alpha` for `ELU` at `x == 0`); finite-difference gradient checks avoid `x == 0` within the perturbation radius when a slope discontinuity exists (`ReLU`, `LeakyReLU`, and `ELU` with $\alpha \neq 1$).
 
 ## 6. Verification Plan (Spec-TDD)
@@ -93,7 +90,7 @@ All operations are fully vectorized over `(B, D)` matrices using Eigen array exp
   - Compile-time `static_assert` checks confirming `ai::Module` inheritance and deleted copy/move semantics for all eight classes, plus empty `parameters()` and safe `zero_grad()` via `std::unique_ptr<ai::Module>`.
   - Constructor validation and getter checks for `LeakyReLU`, `ELU`, and `GELU` (defaults, valid custom values, and invalid/non-finite arguments throwing `std::invalid_argument`).
   - Exact analytical forward and backward value checks for single-sample (`B = 1`) and multi-sample (`B > 1`) batches across all eight activations (including both `GELU` modes).
-  - Dynamic shape adaptation checks varying both `B` and `D` across consecutive `forward()` / `backward()` calls.
+  - Dynamic shape and rank adaptation checks varying dimensions and rank (`2D`, `3D`, `4D`) across consecutive `forward()` / `backward()` calls (including non-contiguous inputs).
   - Extreme-value numerical stability checks (`-1000.0f` and `+1000.0f`) for `Sigmoid`, `ELU`, `SiLU`, and both `GELU` modes verifying finite outputs and finite gradients without `NaN` or `Inf`, `ELU::forward` near `0^-` (e.g., `-1e-8f`) verified against `double` `std::expm1`, `GELU(Tanh)::backward` at `±1e20f` and `±1e30f` verifying finite `0`/`1` gradients without `0 * Inf` `NaN`, and explicit `NaN` / `±Inf` propagation checks.
   - Error-path checks for empty `forward()` inputs (`0 x D`, `B x 0`, `0 x 0`), `backward()` before `forward()` (`std::logic_error`), and `backward()` shape mismatches (`std::invalid_argument`).
 - **Finite-difference gradient checks:**

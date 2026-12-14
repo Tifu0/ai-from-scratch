@@ -1,4 +1,4 @@
-# Feature: Sequential Container
+# Feature: Structural Module Containers (`ModuleList`, `Sequential`, `Residual`)
 
 - **Status:** `Implemented`
 - **Target Header:** `core/include/ai/sequential.hpp`
@@ -6,72 +6,61 @@
 - **Target Tests:** `tests/test_sequential.cpp`
 
 ## 1. Overview & Scope
-`ai::Sequential` is a composite `ai::Module` container in `ai_core` that owns an ordered sequence of child modules and executes them as a single feed-forward pipeline. It composes layers, activations, normalization modules, and nested `Sequential` blocks into a unified `Module` interface for batched forward propagation, reverse-order backpropagation, parameter aggregation, and training/evaluation mode propagation.
+`core/include/ai/sequential.hpp` provides the structural module containers of `ai_core`: `ai::ModuleList` (an indexed, iterable module collection without a fixed forward graph), `ai::Sequential` (ordered feed-forward composition inheriting `ai::Module`), and `ai::Residual` (skip-connection wrapper computing $X + F(X)$ inheriting `ai::Module`). All three enforce exclusive `std::unique_ptr<Module>` ownership, deterministic `Parameter*` deduplication, and recursive `set_training` propagation.
 
-- **In scope (`core/`):** Exclusive polymorphic ownership of child `Module` instances, in-place typed child construction, bounds-checked and unchecked layer inspection, ordered forward chaining and reverse backward propagation over `Eigen::MatrixXf`, ordered `Parameter*` aggregation, and recursive `set_training` propagation.
-- **Out of scope:** Residual/skip connections, branching/DAG topologies, optimizer state or parameter updates, serialization/checkpointing, and dynamic layer removal or reordering after insertion.
+- **In scope (`core/`):**
+  - `ai::ModuleList`: non-copyable, non-movable indexed container managing `std::vector<std::unique_ptr<Module>>`, bounds-checked `at()` / unchecked `operator[]`, range iteration, deduplicated `parameters()`, `zero_grad()`, and `set_training()`.
+  - `ai::Sequential`: composes `ModuleList` internally to execute ordered `forward` and reverse-order `backward` over `ai::Tensor` of arbitrary shape, tracking `last_output_shape_` under `NoGradGuard` rules.
+  - `ai::Residual`: wraps a single `std::unique_ptr<Module>` block $F$, verifies $F(X)$ matches $X$'s shape, computes $Y = X + F(X)$ and $dX = dY + dF(X)$, deduplicates parameters, and propagates training mode.
+- **Out of scope:** Arbitrary runtime computation graphs/autograd tapes, dynamic layer removal/reordering after insertion, and model serialization/checkpointing.
 
 ## 2. Public API & Contracts
-Namespace: `ai` | Type: `class Sequential : public Module`
+Namespace: `ai` | Types: `class ModuleList final`, `class Sequential : public Module`, `class Residual final : public Module`
 
-- **Ownership & lifecycle semantics:**
-  - Stores child modules exclusively in an internal `std::vector<std::unique_ptr<Module>>`.
-  - Inherits deleted copy and move operations from `ai::Module`, guaranteeing pointer stability for all child modules and all `Parameter*` handles exposed to external optimizers.
-- **Constructors & module registration:**
-  - `Sequential() = default`: constructs an empty container in training mode (`is_training() == true`).
-  - `explicit Sequential(std::vector<std::unique_ptr<Module>> layers)`: validates that every element in `layers` is non-null before mutating container state (throwing `std::invalid_argument` if any pointer is `nullptr`), takes ownership of all layers in order, and synchronizes each child's training mode with `is_training()`.
-  - `add(std::unique_ptr<Module> module) -> void`: rejects `nullptr` by throwing `std::invalid_argument` without modifying container state, synchronizes `module->set_training(is_training())` with the container's current mode, and appends `module` to the end of the sequence.
-  - `add<ModuleT>(Args&&... args) -> ModuleT&` (constrained by `std::derived_from<ModuleT, Module>`): constructs `std::make_unique<ModuleT>(std::forward<Args>(args)...)` in place, delegates registration to `add(std::unique_ptr<Module>)`, and returns a mutable reference to the inserted `ModuleT` for direct inspection without `dynamic_cast`.
-- **Safe & direct layer inspection:**
-  - `size() const noexcept -> std::size_t`: returns the number of owned child modules.
-  - `empty() const noexcept -> bool`: returns `true` when `size() == 0`, `false` otherwise.
-  - `at(std::size_t index) -> Module&` and `at(std::size_t index) const -> const Module&`: bounds-checked element access; throws `std::out_of_range` if `index >= size()`.
-  - `operator[](std::size_t index) -> Module&` and `operator[](std::size_t index) const -> const Module&`: unchecked direct indexed access assuming `index < size()`.
-- **Overridden `Module` interface:**
-  - `forward(const Eigen::MatrixXf& input) -> Eigen::MatrixXf`: requires non-empty container and non-empty 2D input (`rows() > 0 && cols() > 0`), sequentially applies each child `forward()` from index `0` to `size() - 1` without redundant container-level matrix copies, and records `(last_output_rows_, last_output_cols_)` only after the entire chain succeeds (providing the basic exception guarantee).
-  - `backward(const Eigen::MatrixXf& grad_output) -> Eigen::MatrixXf`: requires non-empty container, a prior completed `forward()` call, and exact shape agreement with `(last_output_rows_, last_output_cols_)`; sequentially propagates `grad_output` in reverse order from index `size() - 1` down to `0` and returns the gradient with respect to the container input.
-  - `parameters() -> std::vector<Parameter*>`: collects and concatenates `Parameter*` pointers from children in index order `0 .. size() - 1`, validating that no child returns a `nullptr` entry. Inherited `Module::zero_grad()` clears gradients across all collected parameters.
-  - `set_training(bool training) -> void`: updates `Module::set_training(training)` and propagates `set_training(training)` to every child module in order (including nested `Sequential` instances).
+- **`ai::ModuleList`:**
+  - Does not inherit from `ai::Module` because it intentionally defines no `forward` or `backward` graph.
+  - Non-copyable and non-movable (`= delete`), preserving child and `Parameter*` pointer stability.
+  - `ModuleList() = default` and `explicit ModuleList(std::vector<std::unique_ptr<Module>> modules)` (validates all pointers non-null atomically before moving into state and syncing `is_training()`).
+  - Registration: `add(std::unique_ptr<Module> module)` and `add<ModuleT>(Args&&... args) -> ModuleT&` (constrained by `std::derived_from<ModuleT, Module>`).
+  - Inspection & iteration: `size()`, `empty()`, `at(index)` (const/non-const, `std::out_of_range`), `operator[](index)`, and `begin()` / `end()` / `cbegin()` / `cend()` over owned `std::unique_ptr<Module>` entries.
+  - Parameter & mode orchestration: `parameters()` delegates to `collect_unique_parameters` across all child modules in index order (throwing `std::logic_error` on `nullptr` and deduplicating deterministically); `zero_grad()` resets gradients across unique parameters; `set_training(bool)` and `is_training()` propagate and track mode consistently.
+- **`ai::Sequential` (`public Module`):**
+  - Internally delegates child storage, registration, indexing, deduplicated `parameters()`, and child `set_training()` synchronization to an owned `ModuleList`.
+  - `forward(const Tensor& input) -> Tensor`: requires `!empty()` (`std::logic_error`) and `!input.empty()` (`std::invalid_argument`), runs children `0 .. size() - 1` sequentially, and records `last_output_shape_` only after the entire chain succeeds and `is_grad_enabled()` is true.
+  - `backward(const Tensor& grad_output) -> Tensor`: requires `!empty()`, non-empty `last_output_shape_` (`std::logic_error`), and `grad_output.shape() == last_output_shape_` (`std::invalid_argument`); propagates gradients in reverse order `size() - 1 .. 0`.
+- **`ai::Residual` (`final : public Module`):**
+  - `explicit Residual(std::unique_ptr<Module> block)`: rejects `nullptr` (`std::invalid_argument`) and synchronizes `block->set_training(is_training())`.
+  - Accessors: `block() -> Module&` and `block() const -> const Module&` (noexcept).
+  - `forward(const Tensor& input) -> Tensor`: validates `!input.empty()`, evaluates `fx = block_->forward(input)`, verifies `fx.shape() == input.shape()` (`std::invalid_argument` if mismatched), records `last_shape_` when `is_grad_enabled()`, and returns element-wise `input + fx`.
+  - `backward(const Tensor& grad_output) -> Tensor`: validates prior `forward()` state (`std::logic_error`) and `grad_output.shape() == last_shape_` (`std::invalid_argument`), evaluates `dfx = block_->backward(grad_output)`, verifies `dfx.shape() == last_shape_`, and returns element-wise `grad_output + dfx`.
+  - `parameters()` collects and deduplicates `block_->parameters()` via `collect_unique_parameters`; `set_training(bool)` updates `Module::set_training` and propagates to `block_`.
 
 ## 3. Tensor / Matrix Shapes & Memory Layout
-- All intermediate activations and gradients use `Eigen::MatrixXf` (32-bit float, column-major default).
-- For a sequence of $N \ge 1$ modules $M_0, M_1, \dots, M_{N-1}$:
-  - Input $X_0 = \text{input}$ has shape $(B_0, D_0)$ with $B_0 \ge 1, D_0 \ge 1$.
-  - Each module $M_i$ maps $(B_i, D_i) \to (B_{i+1}, D_{i+1})$, and its output serves directly as the input to $M_{i+1}$.
-  - Container output $Y = X_N$ has shape $(B_N, D_N)$, whose dimensions are cached in `(last_output_rows_, last_output_cols_)`.
-  - Upstream gradient `grad_output` passed to `backward()` must have shape $(B_N, D_N)$.
-  - Each module $M_i$ in reverse order maps $(B_{i+1}, D_{i+1}) \to (B_i, D_i)$, returning final input gradient $dX_0$ of shape $(B_0, D_0)$.
-- **Lifetime invariant:** `Sequential` owns all child modules via `std::unique_ptr<Module>`. References returned by `add<ModuleT>()`, `at()`, and `operator[]`, as well as `Parameter*` pointers returned by `parameters()`, remain valid for the lifetime of the `Sequential` container.
+- All activations and gradients use `ai::Tensor` (32-bit float, Row-Major storage, ranks `1..8`).
+- `Sequential` supports arbitrary rank/shape transitions between child modules (e.g., 3D `(B, T, D)` sequences or 4D `(B, C, H, W)` feature maps).
+- `Residual` enforces exact shape preservation: $\text{shape}(F(X)) = \text{shape}(X) = \text{shape}(Y)$ and $\text{shape}(dX) = \text{shape}(dY)$.
+- **Lifetime invariant:** References returned by `add<ModuleT>()`, `at()`, `operator[]`, and `Residual::block()`, as well as `Parameter*` pointers from `parameters()`, remain valid for the container's lifetime.
 
 ## 4. Mathematical Formulation & Numerical Invariants
-- **Forward composition:** Given modules $f_0, f_1, \dots, f_{N-1}$, the container computes $Y = (f_{N-1} \circ \dots \circ f_1 \circ f_0)(X)$.
-- **Backward chain rule:** Given upstream gradient $\frac{\partial L}{\partial Y}$, reverse-order backpropagation evaluates $\frac{\partial L}{\partial X_i} = J_{f_i}^T \frac{\partial L}{\partial X_{i+1}}$ for $i = N-1, \dots, 0$ while accumulating each child's local parameter gradients $\frac{\partial L}{\partial \theta_i}$.
-- **Numerical stability & state invariants:**
-  - `Sequential` introduces no numerical approximations or extra floating-point operations beyond calling its child modules in exact forward and reverse order.
-  - **Basic exception guarantee (`forward()`):** If child module $k$ throws during `forward()`, earlier children $0 \dots k-1$ may have already updated their internal forward caches, while `(last_output_rows_, last_output_cols_)` remains `(0, 0)` until a full `forward()` chain completes, blocking subsequent `backward()` calls on inconsistent partial state.
-  - **Training mode invariant:** Every child module owned by `Sequential` (including modules added while `is_training() == false` and nested `Sequential` containers) always shares the container's training flag unless mutated externally.
+- **`Sequential` composition:** $Y = (f_{N-1} \circ \dots \circ f_0)(X)$ and reverse chain rule $\frac{\partial L}{\partial X_i} = J_{f_i}^T \frac{\partial L}{\partial X_{i+1}}$.
+- **`Residual` identity skip connection:**
+  - Forward: $Y = X + F(X)$.
+  - Backward: $\frac{\partial L}{\partial X} = \frac{\partial L}{\partial Y} + \frac{\partial L}{\partial Y} \frac{\partial F}{\partial X} = dY + dF(X)$.
+- **Vectorized addition (`Residual`):** Element-wise tensor addition executes via `Eigen::Map<Eigen::ArrayXf>` over contiguous buffers without per-sample loops, materializing non-contiguous operands if necessary.
+- **Deduplication invariant:** If child modules inside `ModuleList`, `Sequential`, or `Residual` reference the same `Parameter*` multiple times (e.g., tied weights), `parameters()` returns that pointer exactly once at its first appearance index.
 
 ## 5. Error Handling & Edge Cases
-- **Null module in vector constructor:** `Sequential(layers)` throws `std::invalid_argument` if any element in `layers` is `nullptr`, without transferring partial ownership into `layers_`.
-- **Null module in `add()`:** `add(std::unique_ptr<Module>)` throws `std::invalid_argument` if `module == nullptr`, leaving `layers_` unchanged.
-- **Out-of-bounds inspection:** `at(index)` (mutable and `const`) throws `std::out_of_range` if `index >= size()`.
-- **Empty container execution:** `forward()` and `backward()` throw `std::logic_error` when `empty()` is `true`. `parameters()` returns an empty vector and `zero_grad()` is a safe no-op when empty.
-- **Empty input matrix in `forward()`:** Throws `std::invalid_argument` if `input.rows() == 0` or `input.cols() == 0`.
-- **Child shape errors in `forward()`:** Propagates any exception thrown by a child module under the basic exception guarantee, keeping `(last_output_rows_, last_output_cols_)` cleared at `(0, 0)` so `backward()` throws `std::logic_error` until a subsequent `forward()` succeeds.
-- **`backward()` before `forward()`:** Throws `std::logic_error` if no prior `forward()` call has completed successfully.
-- **Gradient shape mismatch in `backward()`:** Throws `std::invalid_argument` if `grad_output.rows() != last_output_rows_` or `grad_output.cols() != last_output_cols_` (including empty matrices).
-- **Null parameter pointer from child:** `parameters()` throws `std::logic_error` if any child module returns a `nullptr` entry in its parameter list.
+- Null child pointers in `ModuleList`, `Sequential`, or `Residual` constructors/`add` throw `std::invalid_argument` atomically without modifying container state.
+- `at(index)` throws `std::out_of_range` if `index >= size()`.
+- `Sequential::forward` / `backward` on an empty container throw `std::logic_error`.
+- `Residual::forward` throws `std::invalid_argument` if `input.empty()` or `block_->forward(input).shape() != input.shape()`, keeping `last_shape_` empty/unchanged on failure.
+- `backward()` before `forward()` (including when prior `forward()` ran only under `NoGradGuard`) throws `std::logic_error`; mismatched `grad_output.shape()` throws `std::invalid_argument`.
+- Child `parameters()` returning `nullptr` throws `std::logic_error`.
 
 ## 6. Verification Plan (Spec-TDD)
-- **Unit tests (`tests/test_sequential.cpp`, registered in `tests/CMakeLists.txt` as `sequential`):**
-  - Static assertions verifying `std::is_base_of_v<ai::Module, ai::Sequential>` and deleted copy/move constructors and assignment operators.
-  - Default construction (`empty() == true`, `size() == 0`), vector construction (valid and `nullptr`-containing rejection), `add(unique_ptr)` (valid and `nullptr` rejection), `add<ModuleT>(args...)` typed reference return, `at()` bounds checking (`std::out_of_range`), and `operator[]` mutable/const access.
-  - Explicit forward order (`0 -> N - 1`) and reverse backward order (`N - 1 -> 0`) verified using observable test modules recording execution traces.
-  - Ordered `parameters()` concatenation across multiple parameterized and stateless children, null-parameter propagation error (`std::logic_error`), and full gradient reset via `zero_grad()`.
-  - `set_training(false)` / `set_training(true)` propagation across direct children, nested `Sequential` containers, and newly added modules appended while the container is in evaluation mode.
-  - Error paths: `forward()`/`backward()` on empty container (`std::logic_error`), empty input matrix in `forward()` (`std::invalid_argument`), `backward()` before `forward()` (`std::logic_error`), and `grad_output` shape mismatches in `backward()` (`std::invalid_argument`).
-- **End-to-end finite-difference gradient check:**
-  - Construct a multi-layer network `Linear -> ReLU -> Linear -> LogSoftmax` (and/or `GELU`) inside `ai::Sequential`.
-  - Evaluate scalar weighted objective $L = \sum_{i,j} Y_{i,j} U_{i,j}$ with fixed upstream matrix $U$ and verify analytic gradients against central finite differences ($\varepsilon = 10^{-3}$) for input $X$ and all parameters ($W_1, b_1, W_2, b_2$).
-- **Quality gate:**
-  - Zero compiler warnings (`-Wall -Wextra -Wpedantic` / `/W4 /permissive-`) and 100% `ctest --test-dir build --output-on-failure` pass rate.
+- **Unit tests (`tests/test_sequential.cpp`, registered as `sequential`):**
+  - `static_assert` checks confirming `ModuleList` does not inherit from `Module`, `Sequential` and `Residual` inherit from `Module`, and all three delete copy/move operations.
+  - `ModuleList`: construction, `add`, `add<ModuleT>`, `at`, `operator[]`, range iteration, `set_training` propagation, `zero_grad`, and `Parameter*` deduplication preserving first-appearance order.
+  - `Sequential`: 2D and 3D `Tensor` pipelines, forward/backward execution order, `NoGradGuard` cache isolation, deduplicated `parameters()`, and all error paths.
+  - `Residual`: identity skip-connection math over 2D and 3D `Tensor` inputs, shape-mismatch rejection when $F(X)$ alters dimensions, `NoGradGuard` behavior, `set_training` propagation, `Parameter*` deduplication, and central finite-difference gradient check confirming $\frac{\partial L}{\partial X} = dY + dF(X)$ for $X$ and inner block parameters.
+- **Quality gate:** Zero compiler warnings (`/W4 /permissive-` or `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wdouble-promotion -Wold-style-cast -Werror`) and 100% `ctest --test-dir build --output-on-failure` pass rate.

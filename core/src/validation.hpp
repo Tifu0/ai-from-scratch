@@ -1,6 +1,10 @@
 #pragma once
 
+#include "ai/tensor.hpp"
+
 #include <Eigen/Core>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -20,59 +24,80 @@ inline void validate_positive_dims(Eigen::Index rows, Eigen::Index cols, const c
     }
 }
 
-inline void validate_forward_input(const Eigen::MatrixXf& input, const char* module_name) {
-    if (input.rows() == 0 || input.cols() == 0) {
+inline void validate_forward_input(const Tensor& input,
+                                   std::size_t min_rank,
+                                   const char* module_name) {
+    if (input.empty()) {
         throw std::invalid_argument(
-            std::string(module_name) + "::forward input must have non-zero rows and columns");
+            std::string(module_name) + "::forward input tensor must be non-empty");
+    }
+    if (input.rank() < min_rank) {
+        throw std::invalid_argument(
+            std::string(module_name) + "::forward input rank must be >= " +
+            std::to_string(min_rank));
     }
 }
 
-inline void validate_backward_input(Eigen::Index cached_rows,
-                                    Eigen::Index cached_cols,
-                                    const Eigen::MatrixXf& grad_output,
+inline void validate_backward_input(const TensorShape& cached_shape,
+                                    const Tensor& grad_output,
                                     const char* module_name) {
-    if (cached_rows == 0 || cached_cols == 0) {
+    if (cached_shape.empty()) {
         throw std::logic_error(
             std::string(module_name) + "::backward called before forward");
     }
-    if (grad_output.rows() != cached_rows || grad_output.cols() != cached_cols) {
+    if (grad_output.shape() != cached_shape) {
         throw std::invalid_argument(
             std::string(module_name) + "::backward grad_output shape does not match forward output");
     }
 }
 
-inline void validate_classification_inputs(const Eigen::MatrixXf& matrix,
-                                           const Eigen::VectorXi& targets,
+inline void validate_classification_inputs(const Tensor& logits,
+                                           const IntTensor& targets,
                                            const char* caller_name,
-                                           std::optional<int> ignore_index = std::nullopt) {
-    if (matrix.rows() == 0 || matrix.cols() == 0) {
+                                           std::optional<std::int32_t> ignore_index = std::nullopt) {
+    if (logits.empty() || logits.rank() < 2) {
         throw std::invalid_argument(
-            std::string(caller_name) + " input matrix must have non-zero rows and columns");
+            std::string(caller_name) + " input tensor must be non-empty with rank >= 2");
     }
-    if (targets.size() != matrix.rows()) {
+    if (targets.empty() || targets.rank() != logits.rank() - 1) {
         throw std::invalid_argument(
-            std::string(caller_name) + " targets size must match input batch size");
+            std::string(caller_name) +
+            " targets shape must match leading dimensions of input tensor");
     }
+    for (std::size_t axis = 0; axis < targets.rank(); ++axis) {
+        if (targets.dim(axis) != logits.dim(axis)) {
+            throw std::invalid_argument(
+                std::string(caller_name) +
+                " targets dimensions must match leading dimensions of input tensor");
+        }
+    }
+
+    const IntTensor targets_c = targets.contiguous();
+    const std::size_t num_classes = logits.dim(logits.rank() - 1);
+    const std::int32_t* t_ptr = targets_c.data();
+    const std::size_t n = targets_c.numel();
+
     if (ignore_index.has_value()) {
-        const int ignored = *ignore_index;
-        const Eigen::Index cols = matrix.cols();
-        for (Eigen::Index i = 0; i < targets.size(); ++i) {
-            const int target = targets(i);
+        const std::int32_t ignored = *ignore_index;
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::int32_t target = t_ptr[i];
             if (target == ignored) {
                 continue;
             }
-            const auto target_index = static_cast<Eigen::Index>(target);
-            if (target_index < 0 || target_index >= cols) {
+            if (target < 0 || static_cast<std::size_t>(target) >= num_classes) {
                 throw std::invalid_argument(
                     std::string(caller_name) + " target class index out of range [0, C - 1]");
             }
         }
         return;
     }
-    const auto target_indices = targets.array().cast<Eigen::Index>();
-    if ((target_indices < 0).any() || (target_indices >= matrix.cols()).any()) {
-        throw std::invalid_argument(
-            std::string(caller_name) + " target class index out of range [0, C - 1]");
+
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::int32_t target = t_ptr[i];
+        if (target < 0 || static_cast<std::size_t>(target) >= num_classes) {
+            throw std::invalid_argument(
+                std::string(caller_name) + " target class index out of range [0, C - 1]");
+        }
     }
 }
 

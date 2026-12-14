@@ -52,11 +52,12 @@ Namespace: `ai` | Types: `struct ParamGroup`, `struct ParamGroups`, `class Optim
   - `void clip_grad_value(const std::vector<Parameter*>& parameters, float clip_value)`: element-wise clamps finite/infinite gradient entries in place to `[-clip_value, +clip_value]` while preserving `NaN` entries.
 
 ## 3. Tensor / Matrix Shapes & Memory Layout
-- All parameter matrices (`Parameter::data`), gradient matrices (`Parameter::grad`), and internal optimizer state matrices (`velocities`, `m`, `v`) use `Eigen::MatrixXf` (32-bit float, column-major default).
-- For each registered parameter $p_i$ of shape $(R_i, C_i)$ with $R_i \ge 1, C_i \ge 1$:
-  - **`SGD` (`momentum > 0.0f`):** velocity buffer $v_i$ has shape $(R_i, C_i)$, zero-initialized at construction. When `momentum == 0.0f`, no velocity buffers are allocated.
-  - **`Adam` and `AdamW`:** first-moment buffer $m_i$ and second-moment buffer $v_i$ each have shape $(R_i, C_i)$, zero-initialized at construction.
-- **Address & lifetime invariant:** `Optimizer` stores non-owning `Parameter*` pointers; owning `Module` / `Sequential` instances must outlive the optimizer and remain stationary in memory.
+- All parameter values (`Parameter::data`), gradients (`Parameter::grad`), and internal optimizer state buffers (`velocities`, `m`, `v`) use Row-Major contiguous `ai::Tensor` (32-bit float, ranks `1..8`).
+- For each registered parameter $p_i$ of shape $S_i$ (with $N_i = \text{numel}(S_i) \ge 1$):
+  - **`SGD` (`momentum > 0.0f`):** velocity buffer $v_i$ is a contiguous `ai::Tensor` of shape $S_i$, zero-initialized at construction. When `momentum == 0.0f`, no velocity buffers are allocated.
+  - **`Adam` and `AdamW`:** first-moment buffer $m_i$ and second-moment buffer $v_i$ are contiguous `ai::Tensor` buffers of shape $S_i$, zero-initialized at construction.
+- All element-wise updates and gradient-clipping reductions execute over `Eigen::Map<Eigen::ArrayXf>` / `Eigen::Map<const Eigen::ArrayXf>` spanning `numel()` contiguous elements, supporting 1D biases, 2D matrices, 3D/4D kernels, and up to 8D parameters uniformly without per-element loops.
+- **Address & lifetime invariant:** `Optimizer` stores non-owning `Parameter*` pointers; owning `Module` / `Sequential` / `ModuleList` / `Residual` instances must outlive the optimizer and remain stationary in memory.
 
 ## 4. Mathematical Formulation & Numerical Invariants
 Let $\eta \ge 0$ denote the learning rate (`lr()`), $\lambda \ge 0$ denote `weight_decay()`, and $p$ denote any registered `Parameter`. All matrix expressions execute element-wise in vectorized Eigen form without per-element scalar loops.
@@ -107,7 +108,7 @@ Let $\eta \ge 0$ denote the learning rate (`lr()`), $\lambda \ge 0$ denote `weig
   - `clip_grad_value` throws if `!std::isfinite(clip_value)` or `clip_value < 0.0f`. Empty `parameters` is a no-op.
 - **Runtime corruption & atomic failure (`step()`):**
   - Before modifying any parameter, velocity, moment buffer, or `step_count_`, `step()` verifies via `validate_parameters_for_step()` (and buffer-shape verification for stateful optimizers) that every parameter remains non-empty, satisfies `shapes_match()`, and matches its registered dimensions.
-  - If any parameter was corrupted externally (e.g., `grad` or `data` resized), `step()` throws `std::logic_error` atomically with zero side effects on any parameter or optimizer state.
+  - If any parameter was corrupted externally (e.g., `grad` or `data` resized, reshaped, or made non-contiguous), `step()` throws `std::logic_error` atomically with zero side effects on any parameter or optimizer state.
 - **Empty parameter list (`{}`):** Allowed across all optimizers; `step()` and `zero_grad()` execute safely as no-ops.
 
 ## 6. Verification Plan (Spec-TDD)

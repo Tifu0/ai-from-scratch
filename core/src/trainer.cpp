@@ -13,17 +13,18 @@ namespace ai {
 namespace {
 
 void validate_eval_dataset(const Dataset* dataset,
-                           Eigen::Index expected_feature_dim,
+                           const TensorShape& expected_sample_shape,
                            const char* name) {
     if (dataset == nullptr) {
         return;
     }
-    if (dataset->size() <= 0 || dataset->feature_dim() <= 0) {
+    if (dataset->size() <= 0 || dataset->sample_shape().rank() == 0 ||
+        dataset->sample_shape().numel() == 0) {
         throw std::invalid_argument(std::string(name) + " must be non-empty");
     }
-    if (dataset->feature_dim() != expected_feature_dim) {
+    if (dataset->sample_shape() != expected_sample_shape) {
         throw std::invalid_argument(
-            std::string(name) + " feature_dim() must match train_dataset.feature_dim()");
+            std::string(name) + " sample_shape() must match train_dataset.sample_shape()");
     }
 }
 
@@ -38,7 +39,8 @@ TrainSummary fit_impl(Module& model,
                       const EpochCallback& on_epoch,
                       LRScheduler* scheduler,
                       const StepCallback& on_step) {
-    if (train_dataset.size() <= 0 || train_dataset.feature_dim() <= 0) {
+    if (train_dataset.size() <= 0 || train_dataset.sample_shape().rank() == 0 ||
+        train_dataset.sample_shape().numel() == 0) {
         throw std::invalid_argument("fit requires a non-empty train_dataset");
     }
     if (config.batch_size <= 0) {
@@ -59,9 +61,9 @@ TrainSummary fit_impl(Module& model,
         throw std::invalid_argument("TrainConfig::scheduler_step_mode is invalid");
     }
 
-    const Eigen::Index feature_dim = train_dataset.feature_dim();
-    validate_eval_dataset(val_dataset, feature_dim, "val_dataset");
-    validate_eval_dataset(test_dataset, feature_dim, "test_dataset");
+    const TensorShape sample_shape = train_dataset.sample_shape();
+    validate_eval_dataset(val_dataset, sample_shape, "val_dataset");
+    validate_eval_dataset(test_dataset, sample_shape, "test_dataset");
 
     DataLoader train_loader(
         train_dataset, config.batch_size, config.shuffle, config.seed, config.drop_last);

@@ -1,62 +1,105 @@
 #include "ai/parameter.hpp"
-#include "validation.hpp"
 
 #include <stdexcept>
 #include <utility>
 
 namespace ai {
 
-Parameter::Parameter(Eigen::Index rows, Eigen::Index cols) {
-    detail::validate_positive_dims(rows, cols, "Parameter dimensions must be positive");
-    data = Eigen::MatrixXf::Zero(rows, cols);
-    grad = Eigen::MatrixXf::Zero(rows, cols);
+Parameter::Parameter(const TensorShape& param_shape) {
+    if (param_shape.empty()) {
+        throw std::invalid_argument("Parameter shape must be non-empty");
+    }
+    data = Tensor(param_shape);
+    grad = Tensor(param_shape);
 }
 
-Parameter::Parameter(Eigen::MatrixXf initial_data) {
-    detail::validate_positive_dims(initial_data.rows(), initial_data.cols(),
-                                   "Initial Parameter matrix must be non-empty");
-    data = std::move(initial_data);
-    grad = Eigen::MatrixXf::Zero(data.rows(), data.cols());
+Parameter::Parameter(Tensor initial_data) {
+    if (initial_data.empty()) {
+        throw std::invalid_argument("Initial Parameter tensor must be non-empty");
+    }
+    data = initial_data.clone();
+    grad = Tensor(data.shape());
 }
 
-Eigen::Index Parameter::rows() const noexcept {
-    return data.rows();
+const TensorShape& Parameter::shape() const noexcept {
+    return data.shape();
 }
 
-Eigen::Index Parameter::cols() const noexcept {
-    return data.cols();
+std::size_t Parameter::rank() const noexcept {
+    return data.rank();
 }
 
-Eigen::Index Parameter::size() const noexcept {
-    return data.size();
+std::size_t Parameter::numel() const noexcept {
+    return data.numel();
 }
 
 bool Parameter::empty() const noexcept {
-    return data.size() == 0;
+    return data.empty();
 }
 
 bool Parameter::shapes_match() const noexcept {
-    return data.rows() == grad.rows() && data.cols() == grad.cols();
+    return data.shape() == grad.shape() && data.is_contiguous() && grad.is_contiguous();
 }
 
 void Parameter::zero_grad() {
-    if (shapes_match()) {
-        grad.setZero();
+    if (empty()) {
+        grad = Tensor{};
         return;
     }
-    grad = Eigen::MatrixXf::Zero(data.rows(), data.cols());
+    if (shapes_match()) {
+        grad.fill(0.0f);
+        return;
+    }
+    grad = Tensor(data.shape());
 }
 
-void Parameter::validate_grad_accumulation(Eigen::Index delta_rows,
-                                           Eigen::Index delta_cols) const {
+void Parameter::accumulate_grad(const Tensor& delta) {
     if (empty()) {
         throw std::invalid_argument("Cannot accumulate gradient into an empty Parameter");
     }
     if (!shapes_match()) {
         throw std::logic_error("Parameter data and grad shapes do not match");
     }
-    if (delta_rows != data.rows() || delta_cols != data.cols()) {
+    if (delta.shape() != data.shape()) {
         throw std::invalid_argument("Gradient delta shape does not match Parameter shape");
+    }
+
+    const Tensor delta_c = delta.contiguous();
+    const Eigen::Index n = static_cast<Eigen::Index>(numel());
+    Eigen::Map<Eigen::ArrayXf> grad_arr(grad.data(), n);
+    const Eigen::Map<const Eigen::ArrayXf> delta_arr(delta_c.data(), n);
+    grad_arr += delta_arr;
+}
+
+void Parameter::validate_matrix_grad_accumulation(Eigen::Index delta_rows,
+                                                  Eigen::Index delta_cols) const {
+    if (empty()) {
+        throw std::invalid_argument("Cannot accumulate gradient into an empty Parameter");
+    }
+    if (!shapes_match()) {
+        throw std::logic_error("Parameter data and grad shapes do not match");
+    }
+    if (delta_rows <= 0 || delta_cols <= 0) {
+        throw std::invalid_argument("Gradient delta matrix dimensions must be positive");
+    }
+    const std::size_t r_u = static_cast<std::size_t>(delta_rows);
+    const std::size_t c_u = static_cast<std::size_t>(delta_cols);
+
+    if (rank() == 2) {
+        if (r_u != data.dim(0) || c_u != data.dim(1)) {
+            throw std::invalid_argument("Gradient delta shape does not match 2D Parameter shape");
+        }
+        return;
+    }
+    if (rank() == 1) {
+        const std::size_t len = data.dim(0);
+        if (!((r_u == 1 && c_u == len) || (r_u == len && c_u == 1))) {
+            throw std::invalid_argument("Gradient delta shape does not match 1D Parameter shape");
+        }
+        return;
+    }
+    if (r_u > numel() / c_u || r_u * c_u != numel()) {
+        throw std::invalid_argument("Gradient delta element count does not match Parameter numel()");
     }
 }
 
