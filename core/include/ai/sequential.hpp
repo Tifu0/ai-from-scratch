@@ -8,7 +8,6 @@
 #include "ai/module.hpp"
 #include "ai/tensor.hpp"
 
-#include <Eigen/Core>
 #include <concepts>
 #include <cstddef>
 #include <memory>
@@ -278,20 +277,6 @@ public:
      * @throws std::invalid_argument If grad_output shape differs from the last forward() output shape.
      */
     Tensor backward(const Tensor& grad_output) override;
-
-    /**
-     * @brief Transitional 2D matrix forward bridge delegating to forward(const Tensor&).
-     * @param input Non-empty 2D input batch matrix.
-     * @return Output matrix produced by the final child module.
-     */
-    Eigen::MatrixXf forward(const Eigen::MatrixXf& input) override;
-
-    /**
-     * @brief Transitional 2D matrix backward bridge delegating to backward(const Tensor&).
-     * @param grad_output Upstream gradient matrix matching the last forward() output shape.
-     * @return Gradient matrix with respect to the container input.
-     */
-    Eigen::MatrixXf backward(const Eigen::MatrixXf& grad_output) override;
 
     /**
      * @brief Collects deduplicated non-owning pointers to trainable parameters across children.

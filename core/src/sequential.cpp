@@ -19,22 +19,6 @@ Tensor add_tensors_elementwise(const Tensor& a, const Tensor& b) {
     return out;
 }
 
-Tensor matrix_to_tensor(const Eigen::MatrixXf& mat) {
-    Tensor out(TensorShape({static_cast<std::size_t>(mat.rows()),
-                            static_cast<std::size_t>(mat.cols())}));
-    if (!out.empty()) {
-        out.as_row_major_matrix(mat.rows(), mat.cols()) = mat;
-    }
-    return out;
-}
-
-Eigen::MatrixXf tensor_to_matrix(const Tensor& t) {
-    const Tensor tc = t.contiguous();
-    const Eigen::Index rows = static_cast<Eigen::Index>(tc.dim(0));
-    const Eigen::Index cols = static_cast<Eigen::Index>(tc.dim(1));
-    return Eigen::MatrixXf(tc.as_row_major_matrix(rows, cols));
-}
-
 }  // namespace
 
 ModuleList::ModuleList(std::vector<std::unique_ptr<Module>> modules) {
@@ -228,33 +212,6 @@ Tensor Sequential::backward(const Tensor& grad_output) {
         current = modules_[i - 1].backward(current);
     }
     return current;
-}
-
-Eigen::MatrixXf Sequential::forward(const Eigen::MatrixXf& input) {
-    if (modules_.empty()) {
-        throw std::logic_error("Sequential::forward called on an empty container");
-    }
-    if (input.rows() == 0 || input.cols() == 0) {
-        throw std::invalid_argument("Sequential::forward requires non-empty input dimensions");
-    }
-    return tensor_to_matrix(forward(matrix_to_tensor(input)));
-}
-
-Eigen::MatrixXf Sequential::backward(const Eigen::MatrixXf& grad_output) {
-    if (modules_.empty()) {
-        throw std::logic_error("Sequential::backward called on an empty container");
-    }
-    if (last_output_shape_.empty()) {
-        throw std::logic_error(
-            "Sequential::backward called before a successful forward() call");
-    }
-    if (grad_output.rows() != static_cast<Eigen::Index>(last_output_shape_[0]) ||
-        last_output_shape_.rank() != 2 ||
-        grad_output.cols() != static_cast<Eigen::Index>(last_output_shape_[1])) {
-        throw std::invalid_argument(
-            "Sequential::backward grad_output shape does not match last forward() output");
-    }
-    return tensor_to_matrix(backward(matrix_to_tensor(grad_output)));
 }
 
 std::vector<Parameter*> Sequential::parameters() {

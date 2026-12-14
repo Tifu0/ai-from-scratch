@@ -11,6 +11,7 @@
 #include <Eigen/Core>
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -45,7 +46,7 @@ EvaluationResult run_classification_epoch(Module& model,
     Eigen::Index total_samples = 0;
     Eigen::Index correct_samples = 0;
     const Reduction reduction = loss_fn.reduction();
-    const std::optional<int> ignore_index = loss_fn.ignore_index();
+    const std::optional<std::int32_t> ignore_index = loss_fn.ignore_index();
 
     const std::size_t num_batches = static_cast<std::size_t>(loader.num_batches());
     const Eigen::Index batch_size = loader.batch_size();
@@ -59,6 +60,7 @@ EvaluationResult run_classification_epoch(Module& model,
     Eigen::Index window_total_samples = 0;
     Eigen::Index window_valid_samples = 0;
     double window_loss_sum = 0.0;
+    Batch batch;
 
     while (loader.has_next()) {
         if (optimizer != nullptr && micro_idx == 0) {
@@ -73,14 +75,18 @@ EvaluationResult run_classification_epoch(Module& model,
                 end_sample - static_cast<Eigen::Index>(window_start) * batch_size;
         }
 
-        const Batch batch = loader.next();
-        const Eigen::MatrixXf logits = model.forward(batch.inputs);
+        loader.next(batch);
+        const Tensor logits = model.forward(batch.inputs);
         const float batch_loss = loss_fn.forward(logits, batch.targets);
 
-        const Eigen::Index batch_samples = batch.inputs.rows();
-        const Eigen::Index valid_samples =
-            ignore_index.has_value() ? (batch.targets.array() != *ignore_index).count()
-                                     : batch_samples;
+        const Eigen::Index batch_samples = static_cast<Eigen::Index>(batch.inputs.dim(0));
+        const Eigen::Index target_count = static_cast<Eigen::Index>(batch.targets.numel());
+        Eigen::Index valid_samples = target_count;
+        if (ignore_index.has_value()) {
+            const Eigen::Map<const Eigen::Array<std::int32_t, Eigen::Dynamic, 1>> target_vec(
+                batch.targets.data(), target_count);
+            valid_samples = (target_vec != *ignore_index).count();
+        }
 
         if (optimizer != nullptr) {
             if (reduction == Reduction::Sum) {
@@ -92,14 +98,22 @@ EvaluationResult run_classification_epoch(Module& model,
                     const float scale = static_cast<float>(
                         static_cast<double>(batch_samples) /
                         static_cast<double>(window_total_samples));
-                    static_cast<void>(model.backward(loss_fn.backward() * scale));
+                    Tensor grad = loss_fn.backward();
+                    Eigen::Map<Eigen::ArrayXf> grad_vec(
+                        grad.data(), static_cast<Eigen::Index>(grad.numel()));
+                    grad_vec *= scale;
+                    static_cast<void>(model.backward(grad));
                 }
             } else {
                 if (grad_accum_steps == 1 || valid_samples == 0) {
                     static_cast<void>(model.backward(loss_fn.backward()));
                 } else {
                     const float unscale = static_cast<float>(valid_samples);
-                    static_cast<void>(model.backward(loss_fn.backward() * unscale));
+                    Tensor grad = loss_fn.backward();
+                    Eigen::Map<Eigen::ArrayXf> grad_vec(
+                        grad.data(), static_cast<Eigen::Index>(grad.numel()));
+                    grad_vec *= unscale;
+                    static_cast<void>(model.backward(grad));
                 }
             }
         }
@@ -125,7 +139,9 @@ EvaluationResult run_classification_epoch(Module& model,
                 const float inv_valid =
                     static_cast<float>(1.0 / static_cast<double>(window_valid_samples));
                 for (Parameter* param : optimizer->parameters()) {
-                    param->grad *= inv_valid;
+                    Eigen::Map<Eigen::ArrayXf> grad_vec(
+                        param->grad.data(), static_cast<Eigen::Index>(param->grad.numel()));
+                    grad_vec *= inv_valid;
                 }
             }
 

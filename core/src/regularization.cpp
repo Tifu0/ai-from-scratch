@@ -1,7 +1,10 @@
 #include "ai/regularization.hpp"
+#include "validation.hpp"
 
+#include <Eigen/Core>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <stdexcept>
 
 namespace ai {
@@ -42,69 +45,71 @@ float Dropout::p() const noexcept {
     return p_;
 }
 
-const Eigen::MatrixXf& Dropout::cached_mask() const noexcept {
+const Tensor& Dropout::cached_mask() const noexcept {
     return cached_mask_;
 }
 
-Eigen::MatrixXf Dropout::forward(const Eigen::MatrixXf& input) {
-    if (input.rows() == 0 || input.cols() == 0) {
-        throw std::invalid_argument("Dropout::forward input must have non-zero rows and columns");
-    }
+Tensor Dropout::forward(const Tensor& input) {
+    detail::validate_forward_input(input, 1, "Dropout");
 
     if (!is_training() || p_ == 0.0f) {
         if (is_grad_enabled()) {
-            last_rows_ = input.rows();
-            last_cols_ = input.cols();
+            last_shape_ = input.shape();
             last_forward_was_training_ = false;
         }
-        return input;
+        return input.clone();
     }
 
-    const Eigen::Index rows = input.rows();
-    const Eigen::Index cols = input.cols();
+    const Tensor src = input.contiguous();
+    const std::size_t total = src.numel();
+    const Eigen::Index n = static_cast<Eigen::Index>(total);
     const float scale = 1.0f / (1.0f - p_);
     const double keep_prob = 1.0 - static_cast<double>(p_);
     const auto threshold = static_cast<std::uint64_t>(std::llround(keep_prob * kTwoPow32));
 
-    auto fill_mask = [&](float* mask_ptr, Eigen::Index total) {
+    auto fill_mask = [&](float* mask_ptr) {
         std::uint64_t state = rng_state_;
         const std::uint64_t inc = rng_inc_;
-        for (Eigen::Index i = 0; i < total; ++i) {
+        for (std::size_t i = 0; i < total; ++i) {
             mask_ptr[i] =
                 (static_cast<std::uint64_t>(pcg32_next(state, inc)) < threshold) ? scale : 0.0f;
         }
         rng_state_ = state;
     };
 
+    Tensor output(src.shape());
+    const Eigen::Map<const Eigen::ArrayXf> in_arr(src.data(), n);
+    Eigen::Map<Eigen::ArrayXf> out_arr(output.data(), n);
+
     if (!is_grad_enabled()) {
-        Eigen::MatrixXf output(rows, cols);
-        fill_mask(output.data(), output.size());
-        output.array() *= input.array();
+        fill_mask(output.data());
+        out_arr *= in_arr;
         return output;
     }
 
-    cached_mask_.resize(rows, cols);
-    fill_mask(cached_mask_.data(), cached_mask_.size());
-
-    last_rows_ = rows;
-    last_cols_ = cols;
+    cached_mask_.resize_in_place(src.shape());
+    fill_mask(cached_mask_.data());
+    last_shape_ = src.shape();
     last_forward_was_training_ = true;
-    return (input.array() * cached_mask_.array()).matrix();
+
+    const Eigen::Map<const Eigen::ArrayXf> mask_arr(cached_mask_.data(), n);
+    out_arr = in_arr * mask_arr;
+    return output;
 }
 
-Eigen::MatrixXf Dropout::backward(const Eigen::MatrixXf& grad_output) {
-    if (last_rows_ == 0 || last_cols_ == 0) {
-        throw std::logic_error("Dropout::backward called before a successful forward() call");
-    }
-    if (grad_output.rows() != last_rows_ || grad_output.cols() != last_cols_) {
-        throw std::invalid_argument(
-            "Dropout::backward grad_output shape does not match last forward() output");
-    }
+Tensor Dropout::backward(const Tensor& grad_output) {
+    detail::validate_backward_input(last_shape_, grad_output, "Dropout");
 
     if (last_forward_was_training_ && p_ > 0.0f) {
-        return (grad_output.array() * cached_mask_.array()).matrix();
+        const Tensor dy_c = grad_output.contiguous();
+        Tensor out(last_shape_);
+        const Eigen::Index n = static_cast<Eigen::Index>(last_shape_.numel());
+        const Eigen::Map<const Eigen::ArrayXf> dy_arr(dy_c.data(), n);
+        const Eigen::Map<const Eigen::ArrayXf> mask_arr(cached_mask_.data(), n);
+        Eigen::Map<Eigen::ArrayXf>(out.data(), n) = dy_arr * mask_arr;
+        return out;
     }
-    return grad_output;
+    return grad_output.clone();
 }
 
 }  // namespace ai

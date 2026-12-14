@@ -1,107 +1,104 @@
 /**
  * @file parameter.hpp
- * @brief Trainable parameter container pairing values and accumulated gradients.
+ * @brief Trainable N-D parameter container pairing values and accumulated gradients.
  */
 
 #pragma once
 
+#include "ai/tensor.hpp"
+
 #include <Eigen/Core>
+#include <cstddef>
 
 namespace ai {
 
 /**
- * @brief Trainable parameter matrix paired with its accumulated gradient.
+ * @brief Trainable N-dimensional Parameter pairing value and gradient Tensors.
  *
- * Modules own Parameter instances and expose non-owning pointers to external
+ * Modules own Parameter instances by value and expose non-owning pointers to external
  * optimizers, so parameter addresses must remain stable while referenced.
  */
 struct Parameter {
-    Eigen::MatrixXf data;  ///< Parameter values matrix.
-    Eigen::MatrixXf grad;  ///< Accumulated gradient matrix matching data dimensions.
+    Tensor data;  ///< Contiguous Row-Major parameter values tensor.
+    Tensor grad;  ///< Accumulated gradient tensor matching data.shape().
 
     /**
-     * @brief Constructs an empty (0 x 0) parameter with empty value and gradient matrices.
+     * @brief Constructs an empty rank-0 parameter with empty data and grad tensors.
      */
     Parameter() = default;
 
     /**
-     * @brief Allocates zero-initialized value and gradient matrices of shape (rows, cols).
-     * @param rows Number of matrix rows (must be > 0).
-     * @param cols Number of matrix columns (must be > 0).
-     * @throws std::invalid_argument If rows <= 0 or cols <= 0.
+     * @brief Allocates zero-initialized contiguous value and gradient tensors of the given shape.
+     * @param shape Non-empty logical tensor shape (must satisfy !shape.empty()).
+     * @throws std::invalid_argument If shape is empty (rank 0 or any extent == 0).
      */
-    Parameter(Eigen::Index rows, Eigen::Index cols);
+    explicit Parameter(const TensorShape& shape);
 
     /**
-     * @brief Wraps an initial value matrix and allocates a matching zero gradient matrix.
-     * @param initial_data Initial parameter values (moved into data; must be non-empty).
-     * @throws std::invalid_argument If initial_data has zero rows or columns.
+     * @brief Wraps an exclusive contiguous clone of initial_data and allocates zero-initialized grad.
+     * @param initial_data Initial parameter tensor (must be non-empty).
+     * @throws std::invalid_argument If initial_data is empty.
      */
-    explicit Parameter(Eigen::MatrixXf initial_data);
+    explicit Parameter(Tensor initial_data);
 
     /**
-     * @brief Returns the number of rows in data.
-     * @return Row count of the parameter matrix.
+     * @brief Returns the logical shape descriptor of data.
+     * @return Const reference to data.shape().
      */
-    [[nodiscard]] Eigen::Index rows() const noexcept;
+    [[nodiscard]] const TensorShape& shape() const noexcept;
 
     /**
-     * @brief Returns the number of columns in data.
-     * @return Column count of the parameter matrix.
+     * @brief Returns the rank (number of dimensions) of data.
+     * @return Tensor rank (0 when empty).
      */
-    [[nodiscard]] Eigen::Index cols() const noexcept;
+    [[nodiscard]] std::size_t rank() const noexcept;
 
     /**
      * @brief Returns the total number of scalar elements in data.
-     * @return Element count (rows * cols).
+     * @return Element count (0 when empty).
      */
-    [[nodiscard]] Eigen::Index size() const noexcept;
+    [[nodiscard]] std::size_t numel() const noexcept;
 
     /**
      * @brief Checks whether the parameter contains no elements.
-     * @return True if data has size zero.
+     * @return True if data.empty().
      */
     [[nodiscard]] bool empty() const noexcept;
 
     /**
-     * @brief Checks whether data and grad currently share identical dimensions.
-     * @return True if data and grad have equal row and column counts.
+     * @brief Checks whether data and grad share identical shapes and contiguity invariants.
+     * @return True if data.shape() == grad.shape() and both tensors are contiguous.
      */
     [[nodiscard]] bool shapes_match() const noexcept;
 
     /**
-     * @brief Resets all gradient entries to zero, restoring grad dimensions if mismatched.
+     * @brief Resets all gradient entries to zero, repairing grad storage if mismatched.
      */
     void zero_grad();
 
     /**
-     * @brief Accumulates a gradient contribution into grad after validating shapes.
-     * @tparam Derived Eigen matrix expression type.
-     * @param delta Gradient expression to add; must match (rows(), cols()).
-     * @throws std::invalid_argument If the parameter is empty or delta dimensions mismatch.
-     * @throws std::logic_error If the internal data and grad dimensions do not match.
+     * @brief Accumulates an N-D Tensor gradient contribution into grad after validating shapes.
+     * @param delta Gradient tensor to add; must match shape().
+     * @throws std::invalid_argument If the parameter is empty or delta.shape() != shape().
+     * @throws std::logic_error If !shapes_match().
      */
-    template <typename Derived>
-    void accumulate_grad(const Eigen::MatrixBase<Derived>& delta) {
-        validate_grad_accumulation(delta.rows(), delta.cols());
-        grad += delta;
-    }
+    void accumulate_grad(const Tensor& delta);
 
     /**
-     * @brief Accumulates a non-aliasing gradient expression directly into grad without temporaries.
+     * @brief Accumulates a non-aliasing Eigen matrix expression directly into grad without temporaries.
      * @tparam Derived Eigen matrix expression type.
-     * @param delta Gradient expression to add (must not alias grad); must match (rows(), cols()).
-     * @throws std::invalid_argument If the parameter is empty or delta dimensions mismatch.
-     * @throws std::logic_error If the internal data and grad dimensions do not match.
+     * @param delta Gradient expression to add (must not alias grad).
+     * @throws std::invalid_argument If the parameter is empty or delta dimensions mismatch shape().
+     * @throws std::logic_error If !shapes_match().
      */
     template <typename Derived>
     void accumulate_grad_noalias(const Eigen::MatrixBase<Derived>& delta) {
-        validate_grad_accumulation(delta.rows(), delta.cols());
-        grad.noalias() += delta;
+        validate_matrix_grad_accumulation(delta.rows(), delta.cols());
+        grad.as_row_major_matrix(delta.rows(), delta.cols()).noalias() += delta;
     }
 
 private:
-    void validate_grad_accumulation(Eigen::Index delta_rows, Eigen::Index delta_cols) const;
+    void validate_matrix_grad_accumulation(Eigen::Index delta_rows, Eigen::Index delta_cols) const;
 };
 
 }  // namespace ai

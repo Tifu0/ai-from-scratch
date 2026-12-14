@@ -1,5 +1,6 @@
 #include "ai/optimizers.hpp"
 
+#include <Eigen/Core>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -11,6 +12,9 @@
 namespace ai {
 
 namespace {
+
+using ArrayMap = Eigen::Map<Eigen::ArrayXf>;
+using ConstArrayMap = Eigen::Map<const Eigen::ArrayXf>;
 
 float validate_non_negative_finite(float value, const char* name) {
     if (!std::isfinite(value) || value < 0.0f) {
@@ -48,21 +52,20 @@ void validate_clip_parameters(const std::vector<Parameter*>& parameters, const c
         }
         if (!param->shapes_match()) {
             throw std::invalid_argument(
-                std::string(caller) + " parameter data and grad dimensions must match");
+                std::string(caller) + " parameter data and grad shapes must match");
         }
     }
 }
 
 void validate_buffer_shapes(const std::vector<Parameter*>& params,
-                            const std::vector<Eigen::MatrixXf>& buffers,
+                            const std::vector<Tensor>& buffers,
                             const char* buffer_name) {
     if (buffers.size() != params.size()) {
         throw std::logic_error(
             std::string(buffer_name) + " buffer count does not match registered parameters");
     }
     for (std::size_t i = 0; i < params.size(); ++i) {
-        if (params[i]->rows() != buffers[i].rows() ||
-            params[i]->cols() != buffers[i].cols()) {
+        if (params[i]->shape() != buffers[i].shape() || !buffers[i].is_contiguous()) {
             throw std::logic_error(
                 std::string(buffer_name) + " buffer shape no longer matches Parameter shape");
         }
@@ -92,8 +95,8 @@ struct AdamEngine {
     float beta2;
     float eps;
     std::size_t step_count{0};
-    std::vector<Eigen::MatrixXf> m;
-    std::vector<Eigen::MatrixXf> v;
+    std::vector<Tensor> m;
+    std::vector<Tensor> v;
 
     AdamEngine(const std::vector<Parameter*>& params,
                WeightDecayMode wd_mode,
@@ -107,8 +110,8 @@ struct AdamEngine {
         m.reserve(params.size());
         v.reserve(params.size());
         for (const Parameter* param : params) {
-            m.push_back(Eigen::MatrixXf::Zero(param->rows(), param->cols()));
-            v.push_back(Eigen::MatrixXf::Zero(param->rows(), param->cols()));
+            m.emplace_back(param->shape());
+            v.emplace_back(param->shape());
         }
     }
 
@@ -133,17 +136,19 @@ struct AdamEngine {
                                 float step_size,
                                 bool apply_decoupled_decay,
                                 float decay_factor) {
-            Eigen::MatrixXf& m_buf = m[index];
-            Eigen::MatrixXf& v_buf = v[index];
-            m_buf.array() = beta1 * m_buf.array() + one_minus_beta1 * g_eff_array;
-            v_buf.array() = beta2 * v_buf.array() + one_minus_beta2 * g_eff_array.square();
+            const Eigen::Index n = static_cast<Eigen::Index>(param->numel());
+            ArrayMap p_data(param->data.data(), n);
+            ArrayMap m_arr(m[index].data(), n);
+            ArrayMap v_arr(v[index].data(), n);
 
-            const auto adaptive_step =
-                step_size * (m_buf.array() / (v_buf.array().sqrt() + eps_scaled));
+            m_arr = beta1 * m_arr + one_minus_beta1 * g_eff_array;
+            v_arr = beta2 * v_arr + one_minus_beta2 * g_eff_array.square();
+
+            const auto adaptive_step = step_size * (m_arr / (v_arr.sqrt() + eps_scaled));
             if (apply_decoupled_decay) {
-                param->data.array() = decay_factor * param->data.array() - adaptive_step;
+                p_data = decay_factor * p_data - adaptive_step;
             } else {
-                param->data.array() -= adaptive_step;
+                p_data -= adaptive_step;
             }
         };
 
@@ -159,16 +164,19 @@ struct AdamEngine {
                 apply_decoupled_decay ? (1.0f - group_lr * group_wd) : 1.0f;
 
             for (Parameter* param : group.parameters) {
+                const Eigen::Index n = static_cast<Eigen::Index>(param->numel());
+                const ConstArrayMap p_grad(param->grad.data(), n);
                 if (mode == WeightDecayMode::Coupled && group_wd > 0.0f) {
+                    const ConstArrayMap p_data(param->data.data(), n);
                     update_param(param,
-                                 param->grad.array() + group_wd * param->data.array(),
+                                 p_grad + group_wd * p_data,
                                  flat_idx,
                                  step_size,
                                  apply_decoupled_decay,
                                  decay_factor);
                 } else {
                     update_param(param,
-                                 param->grad.array(),
+                                 p_grad,
                                  flat_idx,
                                  step_size,
                                  apply_decoupled_decay,
@@ -324,7 +332,7 @@ SGD::SGD(ParamGroups param_groups,
         const auto& params = this->parameters();
         velocities_.reserve(params.size());
         for (const Parameter* param : params) {
-            velocities_.push_back(Eigen::MatrixXf::Zero(param->rows(), param->cols()));
+            velocities_.emplace_back(param->shape());
         }
     }
 }
@@ -343,16 +351,18 @@ void SGD::step() {
                             const auto& g_eff_array,
                             std::size_t index,
                             float learning_rate) {
+        const Eigen::Index n = static_cast<Eigen::Index>(param->numel());
+        ArrayMap p_data(param->data.data(), n);
         if (momentum_ == 0.0f) {
-            param->data.array() -= learning_rate * g_eff_array;
+            p_data -= learning_rate * g_eff_array;
             return;
         }
-        Eigen::MatrixXf& v = velocities_[index];
-        v.array() = momentum_ * v.array() + g_eff_array;
+        ArrayMap v_arr(velocities_[index].data(), n);
+        v_arr = momentum_ * v_arr + g_eff_array;
         if (nesterov_) {
-            param->data.array() -= learning_rate * (g_eff_array + momentum_ * v.array());
+            p_data -= learning_rate * (g_eff_array + momentum_ * v_arr);
         } else {
-            param->data.array() -= learning_rate * v.array();
+            p_data -= learning_rate * v_arr;
         }
     };
 
@@ -361,11 +371,13 @@ void SGD::step() {
         const float group_lr = *group.lr;
         const float group_wd = *group.weight_decay;
         for (Parameter* param : group.parameters) {
+            const Eigen::Index n = static_cast<Eigen::Index>(param->numel());
+            const ConstArrayMap p_grad(param->grad.data(), n);
             if (group_wd > 0.0f) {
-                apply_update(
-                    param, param->grad.array() + group_wd * param->data.array(), flat_idx, group_lr);
+                const ConstArrayMap p_data(param->data.data(), n);
+                apply_update(param, p_grad + group_wd * p_data, flat_idx, group_lr);
             } else {
-                apply_update(param, param->grad.array(), flat_idx, group_lr);
+                apply_update(param, p_grad, flat_idx, group_lr);
             }
             ++flat_idx;
         }
@@ -500,7 +512,8 @@ double clip_grad_norm(const std::vector<Parameter*>& parameters,
     }
 
     for (const Parameter* param : parameters) {
-        if (param->grad.array().isNaN().any()) {
+        const Eigen::Index n = static_cast<Eigen::Index>(param->numel());
+        if (ConstArrayMap(param->grad.data(), n).isNaN().any()) {
             return std::numeric_limits<double>::quiet_NaN();
         }
     }
@@ -508,7 +521,9 @@ double clip_grad_norm(const std::vector<Parameter*>& parameters,
     double total_norm = 0.0;
     if (std::isinf(norm_type)) {
         for (const Parameter* param : parameters) {
-            const double param_max = static_cast<double>(param->grad.cwiseAbs().maxCoeff());
+            const Eigen::Index n = static_cast<Eigen::Index>(param->numel());
+            const double param_max =
+                static_cast<double>(ConstArrayMap(param->grad.data(), n).abs().maxCoeff());
             if (param_max > total_norm) {
                 total_norm = param_max;
             }
@@ -516,17 +531,21 @@ double clip_grad_norm(const std::vector<Parameter*>& parameters,
     } else if (norm_type == 2.0) {
         double sum_sq = 0.0;
         for (const Parameter* param : parameters) {
-            sum_sq += param->grad.cast<double>().squaredNorm();
+            const Eigen::Index n = static_cast<Eigen::Index>(param->numel());
+            sum_sq += ConstArrayMap(param->grad.data(), n).cast<double>().square().sum();
         }
         total_norm = std::sqrt(sum_sq);
     } else if (norm_type == 1.0) {
         for (const Parameter* param : parameters) {
-            total_norm += param->grad.cast<double>().cwiseAbs().sum();
+            const Eigen::Index n = static_cast<Eigen::Index>(param->numel());
+            total_norm += ConstArrayMap(param->grad.data(), n).cast<double>().abs().sum();
         }
     } else {
         double max_abs = 0.0;
         for (const Parameter* param : parameters) {
-            const double param_max = static_cast<double>(param->grad.cwiseAbs().maxCoeff());
+            const Eigen::Index n = static_cast<Eigen::Index>(param->numel());
+            const double param_max =
+                static_cast<double>(ConstArrayMap(param->grad.data(), n).abs().maxCoeff());
             if (param_max > max_abs) {
                 max_abs = param_max;
             }
@@ -536,8 +555,11 @@ double clip_grad_norm(const std::vector<Parameter*>& parameters,
         } else {
             double sum_scaled = 0.0;
             for (const Parameter* param : parameters) {
+                const Eigen::Index n = static_cast<Eigen::Index>(param->numel());
                 sum_scaled +=
-                    (param->grad.cast<double>().array().abs() / max_abs).pow(norm_type).sum();
+                    (ConstArrayMap(param->grad.data(), n).cast<double>().abs() / max_abs)
+                        .pow(norm_type)
+                        .sum();
             }
             total_norm = max_abs * std::pow(sum_scaled, 1.0 / norm_type);
         }
@@ -550,7 +572,8 @@ double clip_grad_norm(const std::vector<Parameter*>& parameters,
     if (total_norm > max_norm) {
         const float scale = static_cast<float>(max_norm / total_norm);
         for (Parameter* param : parameters) {
-            param->grad.array() *= scale;
+            const Eigen::Index n = static_cast<Eigen::Index>(param->numel());
+            ArrayMap(param->grad.data(), n) *= scale;
         }
     }
     return total_norm;
@@ -566,7 +589,8 @@ void clip_grad_value(const std::vector<Parameter*>& parameters, float clip_value
     }
 
     for (Parameter* param : parameters) {
-        auto g = param->grad.array();
+        const Eigen::Index n = static_cast<Eigen::Index>(param->numel());
+        ArrayMap g(param->grad.data(), n);
         g = g.isNaN().select(g, g.max(-clip_value).min(clip_value));
     }
 }

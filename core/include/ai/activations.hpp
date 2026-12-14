@@ -1,13 +1,12 @@
 /**
  * @file activations.hpp
- * @brief Batched element-wise activation modules for neural networks.
+ * @brief Batched element-wise activation modules over N-D Row-Major Tensors.
  */
 
 #pragma once
 
 #include "ai/module.hpp"
-
-#include <Eigen/Core>
+#include "ai/tensor.hpp"
 
 namespace ai {
 
@@ -20,96 +19,95 @@ enum class GeluApproximation {
 };
 
 /**
- * @brief Batched Rectified Linear Unit activation: Y = max(0, X).
+ * @brief Element-wise Rectified Linear Unit activation: Y = max(0, X).
  *
- * Operates element-wise on 2D mini-batch matrices of shape (B, D) with B >= 1
- * and D >= 1. Inherits non-copyable, non-movable semantics and empty trainable
- * parameters from Module.
+ * Operates element-wise on non-empty N-D Row-Major Tensor inputs of any rank >= 1.
+ * Inherits non-copyable, non-movable semantics and empty trainable parameters from Module.
  */
 class ReLU : public Module {
 public:
     /**
-     * @brief Computes element-wise ReLU forward pass and caches input for backward.
-     * @param input Input batch matrix of shape (B, D) with B >= 1 and D >= 1.
-     * @return Output batch matrix of shape (B, D) where entries are max(0, X).
-     * @throws std::invalid_argument If input has zero rows or zero columns.
+     * @brief Computes element-wise ReLU forward pass and caches contiguous input when grad is enabled.
+     * @param input Non-empty input Tensor of rank >= 1.
+     * @return Contiguous output Tensor with shape equal to input.shape() and entries max(0, X).
+     * @throws std::invalid_argument If input is empty.
      */
-    Eigen::MatrixXf forward(const Eigen::MatrixXf& input) override;
+    Tensor forward(const Tensor& input) override;
 
     /**
      * @brief Computes input gradient dX = dY * (X > 0) using cached forward input.
-     * @param grad_output Upstream gradient matrix of shape (B, D) matching last forward.
-     * @return Input gradient matrix of shape (B, D).
-     * @throws std::logic_error If called before a successful forward() call.
+     * @param grad_output Upstream gradient Tensor matching the last forward() input shape.
+     * @return Contiguous input gradient Tensor with shape equal to grad_output.shape().
+     * @throws std::logic_error If called before a successful grad-enabled forward() call.
      * @throws std::invalid_argument If grad_output shape differs from last forward().
      */
-    Eigen::MatrixXf backward(const Eigen::MatrixXf& grad_output) override;
+    Tensor backward(const Tensor& grad_output) override;
 
 private:
-    Eigen::MatrixXf cached_input_;
+    Tensor cached_input_;
 };
 
 /**
- * @brief Batched numerically stable logistic Sigmoid activation.
+ * @brief Numerically stable logistic Sigmoid activation.
  *
- * Evaluates branch-stabilized sigmoid element-wise on 2D matrices of shape
- * (B, D) without overflow for extreme magnitudes, caching the output y for
- * backward differentiation.
+ * Evaluates branch-stabilized sigmoid element-wise on non-empty N-D Row-Major Tensor
+ * inputs of rank >= 1 without overflow for extreme magnitudes, caching the output y
+ * when gradient caching is enabled.
  */
 class Sigmoid : public Module {
 public:
     /**
-     * @brief Computes branch-stabilized Sigmoid forward pass and caches output y.
-     * @param input Input batch matrix of shape (B, D) with B >= 1 and D >= 1.
-     * @return Output batch matrix of shape (B, D) with values in [0, 1].
-     * @throws std::invalid_argument If input has zero rows or zero columns.
+     * @brief Computes branch-stabilized Sigmoid forward pass and caches output y when grad is enabled.
+     * @param input Non-empty input Tensor of rank >= 1.
+     * @return Contiguous output Tensor with shape equal to input.shape() and values in [0, 1].
+     * @throws std::invalid_argument If input is empty.
      */
-    Eigen::MatrixXf forward(const Eigen::MatrixXf& input) override;
+    Tensor forward(const Tensor& input) override;
 
     /**
      * @brief Computes input gradient dX = dY * y * (1 - y) from cached output y.
-     * @param grad_output Upstream gradient matrix of shape (B, D) matching last forward.
-     * @return Input gradient matrix of shape (B, D).
-     * @throws std::logic_error If called before a successful forward() call.
+     * @param grad_output Upstream gradient Tensor matching the last forward() output shape.
+     * @return Contiguous input gradient Tensor with shape equal to grad_output.shape().
+     * @throws std::logic_error If called before a successful grad-enabled forward() call.
      * @throws std::invalid_argument If grad_output shape differs from last forward().
      */
-    Eigen::MatrixXf backward(const Eigen::MatrixXf& grad_output) override;
+    Tensor backward(const Tensor& grad_output) override;
 
 private:
-    Eigen::MatrixXf cached_output_;
+    Tensor cached_output_;
 };
 
 /**
- * @brief Batched hyperbolic tangent activation: Y = tanh(X).
+ * @brief Element-wise hyperbolic tangent activation: Y = tanh(X).
  *
- * Operates element-wise on 2D mini-batch matrices of shape (B, D) and caches
- * the forward output y for backward differentiation.
+ * Operates element-wise on non-empty N-D Row-Major Tensor inputs of rank >= 1 and caches
+ * the forward output y when gradient caching is enabled.
  */
 class Tanh : public Module {
 public:
     /**
-     * @brief Computes vectorized tanh forward pass and caches output y.
-     * @param input Input batch matrix of shape (B, D) with B >= 1 and D >= 1.
-     * @return Output batch matrix of shape (B, D) with values in [-1, 1].
-     * @throws std::invalid_argument If input has zero rows or zero columns.
+     * @brief Computes vectorized tanh forward pass and caches output y when grad is enabled.
+     * @param input Non-empty input Tensor of rank >= 1.
+     * @return Contiguous output Tensor with shape equal to input.shape() and values in [-1, 1].
+     * @throws std::invalid_argument If input is empty.
      */
-    Eigen::MatrixXf forward(const Eigen::MatrixXf& input) override;
+    Tensor forward(const Tensor& input) override;
 
     /**
      * @brief Computes input gradient dX = dY * (1 - y^2) from cached output y.
-     * @param grad_output Upstream gradient matrix of shape (B, D) matching last forward.
-     * @return Input gradient matrix of shape (B, D).
-     * @throws std::logic_error If called before a successful forward() call.
+     * @param grad_output Upstream gradient Tensor matching the last forward() output shape.
+     * @return Contiguous input gradient Tensor with shape equal to grad_output.shape().
+     * @throws std::logic_error If called before a successful grad-enabled forward() call.
      * @throws std::invalid_argument If grad_output shape differs from last forward().
      */
-    Eigen::MatrixXf backward(const Eigen::MatrixXf& grad_output) override;
+    Tensor backward(const Tensor& grad_output) override;
 
 private:
-    Eigen::MatrixXf cached_output_;
+    Tensor cached_output_;
 };
 
 /**
- * @brief Batched identity activation module: Y = X.
+ * @brief Identity pass-through activation module: Y = X.
  *
  * Functional equivalent of a linear/pass-through activation for uniform
  * composition in sequential containers or dynamic activation selectors.
@@ -117,31 +115,30 @@ private:
 class Identity : public Module {
 public:
     /**
-     * @brief Validates dimensions, records shape state, and returns a copy of input.
-     * @param input Input batch matrix of shape (B, D) with B >= 1 and D >= 1.
-     * @return Copy of input matrix of shape (B, D).
-     * @throws std::invalid_argument If input has zero rows or zero columns.
+     * @brief Validates dimensions, records shape state when grad is enabled, and returns a cloned copy.
+     * @param input Non-empty input Tensor of rank >= 1.
+     * @return Isolated contiguous clone of input with shape equal to input.shape().
+     * @throws std::invalid_argument If input is empty.
      */
-    Eigen::MatrixXf forward(const Eigen::MatrixXf& input) override;
+    Tensor forward(const Tensor& input) override;
 
     /**
-     * @brief Validates state and shape, returning grad_output unchanged.
-     * @param grad_output Upstream gradient matrix of shape (B, D) matching last forward.
-     * @return Copy of grad_output matrix of shape (B, D).
-     * @throws std::logic_error If called before a successful forward() call.
+     * @brief Validates cached shape state and returns an isolated clone of grad_output.
+     * @param grad_output Upstream gradient Tensor matching the last forward() shape.
+     * @return Isolated contiguous clone of grad_output with shape equal to grad_output.shape().
+     * @throws std::logic_error If called before a successful grad-enabled forward() call.
      * @throws std::invalid_argument If grad_output shape differs from last forward().
      */
-    Eigen::MatrixXf backward(const Eigen::MatrixXf& grad_output) override;
+    Tensor backward(const Tensor& grad_output) override;
 
 private:
-    Eigen::Index cached_rows_{0};
-    Eigen::Index cached_cols_{0};
+    TensorShape cached_shape_;
 };
 
 /**
- * @brief Batched Leaky Rectified Linear Unit activation: Y = x > 0 ? x : negative_slope * x.
+ * @brief Element-wise Leaky Rectified Linear Unit activation: Y = x > 0 ? x : negative_slope * x.
  *
- * Operates element-wise on 2D mini-batch matrices of shape (B, D) with a fixed
+ * Operates element-wise on non-empty N-D Row-Major Tensor inputs of rank >= 1 with a fixed
  * non-negative slope for negative inputs.
  */
 class LeakyReLU : public Module {
@@ -154,21 +151,21 @@ public:
     explicit LeakyReLU(float negative_slope = 0.01f);
 
     /**
-     * @brief Computes element-wise LeakyReLU forward pass and caches input for backward.
-     * @param input Input batch matrix of shape (B, D) with B >= 1 and D >= 1.
-     * @return Output batch matrix of shape (B, D).
-     * @throws std::invalid_argument If input has zero rows or zero columns.
+     * @brief Computes element-wise LeakyReLU forward pass and caches input when grad is enabled.
+     * @param input Non-empty input Tensor of rank >= 1.
+     * @return Contiguous output Tensor with shape equal to input.shape().
+     * @throws std::invalid_argument If input is empty.
      */
-    Eigen::MatrixXf forward(const Eigen::MatrixXf& input) override;
+    Tensor forward(const Tensor& input) override;
 
     /**
      * @brief Computes input gradient dX = dY * (X > 0 ? 1 : negative_slope).
-     * @param grad_output Upstream gradient matrix of shape (B, D) matching last forward.
-     * @return Input gradient matrix of shape (B, D).
-     * @throws std::logic_error If called before a successful forward() call.
+     * @param grad_output Upstream gradient Tensor matching the last forward() input shape.
+     * @return Contiguous input gradient Tensor with shape equal to grad_output.shape().
+     * @throws std::logic_error If called before a successful grad-enabled forward() call.
      * @throws std::invalid_argument If grad_output shape differs from last forward().
      */
-    Eigen::MatrixXf backward(const Eigen::MatrixXf& grad_output) override;
+    Tensor backward(const Tensor& grad_output) override;
 
     /**
      * @brief Returns the configured negative-half slope multiplier.
@@ -178,14 +175,14 @@ public:
 
 private:
     float negative_slope_;
-    Eigen::MatrixXf cached_input_;
+    Tensor cached_input_;
 };
 
 /**
- * @brief Batched Exponential Linear Unit activation: Y = x > 0 ? x : alpha * (exp(x) - 1).
+ * @brief Element-wise Exponential Linear Unit activation: Y = x > 0 ? x : alpha * (exp(x) - 1).
  *
- * Operates element-wise on 2D mini-batch matrices of shape (B, D) and caches
- * the forward output y for backward differentiation.
+ * Operates element-wise on non-empty N-D Row-Major Tensor inputs of rank >= 1 and caches
+ * the forward output y when gradient caching is enabled.
  */
 class ELU : public Module {
 public:
@@ -197,21 +194,21 @@ public:
     explicit ELU(float alpha = 1.0f);
 
     /**
-     * @brief Computes overflow-safe ELU forward pass and caches output y.
-     * @param input Input batch matrix of shape (B, D) with B >= 1 and D >= 1.
-     * @return Output batch matrix of shape (B, D).
-     * @throws std::invalid_argument If input has zero rows or zero columns.
+     * @brief Computes overflow-safe ELU forward pass and caches output y when grad is enabled.
+     * @param input Non-empty input Tensor of rank >= 1.
+     * @return Contiguous output Tensor with shape equal to input.shape().
+     * @throws std::invalid_argument If input is empty.
      */
-    Eigen::MatrixXf forward(const Eigen::MatrixXf& input) override;
+    Tensor forward(const Tensor& input) override;
 
     /**
      * @brief Computes input gradient dX = dY * (y > 0 ? 1 : y + alpha) using cached y.
-     * @param grad_output Upstream gradient matrix of shape (B, D) matching last forward.
-     * @return Input gradient matrix of shape (B, D).
-     * @throws std::logic_error If called before a successful forward() call.
+     * @param grad_output Upstream gradient Tensor matching the last forward() output shape.
+     * @return Contiguous input gradient Tensor with shape equal to grad_output.shape().
+     * @throws std::logic_error If called before a successful grad-enabled forward() call.
      * @throws std::invalid_argument If grad_output shape differs from last forward().
      */
-    Eigen::MatrixXf backward(const Eigen::MatrixXf& grad_output) override;
+    Tensor backward(const Tensor& grad_output) override;
 
     /**
      * @brief Returns the configured ELU alpha scale parameter.
@@ -221,11 +218,11 @@ public:
 
 private:
     float alpha_;
-    Eigen::MatrixXf cached_output_;
+    Tensor cached_output_;
 };
 
 /**
- * @brief Batched Sigmoid Linear Unit (Swish, beta=1) activation: Y = X * sigmoid(X).
+ * @brief Element-wise Sigmoid Linear Unit (Swish, beta=1) activation: Y = X * sigmoid(X).
  *
  * Uses the branch-stabilized logistic sigmoid formulation so forward and
  * backward passes remain finite across extreme input magnitudes.
@@ -233,32 +230,32 @@ private:
 class SiLU : public Module {
 public:
     /**
-     * @brief Computes SiLU forward pass and caches input X and sigmoid(X).
-     * @param input Input batch matrix of shape (B, D) with B >= 1 and D >= 1.
-     * @return Output batch matrix of shape (B, D).
-     * @throws std::invalid_argument If input has zero rows or zero columns.
+     * @brief Computes SiLU forward pass and caches input X and sigmoid(X) when grad is enabled.
+     * @param input Non-empty input Tensor of rank >= 1.
+     * @return Contiguous output Tensor with shape equal to input.shape().
+     * @throws std::invalid_argument If input is empty.
      */
-    Eigen::MatrixXf forward(const Eigen::MatrixXf& input) override;
+    Tensor forward(const Tensor& input) override;
 
     /**
      * @brief Computes input gradient dX = dY * (s + X * s * (1 - s)), where s = sigmoid(X).
-     * @param grad_output Upstream gradient matrix of shape (B, D) matching last forward.
-     * @return Input gradient matrix of shape (B, D).
-     * @throws std::logic_error If called before a successful forward() call.
+     * @param grad_output Upstream gradient Tensor matching the last forward() output shape.
+     * @return Contiguous input gradient Tensor with shape equal to grad_output.shape().
+     * @throws std::logic_error If called before a successful grad-enabled forward() call.
      * @throws std::invalid_argument If grad_output shape differs from last forward().
      */
-    Eigen::MatrixXf backward(const Eigen::MatrixXf& grad_output) override;
+    Tensor backward(const Tensor& grad_output) override;
 
 private:
-    Eigen::MatrixXf cached_input_;
-    Eigen::MatrixXf cached_sigmoid_;
+    Tensor cached_input_;
+    Tensor cached_sigmoid_;
 };
 
 /**
- * @brief Batched Gaussian Error Linear Unit (GELU) activation.
+ * @brief Element-wise Gaussian Error Linear Unit (GELU) activation.
  *
  * Supports both the exact error-function formulation (GeluApproximation::Exact)
- * and the tanh approximation (GeluApproximation::Tanh).
+ * and the tanh approximation (GeluApproximation::Tanh) over N-D Tensors of rank >= 1.
  */
 class GELU : public Module {
 public:
@@ -270,21 +267,21 @@ public:
     explicit GELU(GeluApproximation approximation = GeluApproximation::Exact);
 
     /**
-     * @brief Computes vectorized GELU forward pass and caches input for backward.
-     * @param input Input batch matrix of shape (B, D) with B >= 1 and D >= 1.
-     * @return Output batch matrix of shape (B, D).
-     * @throws std::invalid_argument If input has zero rows or zero columns.
+     * @brief Computes vectorized GELU forward pass and caches input when grad is enabled.
+     * @param input Non-empty input Tensor of rank >= 1.
+     * @return Contiguous output Tensor with shape equal to input.shape().
+     * @throws std::invalid_argument If input is empty.
      */
-    Eigen::MatrixXf forward(const Eigen::MatrixXf& input) override;
+    Tensor forward(const Tensor& input) override;
 
     /**
      * @brief Computes the exact analytic GELU gradient for the active formulation mode.
-     * @param grad_output Upstream gradient matrix of shape (B, D) matching last forward.
-     * @return Input gradient matrix of shape (B, D).
-     * @throws std::logic_error If called before a successful forward() call.
+     * @param grad_output Upstream gradient Tensor matching the last forward() output shape.
+     * @return Contiguous input gradient Tensor with shape equal to grad_output.shape().
+     * @throws std::logic_error If called before a successful grad-enabled forward() call.
      * @throws std::invalid_argument If grad_output shape differs from last forward().
      */
-    Eigen::MatrixXf backward(const Eigen::MatrixXf& grad_output) override;
+    Tensor backward(const Tensor& grad_output) override;
 
     /**
      * @brief Returns the configured GELU formulation mode.
@@ -294,7 +291,7 @@ public:
 
 private:
     GeluApproximation approximation_;
-    Eigen::MatrixXf cached_input_;
+    Tensor cached_input_;
 };
 
 }  // namespace ai

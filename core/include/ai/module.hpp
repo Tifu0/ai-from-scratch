@@ -8,7 +8,6 @@
 #include "ai/parameter.hpp"
 #include "ai/tensor.hpp"
 
-#include <Eigen/Core>
 #include <span>
 #include <vector>
 
@@ -32,7 +31,7 @@ public:
     /**
      * @brief Virtual destructor enabling safe polymorphic deletion.
      */
-    virtual ~Module() = 0;
+    virtual ~Module() = default;
 
     Module(const Module&) = delete;
     Module& operator=(const Module&) = delete;
@@ -44,28 +43,14 @@ public:
      * @param input Input activation tensor.
      * @return Output activation tensor.
      */
-    virtual Tensor forward(const Tensor& input);
+    virtual Tensor forward(const Tensor& input) = 0;
 
     /**
      * @brief Computes input gradients and accumulates parameter gradients for N-D Tensors.
      * @param grad_output Upstream gradient tensor matching the forward output shape.
      * @return Gradient tensor with respect to the module input.
      */
-    virtual Tensor backward(const Tensor& grad_output);
-
-    /**
-     * @brief Transitional 2D matrix forward pass bridge (removed after layer migration).
-     * @param input Input batch matrix of shape (B, D_in).
-     * @return Output batch matrix of shape (B, D_out).
-     */
-    virtual Eigen::MatrixXf forward(const Eigen::MatrixXf& input);
-
-    /**
-     * @brief Transitional 2D matrix backward pass bridge (removed after layer migration).
-     * @param grad_output Upstream gradient matrix matching forward output shape.
-     * @return Gradient matrix with respect to the module input.
-     */
-    virtual Eigen::MatrixXf backward(const Eigen::MatrixXf& grad_output);
+    virtual Tensor backward(const Tensor& grad_output) = 0;
 
     /**
      * @brief Returns mutable non-owning pointers to owned trainable parameters.

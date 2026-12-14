@@ -6,8 +6,8 @@
 #pragma once
 
 #include "ai/parameter.hpp"
+#include "ai/tensor.hpp"
 
-#include <Eigen/Core>
 #include <concepts>
 #include <cstddef>
 #include <memory>
@@ -256,7 +256,7 @@ public:
 private:
     float momentum_;
     bool nesterov_;
-    std::vector<Eigen::MatrixXf> velocities_;
+    std::vector<Tensor> velocities_;
 };
 
 /**
