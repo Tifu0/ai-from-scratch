@@ -1,6 +1,6 @@
 # Feature: Core Model/Optimizer Factories and Generic Training Engine
 
-- **Status:** `In Progress`
+- **Status:** `Implemented`
 - **Target Headers:** `core/include/ai/factories.hpp`, `core/include/ai/trainer.hpp`
 - **Target Sources:** `core/src/factories.cpp`, `core/src/trainer.cpp`, `core/src/classification_epoch.hpp`, `core/src/metrics.cpp`
 - **Target Tests:** `tests/test_trainer.cpp` (always enabled, including under `-DAI_BUILD_MODELS=OFF`)

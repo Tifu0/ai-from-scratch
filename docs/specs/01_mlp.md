@@ -1,6 +1,6 @@
 # Feature: Stage 1 Configurable MLP (`models/01_mlp/`)
 
-- **Status:** `In Progress`
+- **Status:** `Implemented`
 - **Target Headers:** `models/01_mlp/mlp_model.hpp`, `models/01_mlp/mlp_trainer.hpp`, `models/01_mlp/mlp_cli.hpp`
 - **Target Sources:** `models/01_mlp/mlp_model.cpp`, `models/01_mlp/mlp_trainer.cpp`, `models/01_mlp/mlp_cli.cpp`, `models/01_mlp/main.cpp`
 - **Target Build Files:** `models/01_mlp/CMakeLists.txt`, `models/CMakeLists.txt`, `tests/CMakeLists.txt`

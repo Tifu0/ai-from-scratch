@@ -1,6 +1,6 @@
 # Feature: Core Activation Modules
 
-- **Status:** `In Progress`
+- **Status:** `Implemented`
 - **Target Header:** `core/include/ai/activations.hpp`
 - **Target Source:** `core/src/activations.cpp`
 - **Target Tests:** `tests/test_activations.cpp`

@@ -1,6 +1,6 @@
 # Feature: Softmax and LogSoftmax Modules
 
-- **Status:** `In Progress`
+- **Status:** `Implemented`
 - **Target Header:** `core/include/ai/softmax.hpp`
 - **Target Source:** `core/src/softmax.cpp`
 - **Target Tests:** `tests/test_softmax.cpp`

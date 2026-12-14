@@ -1,6 +1,6 @@
 # Feature: Decoupled Optimizers (`Optimizer`, `SGD`, `Adam`, `AdamW`)
 
-- **Status:** `In Progress`
+- **Status:** `Implemented`
 - **Target Header:** `core/include/ai/optimizers.hpp`
 - **Target Source:** `core/src/optimizers.cpp`
 - **Target Tests:** `tests/test_optimizers.cpp`

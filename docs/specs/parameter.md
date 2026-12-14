@@ -1,6 +1,6 @@
 # Feature: Parameter
 
-- **Status:** `In Progress`
+- **Status:** `Implemented`
 - **Target Header:** `core/include/ai/parameter.hpp`
 - **Target Source:** `core/src/parameter.cpp`
 - **Target Tests:** `tests/test_parameter.cpp`

@@ -1,6 +1,6 @@
 # Feature: Structural Module Containers (`ModuleList`, `Sequential`, `Residual`)
 
-- **Status:** `In Progress`
+- **Status:** `Implemented`
 - **Target Header:** `core/include/ai/sequential.hpp`
 - **Target Source:** `core/src/sequential.cpp`
 - **Target Tests:** `tests/test_sequential.cpp`

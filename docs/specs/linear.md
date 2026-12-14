@@ -1,6 +1,6 @@
 # Feature: Linear Layer
 
-- **Status:** `In Progress`
+- **Status:** `Implemented`
 - **Target Header:** `core/include/ai/linear.hpp`, `core/include/ai/init.hpp`
 - **Target Source:** `core/src/linear.cpp`
 - **Target Tests:** `tests/test_linear.cpp`

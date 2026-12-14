@@ -1,6 +1,6 @@
 # Feature: Module
 
-- **Status:** `In Progress`
+- **Status:** `Implemented`
 - **Target Header:** `core/include/ai/module.hpp`
 - **Target Source:** `core/src/module.cpp`
 - **Target Tests:** `tests/test_module.cpp`

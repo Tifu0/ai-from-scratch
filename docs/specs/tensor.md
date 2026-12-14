@@ -1,6 +1,6 @@
 # Feature: N-D Row-Major Tensor System (`Tensor`, `IntTensor`, `TensorShape`, `batched_matmul`)
 
-- **Status:** `Draft`
+- **Status:** `Implemented`
 - **Target Header:** `core/include/ai/tensor.hpp`
 - **Target Source:** `core/src/tensor.cpp`
 - **Target Tests:** `tests/test_tensor.cpp`

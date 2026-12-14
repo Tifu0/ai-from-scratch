@@ -1,6 +1,6 @@
 # Feature: Dataset-Agnostic Data Loading & Mini-Batching (`Batch`, `Dataset`, `TensorDataset`, `DataLoader`, `MNISTLoader`)
 
-- **Status:** `In Progress`
+- **Status:** `Implemented`
 - **Target Header:** `core/include/ai/data.hpp`
 - **Target Source:** `core/src/data.cpp`
 - **Target Tests:** `tests/test_data.cpp`

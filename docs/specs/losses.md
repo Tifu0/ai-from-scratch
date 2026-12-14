@@ -1,6 +1,6 @@
 # Feature: Loss Functions (`NLLLoss`, `CrossEntropyLoss`, `MSELoss`)
 
-- **Status:** `In Progress`
+- **Status:** `Implemented`
 - **Target Header:** `core/include/ai/losses.hpp`
 - **Target Source:** `core/src/losses.cpp`
 - **Target Tests:** `tests/test_losses.cpp`

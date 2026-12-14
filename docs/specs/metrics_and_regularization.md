@@ -1,6 +1,6 @@
 # Feature: Regularization (`Dropout`) & Evaluation Metrics (`count_correct`, `accuracy`, `EvaluationResult`, `evaluate`)
 
-- **Status:** `In Progress`
+- **Status:** `Implemented`
 - **Target Headers:** `core/include/ai/regularization.hpp`, `core/include/ai/metrics.hpp`
 - **Target Sources:** `core/src/regularization.cpp`, `core/src/metrics.cpp`
 - **Target Tests:** `tests/test_regularization.cpp`, `tests/test_metrics.cpp`
