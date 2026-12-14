@@ -2,7 +2,9 @@
 
 #include "ai/activations.hpp"
 #include "ai/linear.hpp"
+#include "ai/optimizers.hpp"
 #include "ai/softmax.hpp"
+#include "grad_check.hpp"
 #include "test_utils.hpp"
 
 #include <algorithm>
@@ -28,6 +30,18 @@ static_assert(!std::is_move_constructible_v<ai::Sequential>,
               "ai::Sequential must not be move-constructible");
 static_assert(!std::is_move_assignable_v<ai::Sequential>,
               "ai::Sequential must not be move-assignable");
+static_assert(!std::is_base_of_v<ai::Module, ai::ModuleList>,
+              "ai::ModuleList must not inherit from ai::Module");
+static_assert(!std::is_copy_constructible_v<ai::ModuleList>,
+              "ai::ModuleList must not be copy-constructible");
+static_assert(!std::is_move_constructible_v<ai::ModuleList>,
+              "ai::ModuleList must not be move-constructible");
+static_assert(std::is_base_of_v<ai::Module, ai::Residual>,
+              "ai::Residual must inherit from ai::Module");
+static_assert(!std::is_copy_constructible_v<ai::Residual>,
+              "ai::Residual must not be copy-constructible");
+static_assert(!std::is_move_constructible_v<ai::Residual>,
+              "ai::Residual must not be move-constructible");
 
 template <typename ExceptionType, typename Fn>
 void expect_throws(Fn&& fn, const char* message) {
@@ -552,6 +566,221 @@ void test_no_grad_guard_skips_cache_mutation() {
           "Sequential::forward() under NoGradGuard must match grad-enabled output");
 }
 
+class SharedRef2DModule final : public ai::Module {
+public:
+    explicit SharedRef2DModule(ai::Parameter* shared_a, ai::Parameter* own_b = nullptr)
+        : shared_a_(shared_a), own_b_(own_b) {}
+
+    Eigen::MatrixXf forward(const Eigen::MatrixXf& input) override { return input; }
+    Eigen::MatrixXf backward(const Eigen::MatrixXf& grad_output) override { return grad_output; }
+
+    std::vector<ai::Parameter*> parameters() override {
+        if (own_b_ != nullptr) {
+            return {shared_a_, own_b_};
+        }
+        return {shared_a_};
+    }
+
+private:
+    ai::Parameter* shared_a_;
+    ai::Parameter* own_b_;
+};
+
+class Nonlinear3DTensorBlock final : public ai::Module {
+public:
+    explicit Nonlinear3DTensorBlock(float scale) : scale_(scale) {}
+
+    ai::Tensor forward(const ai::Tensor& input) override {
+        if (ai::is_grad_enabled()) {
+            cached_input_.copy_from(input);
+        }
+        const ai::Tensor ic = input.contiguous();
+        ai::Tensor out(ic.shape());
+        const float* pi = ic.data();
+        float* po = out.data();
+        for (std::size_t i = 0; i < ic.numel(); ++i) {
+            po[i] = scale_ * pi[i] * pi[i];
+        }
+        return out;
+    }
+
+    ai::Tensor backward(const ai::Tensor& grad_output) override {
+        if (cached_input_.empty()) {
+            throw std::logic_error("Nonlinear3DTensorBlock::backward before forward");
+        }
+        const ai::Tensor dc = grad_output.contiguous();
+        ai::Tensor dx(cached_input_.shape());
+        const float* px = cached_input_.data();
+        const float* pdy = dc.data();
+        float* pdx = dx.data();
+        for (std::size_t i = 0; i < cached_input_.numel(); ++i) {
+            pdx[i] = pdy[i] * 2.0f * scale_ * px[i];
+        }
+        return dx;
+    }
+
+private:
+    float scale_;
+    ai::Tensor cached_input_;
+};
+
+class ShapeChangingTensorBlock final : public ai::Module {
+public:
+    ai::Tensor forward(const ai::Tensor& input) override {
+        return ai::Tensor(ai::TensorShape({input.dim(0), input.dim(1) + 1}), 1.0f);
+    }
+    ai::Tensor backward(const ai::Tensor& grad_output) override { return grad_output; }
+};
+
+void test_module_list_and_parameter_deduplication() {
+    ai::ModuleList list;
+    AI_CHECK_MSG(list.empty() && list.size() == 0 && list.is_training(),
+                 "default ModuleList must be empty and in training mode");
+
+    ai::test::expect_throws<std::invalid_argument>(
+        [&]() { list.add(nullptr); },
+        "ModuleList::add(nullptr) must throw");
+    ai::test::expect_throws<std::invalid_argument>(
+        []() {
+            std::vector<std::unique_ptr<ai::Module>> mods;
+            mods.push_back(std::make_unique<ai::ReLU>());
+            mods.push_back(nullptr);
+            ai::ModuleList bad(std::move(mods));
+        },
+        "ModuleList vector constructor with nullptr must throw");
+
+    ai::Parameter shared_w(2, 2);
+    ai::Parameter unique_w1(1, 2);
+    ai::Parameter unique_w2(2, 1);
+
+    auto& first = list.add<SharedRef2DModule>(&shared_w, &unique_w1);
+    list.add<SharedRef2DModule>(&unique_w2);
+    list.add<SharedRef2DModule>(&shared_w);  // duplicate reference
+    AI_CHECK_MSG(list.size() == 3 && !list.empty(), "ModuleList size mismatch");
+    AI_CHECK_MSG(&list.at(0) == &first && &list[0] == &first, "ModuleList indexing mismatch");
+
+    ai::test::expect_throws<std::out_of_range>(
+        [&]() { static_cast<void>(list.at(3)); },
+        "ModuleList::at out of range must throw");
+
+    std::size_t iter_count = 0;
+    for (const auto& mod : list) {
+        AI_CHECK_MSG(mod != nullptr, "ModuleList range iteration element must not be null");
+        ++iter_count;
+    }
+    AI_CHECK_MSG(iter_count == 3, "ModuleList range iteration count mismatch");
+
+    const std::vector<ai::Parameter*> list_params = list.parameters();
+    AI_CHECK_MSG(list_params.size() == 3, "ModuleList::parameters() must deduplicate shared Parameter*");
+    AI_CHECK_MSG(list_params[0] == &shared_w && list_params[1] == &unique_w1 &&
+                     list_params[2] == &unique_w2,
+                 "ModuleList::parameters() must preserve first-appearance order");
+
+    // Must construct Optimizer cleanly without duplicate Parameter* exception
+    ai::SGD opt(list_params, 0.1f);
+    AI_CHECK_MSG(opt.parameters().size() == 3, "Optimizer bound to deduplicated ModuleList failed");
+
+    shared_w.grad.setConstant(3.0f);
+    list.zero_grad();
+    AI_CHECK_MSG(shared_w.grad.isZero(0.0f), "ModuleList::zero_grad must reset parameters");
+
+    list.set_training(false);
+    AI_CHECK_MSG(!list.is_training() && !list[0].is_training() && !list[2].is_training(),
+                 "ModuleList::set_training(false) must propagate");
+    list.add<ai::ReLU>();
+    AI_CHECK_MSG(!list[3].is_training(), "ModuleList::add must sync training mode");
+
+    // Sequential deduplication test
+    ai::Sequential seq;
+    seq.add<SharedRef2DModule>(&shared_w, &unique_w1);
+    seq.add<SharedRef2DModule>(&shared_w, &unique_w2);
+    const std::vector<ai::Parameter*> seq_params = seq.parameters();
+    AI_CHECK_MSG(seq_params.size() == 3 && seq_params[0] == &shared_w &&
+                     seq_params[1] == &unique_w1 && seq_params[2] == &unique_w2,
+                 "Sequential::parameters() must deduplicate in first-appearance order");
+}
+
+void test_residual_nd_and_finite_diff() {
+    ai::test::expect_throws<std::invalid_argument>(
+        []() { ai::Residual bad(nullptr); },
+        "Residual(nullptr) must throw");
+
+    ai::Residual bad_shape_res(std::make_unique<ShapeChangingTensorBlock>());
+    ai::test::expect_throws<std::invalid_argument>(
+        [&]() {
+            static_cast<void>(
+                bad_shape_res.forward(ai::Tensor(ai::TensorShape({2, 3}), 1.0f)));
+        },
+        "Residual::forward must throw when block output shape differs from input shape");
+    ai::test::expect_throws<std::logic_error>(
+        [&]() {
+            static_cast<void>(
+                bad_shape_res.backward(ai::Tensor(ai::TensorShape({2, 3}), 1.0f)));
+        },
+        "Residual::backward after failed forward must throw std::logic_error");
+
+    // 3D Tensor Residual forward/backward + finite-diff verifying dL/dx = dL/dy + dF/dx
+    ai::Residual res(std::make_unique<Nonlinear3DTensorBlock>(0.5f));
+    ai::Tensor x(ai::TensorShape({2, 3, 4}),
+                 std::vector<float>{
+                     -0.8f, 0.2f, 0.5f, -0.3f, 0.7f, -0.4f, 0.1f, 0.9f,
+                     -0.2f, 0.6f, -0.7f, 0.3f, 0.4f, -0.5f, 0.8f, -0.1f,
+                     0.3f, -0.9f, 0.2f, 0.6f, -0.4f, 0.7f, -0.2f, 0.5f});
+    ai::Tensor upstream(ai::TensorShape({2, 3, 4}),
+                        std::vector<float>{
+                            0.3f, -0.5f, 0.2f, 0.7f, -0.4f, 0.6f, -0.1f, 0.8f,
+                            0.5f, -0.2f, 0.4f, -0.6f, 0.1f, 0.9f, -0.3f, 0.2f,
+                            -0.7f, 0.4f, 0.3f, -0.5f, 0.6f, -0.8f, 0.1f, 0.4f});
+
+    // NoGradGuard check on Residual
+    ai::Tensor y_ng;
+    {
+        ai::NoGradGuard guard;
+        y_ng = res.forward(x);
+    }
+    ai::test::expect_throws<std::logic_error>(
+        [&]() { static_cast<void>(res.backward(upstream)); },
+        "Residual::backward after NoGradGuard-only forward must throw std::logic_error");
+
+    const ai::Tensor y = res.forward(x);
+    AI_CHECK_MSG(ai::test::tensors_approx_equal(y, y_ng, 1e-6f, 0.0f),
+                 "Residual NoGradGuard forward output mismatch");
+    const ai::Tensor dx = res.backward(upstream);
+    AI_CHECK_MSG(dx.shape() == x.shape(), "Residual 3D backward shape mismatch");
+
+    ai::test::check_finite_diff(
+        x,
+        dx,
+        [&]() { return ai::test::weighted_loss(res.forward(x), upstream); },
+        1e-3f,
+        1e-3f,
+        2e-3f,
+        "Residual 3D finite-difference mismatch (dL/dx != dL/dy + dF/dx)");
+
+    // Error paths on Residual backward
+    ai::test::expect_throws<std::invalid_argument>(
+        [&]() {
+            static_cast<void>(res.backward(ai::Tensor(ai::TensorShape({2, 3, 5}), 1.0f)));
+        },
+        "Residual::backward with mismatched grad_output shape must throw");
+
+    // Residual wrapping Linear + training propagation + parameter deduplication
+    ai::Residual linear_res(
+        std::make_unique<ai::Linear>(3, 3, ai::InitStrategy::Xavier, 42U, true));
+    AI_CHECK_MSG(linear_res.parameters().size() == 2, "Residual::parameters() mismatch");
+    linear_res.set_training(false);
+    AI_CHECK_MSG(!linear_res.is_training() && !linear_res.block().is_training(),
+                 "Residual::set_training(false) must propagate to child block");
+
+    const ai::Tensor x2d(ai::TensorShape({2, 3}),
+                         std::vector<float>{0.1f, -0.2f, 0.3f, -0.4f, 0.5f, -0.6f});
+    const ai::Tensor y2d = linear_res.forward(x2d);
+    AI_CHECK_MSG(y2d.shape() == ai::TensorShape({2, 3}), "Residual(Linear) 2D forward shape mismatch");
+    const ai::Tensor dx2d = linear_res.backward(
+        ai::Tensor(ai::TensorShape({2, 3}), std::vector<float>{1, 1, 1, 1, 1, 1}));
+    AI_CHECK_MSG(dx2d.shape() == ai::TensorShape({2, 3}), "Residual(Linear) 2D backward shape mismatch");
+}
+
 }  // namespace
 
 int main() {
@@ -562,6 +791,8 @@ int main() {
     test_error_handling();
     test_end_to_end_finite_difference_gradients();
     test_no_grad_guard_skips_cache_mutation();
+    test_module_list_and_parameter_deduplication();
+    test_residual_nd_and_finite_diff();
 
     std::cout << "Sequential tests passed.\n";
     return 0;

@@ -1,4 +1,5 @@
 #include "ai/module.hpp"
+#include "grad_check.hpp"
 #include "test_utils.hpp"
 
 #include <cstdlib>
@@ -270,6 +271,23 @@ void test_no_grad_guard_nesting_exceptions_and_threads() {
     AI_CHECK_MSG(ai::is_grad_enabled(), "grad must be restored across exception unwinding");
 }
 
+void test_collect_unique_parameters_deduplication_and_null_error() {
+    ai::Parameter p1(2, 2);
+    ai::Parameter p2(1, 3);
+    ai::Parameter p3(3, 1);
+
+    std::vector<ai::Parameter*> raw = {&p2, &p1, &p2, &p3, &p1};
+    const std::vector<ai::Parameter*> unique = ai::collect_unique_parameters(raw);
+    AI_CHECK_MSG(unique.size() == 3, "collect_unique_parameters must deduplicate");
+    AI_CHECK_MSG(unique[0] == &p2 && unique[1] == &p1 && unique[2] == &p3,
+                 "collect_unique_parameters must preserve first-appearance order");
+
+    const std::vector<ai::Parameter*> with_null = {&p1, nullptr, &p2};
+    ai::test::expect_throws<std::logic_error>(
+        [&]() { static_cast<void>(ai::collect_unique_parameters(with_null)); },
+        "collect_unique_parameters must throw std::logic_error on nullptr");
+}
+
 }  // namespace
 
 int main() {
@@ -278,6 +296,7 @@ int main() {
     test_training_mode_switching();
     test_null_parameter_pointer_error();
     test_no_grad_guard_nesting_exceptions_and_threads();
+    test_collect_unique_parameters_deduplication_and_null_error();
 
     std::cout << "Module tests passed.\n";
     return 0;

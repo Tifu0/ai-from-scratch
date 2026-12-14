@@ -6,8 +6,10 @@
 #pragma once
 
 #include "ai/parameter.hpp"
+#include "ai/tensor.hpp"
 
 #include <Eigen/Core>
+#include <span>
 #include <vector>
 
 namespace ai {
@@ -15,10 +17,10 @@ namespace ai {
 /**
  * @brief Abstract base interface for differentiable neural network modules.
  *
- * Subclasses implement batched forward and backward passes over Eigen matrices
- * and expose trainable Parameter instances via non-owning pointers. Copying and
- * moving are disabled to prevent object slicing and preserve Parameter address
- * stability across external optimizers.
+ * Subclasses implement batched forward and backward passes over N-D Row-Major
+ * ai::Tensor inputs and expose trainable Parameter instances via non-owning pointers.
+ * Copying and moving are disabled to prevent object slicing and preserve Parameter
+ * address stability across external optimizers.
  */
 class Module {
 public:
@@ -30,7 +32,7 @@ public:
     /**
      * @brief Virtual destructor enabling safe polymorphic deletion.
      */
-    virtual ~Module() = default;
+    virtual ~Module() = 0;
 
     Module(const Module&) = delete;
     Module& operator=(const Module&) = delete;
@@ -38,18 +40,32 @@ public:
     Module& operator=(Module&&) = delete;
 
     /**
-     * @brief Computes the batched forward pass from input activations.
-     * @param input Input batch matrix, typically of shape (B, D_in).
-     * @return Output batch matrix, typically of shape (B, D_out).
+     * @brief Computes the batched forward pass from N-D Tensor input activations.
+     * @param input Input activation tensor.
+     * @return Output activation tensor.
      */
-    virtual Eigen::MatrixXf forward(const Eigen::MatrixXf& input) = 0;
+    virtual Tensor forward(const Tensor& input);
 
     /**
-     * @brief Computes input gradients and accumulates parameter gradients.
+     * @brief Computes input gradients and accumulates parameter gradients for N-D Tensors.
+     * @param grad_output Upstream gradient tensor matching the forward output shape.
+     * @return Gradient tensor with respect to the module input.
+     */
+    virtual Tensor backward(const Tensor& grad_output);
+
+    /**
+     * @brief Transitional 2D matrix forward pass bridge (removed after layer migration).
+     * @param input Input batch matrix of shape (B, D_in).
+     * @return Output batch matrix of shape (B, D_out).
+     */
+    virtual Eigen::MatrixXf forward(const Eigen::MatrixXf& input);
+
+    /**
+     * @brief Transitional 2D matrix backward pass bridge (removed after layer migration).
      * @param grad_output Upstream gradient matrix matching forward output shape.
      * @return Gradient matrix with respect to the module input.
      */
-    virtual Eigen::MatrixXf backward(const Eigen::MatrixXf& grad_output) = 0;
+    virtual Eigen::MatrixXf backward(const Eigen::MatrixXf& grad_output);
 
     /**
      * @brief Returns mutable non-owning pointers to owned trainable parameters.
@@ -78,6 +94,15 @@ public:
 private:
     bool training_{true};
 };
+
+/**
+ * @brief Deduplicates parameter pointers while validating non-null entries and preserving order.
+ * @param params Non-owning span of Parameter pointers collected from child modules.
+ * @return Vector containing each unique Parameter* in deterministic first-appearance order.
+ * @throws std::logic_error If any pointer in params is nullptr.
+ */
+[[nodiscard]] std::vector<Parameter*> collect_unique_parameters(
+    std::span<Parameter* const> params);
 
 /**
  * @brief Reports whether backward activation caching is enabled on the current thread.
