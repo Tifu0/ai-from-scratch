@@ -1,6 +1,6 @@
 # Feature: Core Model/Optimizer Factories and Generic Training Engine
 
-- **Status:** `Implemented`
+- **Status:** `In Progress`
 - **Target Headers:** `core/include/ai/factories.hpp`, `core/include/ai/trainer.hpp`
 - **Target Sources:** `core/src/factories.cpp`, `core/src/trainer.cpp`, `core/src/classification_epoch.hpp`, `core/src/metrics.cpp`
 - **Target Tests:** `tests/test_trainer.cpp` (always enabled, including under `-DAI_BUILD_MODELS=OFF`)
@@ -14,7 +14,7 @@
   - Support for gradient accumulation (`grad_accum_steps`, including exact scaling on trailing partial accumulation windows and partial micro-batches), optional gradient norm clipping (`max_grad_norm`), per-step or per-epoch LR scheduling, and per-optimizer-step callbacks.
   - Unifying the sample-weighted classification epoch accumulation loop inside `core/src/classification_epoch.hpp` so `ai::fit` and `ai::evaluate` (`core/src/metrics.cpp`) share one verified implementation (with `ai::evaluate` running under `ai::NoGradGuard`).
 - **Out of scope (deferred to later stages):**
-  - 3D/4D `Tensor` shape abstractions, model/optimizer checkpoint serialization, and regression (`MSELoss`) trainer overloads.
+  - Model/optimizer checkpoint serialization and regression (`MSELoss`) trainer overloads.
 
 ## 2. Public API & Contracts
 Namespace: `ai`
@@ -87,17 +87,19 @@ Namespace: `ai`
 
 ### 2.3 Shared Internal Weighted Epoch Loop (`core/src/classification_epoch.hpp`)
 - Parameterized internal helper `run_classification_epoch` shared by `core/src/metrics.cpp` (`evaluate`) and `core/src/trainer.cpp` (`fit`).
+- Reuses a single `Batch` object across the entire epoch via `loader.next(batch)` to avoid per-batch heap reallocations.
 - When passed `Optimizer* optimizer != nullptr`:
   - Accumulates gradients across windows of up to `grad_accum_steps` micro-batches (with trailing partial windows of size `W <= grad_accum_steps` at epoch end).
-  - Calls `optimizer->zero_grad()` only at the beginning of each accumulation window (and at window end after `step()` if any micro-batches remain in subsequent windows).
-  - For `Reduction::Mean` without `ignore_index`, pre-scales the backward loss gradient for micro-batch `m` by `batch_samples / window_total_samples` (equals `1 / K` when all `K` micro-batches in the window share size `B`, and `B_m / sum(B_j)` on trailing partial windows or trailing partial batches) so accumulated parameter gradients match a single effective batch of size `window_total_samples` identically. When `ignore_index` is engaged under `Reduction::Mean`, scales `loss_fn.backward()` by `valid_samples` and normalizes accumulated parameter gradients by `1 / window_valid_samples` before clipping. Under `Reduction::Sum`, passes unscaled `loss_fn.backward()`.
+  - Calls `optimizer->zero_grad()` only at the beginning of each accumulation window.
+  - Scales `loss_fn.backward()` gradients via vectorized `Eigen::Map<Eigen::ArrayXf>` over contiguous tensor elements before passing them to `model.backward(...)` (or normalizes accumulated `param->grad` elements in `double`-computed scale when `ignore_index` is engaged under `Reduction::Mean`).
   - At the end of each accumulation window: optionally applies `clip_grad_norm(optimizer->parameters(), *max_grad_norm)` (recording `grad_norm`), calls `optimizer->step()`, invokes `on_step` with `StepMetrics` (reporting `lr` used for the step), and if `scheduler != nullptr && scheduler_step_mode == PerStep`, calls `scheduler->step()`.
 - When passed `optimizer == nullptr`, runs forward and loss computation only (under `evaluate`'s RAII `TrainingModeGuard` and `NoGradGuard`).
 - Accumulates sample-weighted loss in 64-bit `double` precision using active non-ignored sample counts (returning `0.0f` when total active samples is `0`), counts top-1 predictions via `count_correct(..., ignore_index)`, and returns an `EvaluationResult`.
 
 ## 3. Tensor / Matrix Shapes & Memory Layout
-- Input mini-batches from `DataLoader` have shape `(B_actual, D)` in `Eigen::MatrixXf` with integer targets of length `B_actual`, where `1 <= B_actual <= config.batch_size`.
-- `model.forward(batch.inputs)` must return `(B_actual, C)` logits (for `CrossEntropyLoss`) or log-probabilities (for `NLLLoss`) with `C >= 1`.
+- Input mini-batches from `DataLoader` have Row-Major `Tensor` shape `(B_actual, ...sample_shape)` (e.g., `(B_actual, D)`) with `IntTensor` targets of shape `(B_actual, ...)` (`1 <= B_actual <= config.batch_size`).
+- `model.forward(batch.inputs)` must return `(B_actual, ..., C)` logits (for `CrossEntropyLoss`) or log-probabilities (for `NLLLoss`) whose leading dimensions match `batch.targets.shape()`.
+- Validation and test datasets must match both `train_dataset.feature_dim()` and `train_dataset.sample_shape()`.
 - Non-owning references and pointers (`Module&`, `Optimizer&`, `const Dataset&`, `val_dataset`, `test_dataset`) must remain valid for the full duration of `fit(...)`; `build_optimizer` stores non-owning `Parameter*` pointers whose owning `Module` must outlive the returned `Optimizer`.
 
 ## 4. Mathematical Formulation & Numerical Invariants
