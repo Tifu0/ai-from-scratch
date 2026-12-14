@@ -1,4 +1,5 @@
 #include "ai/tensor.hpp"
+#include "grad_check.hpp"
 #include "test_utils.hpp"
 
 #include <algorithm>
@@ -29,34 +30,6 @@ static_assert(!std::is_constructible_v<ai::IntTensor, ai::Tensor>,
 static_assert(std::is_trivially_copyable_v<ai::TensorShape>,
               "ai::TensorShape must be stack-only and trivially copyable");
 
-template <typename ExceptionType, typename Fn>
-void expect_throws(Fn&& fn, const char* message) {
-    bool threw = false;
-    try {
-        fn();
-    } catch (const ExceptionType&) {
-        threw = true;
-    }
-    AI_CHECK_MSG(threw, message);
-}
-
-bool approx_equal(float a, float b, float abs_tol = 1e-4f, float rel_tol = 1e-3f) {
-    const float diff = std::abs(a - b);
-    const float scale = std::max(std::abs(a), std::abs(b));
-    return diff <= abs_tol || diff <= rel_tol * scale;
-}
-
-float weighted_sum(const ai::Tensor& t, const ai::Tensor& w) {
-    AI_CHECK_MSG(t.shape() == w.shape(), "weighted_sum shapes must match");
-    const ai::Tensor tc = t.contiguous();
-    const ai::Tensor wc = w.contiguous();
-    double sum = 0.0;
-    for (std::size_t i = 0; i < tc.numel(); ++i) {
-        sum += static_cast<double>(tc.data()[i]) * static_cast<double>(wc.data()[i]);
-    }
-    return static_cast<float>(sum);
-}
-
 void test_tensor_shape_and_limits() {
     const ai::TensorShape empty_shape;
     AI_CHECK_MSG(empty_shape.rank() == 0, "default TensorShape rank must be 0");
@@ -77,23 +50,23 @@ void test_tensor_shape_and_limits() {
     AI_CHECK_MSG(zero_dim.rank() == 2 && zero_dim.numel() == 0 && zero_dim.empty(),
                  "zero-dim shape must report empty with rank 2");
 
-    expect_throws<std::out_of_range>(
+    ai::test::expect_throws<std::out_of_range>(
         [&]() { static_cast<void>(max_shape.at(8)); },
         "TensorShape::at out of range must throw");
 
     const std::array<std::size_t, 9> too_many_dims = {1, 1, 1, 1, 1, 1, 1, 1, 1};
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(ai::TensorShape(too_many_dims)); },
         "TensorShape with rank > 8 must throw");
 
     const std::size_t big = std::numeric_limits<std::size_t>::max() / 2U + 1U;
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(ai::TensorShape({big, 4U})); },
         "TensorShape product overflow must throw");
 
     const std::size_t over_index =
         static_cast<std::size_t>(std::numeric_limits<Eigen::Index>::max()) / 2U + 2U;
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(ai::TensorShape({over_index, 3U})); },
         "TensorShape product exceeding Eigen::Index max must throw");
 }
@@ -124,15 +97,15 @@ void test_construction_and_int_tensor() {
     ids.at({1, 0}) = 99;
     AI_CHECK_MSG(ids.data()[3] == 99, "IntTensor row-major offset mismatch");
 
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         []() {
             static_cast<void>(ai::Tensor(ai::TensorShape({2, 2}), std::vector<float>{1.0f, 2.0f}));
         },
         "Tensor vector constructor with mismatched size must throw");
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(ids.at({0})); },
         "at() with wrong rank must throw");
-    expect_throws<std::out_of_range>(
+    ai::test::expect_throws<std::out_of_range>(
         [&]() { static_cast<void>(ids.at({2, 0})); },
         "at() with out-of-range index must throw");
 }
@@ -203,10 +176,10 @@ void test_permute_slice_and_contiguous() {
         }
     }
 
-    expect_throws<std::logic_error>(
+    ai::test::expect_throws<std::logic_error>(
         [&]() { static_cast<void>(p.view(ai::TensorShape({24}))); },
         "view() on non-contiguous tensor must throw std::logic_error");
-    expect_throws<std::logic_error>(
+    ai::test::expect_throws<std::logic_error>(
         [&]() { static_cast<void>(p.flatten_last_dim()); },
         "flatten_last_dim() on non-contiguous tensor must throw std::logic_error");
 
@@ -420,14 +393,14 @@ void test_batched_matmul_and_gradients() {
             });
         const ai::Tensor out = ai::batched_matmul(lhs, rhs);
         AI_CHECK_MSG(out.shape() == ai::TensorShape({2, 2, 2}), "3D batched_matmul output shape mismatch");
-        AI_CHECK_MSG(approx_equal(out.at({0, 0, 0}), 4.0f), "b0 (0,0) mismatch");
-        AI_CHECK_MSG(approx_equal(out.at({0, 0, 1}), -1.0f), "b0 (0,1) mismatch");
-        AI_CHECK_MSG(approx_equal(out.at({0, 1, 0}), 10.0f), "b0 (1,0) mismatch");
-        AI_CHECK_MSG(approx_equal(out.at({0, 1, 1}), -1.0f), "b0 (1,1) mismatch");
-        AI_CHECK_MSG(approx_equal(out.at({1, 0, 0}), 0.0f), "b1 (0,0) mismatch");
-        AI_CHECK_MSG(approx_equal(out.at({1, 0, 1}), 3.5f), "b1 (0,1) mismatch");
-        AI_CHECK_MSG(approx_equal(out.at({1, 1, 0}), 3.0f), "b1 (1,0) mismatch");
-        AI_CHECK_MSG(approx_equal(out.at({1, 1, 1}), -7.5f), "b1 (1,1) mismatch");
+        AI_CHECK_MSG(ai::test::approx_equal(out.at({0, 0, 0}), 4.0f, 1e-4f, 1e-3f), "b0 (0,0) mismatch");
+        AI_CHECK_MSG(ai::test::approx_equal(out.at({0, 0, 1}), -1.0f, 1e-4f, 1e-3f), "b0 (0,1) mismatch");
+        AI_CHECK_MSG(ai::test::approx_equal(out.at({0, 1, 0}), 10.0f, 1e-4f, 1e-3f), "b0 (1,0) mismatch");
+        AI_CHECK_MSG(ai::test::approx_equal(out.at({0, 1, 1}), -1.0f, 1e-4f, 1e-3f), "b0 (1,1) mismatch");
+        AI_CHECK_MSG(ai::test::approx_equal(out.at({1, 0, 0}), 0.0f, 1e-4f, 1e-3f), "b1 (0,0) mismatch");
+        AI_CHECK_MSG(ai::test::approx_equal(out.at({1, 0, 1}), 3.5f, 1e-4f, 1e-3f), "b1 (0,1) mismatch");
+        AI_CHECK_MSG(ai::test::approx_equal(out.at({1, 1, 0}), 3.0f, 1e-4f, 1e-3f), "b1 (1,0) mismatch");
+        AI_CHECK_MSG(ai::test::approx_equal(out.at({1, 1, 1}), -7.5f, 1e-4f, 1e-3f), "b1 (1,1) mismatch");
     }
 
     // 3D finite-difference gradient check (including non-contiguous permuted rhs)
@@ -450,32 +423,26 @@ void test_batched_matmul_and_gradients() {
         AI_CHECK_MSG(grads.d_lhs.shape() == lhs.shape(), "3D d_lhs shape mismatch");
         AI_CHECK_MSG(grads.d_rhs.shape() == rhs.shape(), "3D d_rhs shape mismatch");
 
-        constexpr float eps = 1e-3f;
-        for (std::size_t i = 0; i < lhs.numel(); ++i) {
-            const float orig = lhs.data()[i];
-            lhs.data()[i] = orig + eps;
-            const float lp = weighted_sum(ai::batched_matmul(lhs, rhs), upstream);
-            lhs.data()[i] = orig - eps;
-            const float lm = weighted_sum(ai::batched_matmul(lhs, rhs), upstream);
-            lhs.data()[i] = orig;
-            const float num = (lp - lm) / (2.0f * eps);
-            AI_CHECK_MSG(approx_equal(grads.d_lhs.data()[i], num, 1e-3f, 2e-3f),
-                         "3D batched_matmul d_lhs finite diff mismatch");
-        }
+        ai::test::check_finite_diff(
+            lhs,
+            grads.d_lhs,
+            [&]() { return ai::test::weighted_loss(ai::batched_matmul(lhs, rhs), upstream); },
+            1e-3f,
+            1e-3f,
+            2e-3f,
+            "3D batched_matmul d_lhs finite diff mismatch");
 
-        // Check d_rhs against rhs_raw perturbations (permuted back)
         ai::Tensor rhs_contig = rhs.contiguous();
-        for (std::size_t i = 0; i < rhs_contig.numel(); ++i) {
-            const float orig = rhs_contig.data()[i];
-            rhs_contig.data()[i] = orig + eps;
-            const float lp = weighted_sum(ai::batched_matmul(lhs, rhs_contig), upstream);
-            rhs_contig.data()[i] = orig - eps;
-            const float lm = weighted_sum(ai::batched_matmul(lhs, rhs_contig), upstream);
-            rhs_contig.data()[i] = orig;
-            const float num = (lp - lm) / (2.0f * eps);
-            AI_CHECK_MSG(approx_equal(grads.d_rhs.data()[i], num, 1e-3f, 2e-3f),
-                         "3D batched_matmul d_rhs finite diff mismatch");
-        }
+        ai::test::check_finite_diff(
+            rhs_contig,
+            grads.d_rhs,
+            [&]() {
+                return ai::test::weighted_loss(ai::batched_matmul(lhs, rhs_contig), upstream);
+            },
+            1e-3f,
+            1e-3f,
+            2e-3f,
+            "3D batched_matmul d_rhs finite diff mismatch");
     }
 
     // 4D finite-difference gradient check: (2, 2, 3, 4) x (2, 2, 4, 3) -> (2, 2, 3, 3)
@@ -497,29 +464,60 @@ void test_batched_matmul_and_gradients() {
         AI_CHECK_MSG(grads.d_lhs.shape() == lhs.shape(), "4D d_lhs shape mismatch");
         AI_CHECK_MSG(grads.d_rhs.shape() == rhs.shape(), "4D d_rhs shape mismatch");
 
-        constexpr float eps = 1e-3f;
-        for (std::size_t i = 0; i < lhs.numel(); ++i) {
-            const float orig = lhs.data()[i];
-            lhs.data()[i] = orig + eps;
-            const float lp = weighted_sum(ai::batched_matmul(lhs, rhs), upstream);
-            lhs.data()[i] = orig - eps;
-            const float lm = weighted_sum(ai::batched_matmul(lhs, rhs), upstream);
-            lhs.data()[i] = orig;
-            const float num = (lp - lm) / (2.0f * eps);
-            AI_CHECK_MSG(approx_equal(grads.d_lhs.data()[i], num, 1e-3f, 2e-3f),
-                         "4D batched_matmul d_lhs finite diff mismatch");
-        }
-        for (std::size_t i = 0; i < rhs.numel(); ++i) {
-            const float orig = rhs.data()[i];
-            rhs.data()[i] = orig + eps;
-            const float lp = weighted_sum(ai::batched_matmul(lhs, rhs), upstream);
-            rhs.data()[i] = orig - eps;
-            const float lm = weighted_sum(ai::batched_matmul(lhs, rhs), upstream);
-            rhs.data()[i] = orig;
-            const float num = (lp - lm) / (2.0f * eps);
-            AI_CHECK_MSG(approx_equal(grads.d_rhs.data()[i], num, 1e-3f, 2e-3f),
-                         "4D batched_matmul d_rhs finite diff mismatch");
-        }
+        ai::test::check_finite_diff(
+            lhs,
+            grads.d_lhs,
+            [&]() { return ai::test::weighted_loss(ai::batched_matmul(lhs, rhs), upstream); },
+            1e-3f,
+            1e-3f,
+            2e-3f,
+            "4D batched_matmul d_lhs finite diff mismatch");
+        ai::test::check_finite_diff(
+            rhs,
+            grads.d_rhs,
+            [&]() { return ai::test::weighted_loss(ai::batched_matmul(lhs, rhs), upstream); },
+            1e-3f,
+            1e-3f,
+            2e-3f,
+            "4D batched_matmul d_rhs finite diff mismatch");
+    }
+
+    // Large 4D directional finite-difference check: (2, 4, 8, 8) x (2, 4, 8, 6)
+    {
+        std::mt19937 rng(2026U);
+        std::uniform_real_distribution<float> dist(-0.75f, 0.75f);
+        std::vector<float> a_vals(2 * 4 * 8 * 8);
+        std::vector<float> b_vals(2 * 4 * 8 * 6);
+        std::vector<float> u_vals(2 * 4 * 8 * 6);
+        for (float& v : a_vals) v = dist(rng);
+        for (float& v : b_vals) v = dist(rng);
+        for (float& v : u_vals) v = dist(rng);
+
+        ai::Tensor lhs(ai::TensorShape({2, 4, 8, 8}), a_vals);
+        ai::Tensor rhs(ai::TensorShape({2, 4, 8, 6}), b_vals);
+        const ai::Tensor upstream(ai::TensorShape({2, 4, 8, 6}), u_vals);
+
+        const ai::BatchedMatmulGrads grads = ai::batched_matmul_backward(upstream, lhs, rhs);
+        ai::test::check_directional_finite_diff(
+            lhs,
+            grads.d_lhs,
+            [&]() { return ai::test::weighted_loss(ai::batched_matmul(lhs, rhs), upstream); },
+            101U,
+            4,
+            1e-3f,
+            1e-3f,
+            2e-3f,
+            "4D large directional d_lhs mismatch");
+        ai::test::check_directional_finite_diff(
+            rhs,
+            grads.d_rhs,
+            [&]() { return ai::test::weighted_loss(ai::batched_matmul(lhs, rhs), upstream); },
+            202U,
+            4,
+            1e-3f,
+            1e-3f,
+            2e-3f,
+            "4D large directional d_rhs mismatch");
     }
 }
 
@@ -528,52 +526,52 @@ void test_error_paths() {
     const ai::Tensor t2d(ai::TensorShape({2, 3}), 1.0f);
     const ai::Tensor t1d(ai::TensorShape({6}), 1.0f);
 
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(empty_t.as_row_major_matrix(1, 1)); },
         "as_row_major_matrix on empty tensor must throw");
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(t2d.as_row_major_matrix(0, 6)); },
         "as_row_major_matrix with 0 rows must throw");
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(t2d.as_row_major_matrix(2, 2)); },
         "as_row_major_matrix with numel mismatch must throw");
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(t1d.flatten_last_dim()); },
         "flatten_last_dim on rank-1 tensor must throw");
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(t2d.as_vector()); },
         "as_vector on rank-2 tensor must throw");
 
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(t2d.view(ai::TensorShape({2, 2}))); },
         "view with wrong numel must throw");
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(t2d.view(ai::TensorShape{})); },
         "view with empty shape on non-empty tensor must throw");
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(t2d.reshape(ai::TensorShape({5}))); },
         "reshape with wrong numel must throw");
 
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(empty_t.permute({})); },
         "permute on rank-0 tensor must throw");
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(t2d.permute({0})); },
         "permute with wrong axes count must throw");
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(t2d.permute({0, 0})); },
         "permute with duplicate axes must throw");
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(t2d.permute({0, 2})); },
         "permute with out-of-range axis must throw");
 
-    expect_throws<std::out_of_range>(
+    ai::test::expect_throws<std::out_of_range>(
         [&]() { static_cast<void>(t2d.slice(2, 0, 1)); },
         "slice with axis >= rank must throw");
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(t2d.slice(0, 1, 1)); },
         "slice with start == end must throw");
-    expect_throws<std::out_of_range>(
+    ai::test::expect_throws<std::out_of_range>(
         [&]() { static_cast<void>(t2d.slice(0, 0, 3)); },
         "slice with end > dim must throw");
 
@@ -585,22 +583,22 @@ void test_error_paths() {
     const ai::Tensor a5(ai::TensorShape({1, 2, 1, 3, 4}), 1.0f);
     const ai::Tensor b5(ai::TensorShape({1, 2, 1, 4, 2}), 1.0f);
 
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(ai::batched_matmul(t2d, t2d)); },
         "batched_matmul on 2D must throw");
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(ai::batched_matmul(a5, b5)); },
         "batched_matmul on 5D must throw");
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(ai::batched_matmul(a3, b4)); },
         "batched_matmul with mismatched ranks must throw");
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(ai::batched_matmul(a3, b3_bad_k)); },
         "batched_matmul with mismatched inner K must throw");
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(ai::batched_matmul(a3, b3_bad_b)); },
         "batched_matmul with mismatched batch size must throw");
-    expect_throws<std::invalid_argument>(
+    ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(ai::batched_matmul_backward(t2d, a3, ai::Tensor(ai::TensorShape({2, 4, 5}), 1.0f))); },
         "batched_matmul_backward with mismatched grad_output shape must throw");
 }
