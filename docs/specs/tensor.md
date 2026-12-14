@@ -49,7 +49,7 @@ Namespace: `ai` | Constants: `kMaxTensorRank = 8` | Types: `class TensorShape`, 
   - `batched_matmul_backward(const Tensor& grad_output, const Tensor& lhs, const Tensor& rhs) -> BatchedMatmulGrads`: returns `{d_lhs, d_rhs}` matching `lhs.shape()` and `rhs.shape()`.
 
 ## 3. Tensor / Matrix Shapes & Memory Layout
-- Storage is a contiguous linear `std::vector<Scalar>` managed via `std::shared_ptr<std::vector<Scalar>>` with an element `offset_` and Row-Major `strides_`.
+- Storage is a 64-byte aligned contiguous linear buffer (`kTensorAlignment = 64`) managed via `std::shared_ptr` with an element `offset_` and Row-Major `strides_`, ensuring deterministic SIMD alignment across independent runs and allocations.
 - Default Row-Major strides for `(d_0, ..., d_{k-1})` satisfy `stride[k-1] = 1` and `stride[i] = stride[i+1] * d_{i+1}`.
 - Contiguity invariant (`is_contiguous()`): holds if `empty()` is true, or if for every axis `i` with `dim[i] > 1`, `stride[i]` equals the standard cumulative Row-Major product from the right. Axis-0 slices on contiguous tensors remain contiguous; non-trivial permutations and inner-axis slices become non-contiguous until `.contiguous()` is called.
 - `Eigen::Map` projections use `Eigen::RowMajor` with default unaligned `MapOptions`, guaranteeing ASan/UBSan safety for non-zero `storage_offset` slices on any byte boundary.

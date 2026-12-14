@@ -334,12 +334,18 @@ void test_shape_stride_property_tests() {
 }
 
 void test_buffer_reuse_and_shared_lifetime() {
+    auto is_aligned = [](const auto& tensor) {
+        return reinterpret_cast<std::uintptr_t>(tensor.data()) % ai::kTensorAlignment == 0;
+    };
+
     ai::Tensor buf(ai::TensorShape({4, 6}), 1.0f);
+    AI_CHECK_MSG(is_aligned(buf), "Tensor storage must be 64-byte aligned");
     const float* original_ptr = buf.data();
 
     buf.resize_in_place(ai::TensorShape({2, 6}));
     AI_CHECK_MSG(buf.data() == original_ptr,
                  "resize_in_place to smaller size on exclusive owner must reuse buffer");
+    AI_CHECK_MSG(is_aligned(buf), "Resized tensor storage must remain 64-byte aligned");
 
     buf.resize_in_place(ai::TensorShape({3, 8}));
     AI_CHECK_MSG(buf.data() == original_ptr,
@@ -348,7 +354,12 @@ void test_buffer_reuse_and_shared_lifetime() {
     // Copy from non-contiguous tensor into exclusive buffer
     const ai::Tensor src(ai::TensorShape({4, 3}),
                          std::vector<float>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
+    AI_CHECK_MSG(is_aligned(src), "Vector-constructed Tensor storage must be 64-byte aligned");
     const ai::Tensor src_t = src.permute({1, 0});
+    const ai::Tensor src_c = src_t.contiguous();
+    AI_CHECK_MSG(is_aligned(src_c), "contiguous() materialization must be 64-byte aligned");
+    const ai::IntTensor int_t(ai::TensorShape({3, 2}), 7);
+    AI_CHECK_MSG(is_aligned(int_t), "IntTensor storage must be 64-byte aligned");
     buf.copy_from(src_t);
     AI_CHECK_MSG(buf.data() == original_ptr,
                  "copy_from within capacity on exclusive owner must reuse buffer");

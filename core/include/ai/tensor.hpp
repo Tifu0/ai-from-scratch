@@ -11,7 +11,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <memory>
+#include <new>
 #include <span>
 #include <vector>
 
@@ -19,6 +21,91 @@ namespace ai {
 
 /// Maximum supported tensor rank without heap shape allocations.
 inline constexpr std::size_t kMaxTensorRank = 8;
+
+/// Cache-line and SIMD alignment (bytes) guaranteed for owned tensor storage buffers.
+inline constexpr std::size_t kTensorAlignment = 64;
+
+namespace detail {
+
+/**
+ * @brief Minimal C++20 stateless allocator enforcing at least Alignment-byte heap alignment.
+ * @tparam T Scalar element type allocated.
+ * @tparam Alignment Minimum byte alignment (must be a non-zero power of two).
+ */
+template <typename T, std::size_t Alignment>
+    requires((Alignment != 0) && ((Alignment & (Alignment - 1)) == 0))
+struct AlignedAllocator {
+    /// Element value type allocated by this allocator.
+    using value_type = T;
+
+    /// Default constructs the stateless allocator.
+    constexpr AlignedAllocator() noexcept = default;
+
+    /**
+     * @brief Converting copy constructor supporting allocator rebinding.
+     * @tparam U Source allocator element type.
+     */
+    template <typename U>
+    constexpr AlignedAllocator(const AlignedAllocator<U, Alignment>&) noexcept {}
+
+    /**
+     * @brief Rebinds the allocator to element type U keeping Alignment.
+     * @tparam U Target element type.
+     */
+    template <typename U>
+    struct rebind {
+        /// Rebound allocator type for element U.
+        using other = AlignedAllocator<U, Alignment>;
+    };
+
+    /**
+     * @brief Allocates uninitialized storage aligned to at least Alignment bytes.
+     * @param n Number of elements of type T to allocate.
+     * @return Non-null aligned pointer to storage for n elements of type T.
+     * @throws std::bad_array_new_length If n * sizeof(T) overflows std::size_t.
+     * @throws std::bad_alloc If allocation fails.
+     */
+    [[nodiscard]] T* allocate(std::size_t n) const {
+        if (n > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
+            throw std::bad_array_new_length();
+        }
+        constexpr std::size_t kEffectiveAlignment =
+            (Alignment >= alignof(T)) ? Alignment : alignof(T);
+        const std::size_t bytes = n * sizeof(T);
+        return static_cast<T*>(::operator new(
+            bytes == 0 ? std::size_t{1} : bytes, std::align_val_t{kEffectiveAlignment}));
+    }
+
+    /**
+     * @brief Frees aligned storage previously allocated via allocate().
+     * @param ptr Pointer previously returned by allocate().
+     * @param n Element count passed to the matching allocate() call.
+     */
+    void deallocate(T* ptr, std::size_t n) const noexcept {
+        static_cast<void>(n);
+        if (ptr == nullptr) {
+            return;
+        }
+        constexpr std::size_t kEffectiveAlignment =
+            (Alignment >= alignof(T)) ? Alignment : alignof(T);
+        ::operator delete(ptr, std::align_val_t{kEffectiveAlignment});
+    }
+};
+
+/**
+ * @brief Compares two AlignedAllocator instances of identical alignment for equality.
+ * @tparam T Left element type.
+ * @tparam U Right element type.
+ * @tparam Alignment Byte alignment.
+ * @return Always true because AlignedAllocator is stateless.
+ */
+template <typename T, typename U, std::size_t Alignment>
+[[nodiscard]] constexpr bool operator==(const AlignedAllocator<T, Alignment>&,
+                                        const AlignedAllocator<U, Alignment>&) noexcept {
+    return true;
+}
+
+}  // namespace detail
 
 /// Row-major Eigen matrix template parameterized by scalar type.
 template <typename Scalar>
@@ -392,13 +479,15 @@ public:
     void fill(Scalar value);
 
 private:
+    using StorageVector = std::vector<Scalar, detail::AlignedAllocator<Scalar, kTensorAlignment>>;
+
     std::size_t flat_offset(std::span<const std::size_t> indices) const;
 
     TensorShape shape_{};
     std::array<std::size_t, kMaxTensorRank> strides_{};
     std::size_t offset_{0};
     bool contiguous_{true};
-    std::shared_ptr<std::vector<Scalar>> storage_{};
+    std::shared_ptr<StorageVector> storage_{};
 };
 
 extern template class BasicTensor<float>;

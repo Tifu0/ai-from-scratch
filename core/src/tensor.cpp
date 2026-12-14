@@ -231,7 +231,7 @@ BasicTensor<Scalar>::BasicTensor(const TensorShape& shape)
       strides_(shape.row_major_strides()),
       offset_(0),
       contiguous_(true),
-      storage_(shape.numel() > 0 ? std::make_shared<std::vector<Scalar>>(shape.numel(), Scalar{0})
+      storage_(shape.numel() > 0 ? std::make_shared<StorageVector>(shape.numel(), Scalar{0})
                                  : nullptr) {}
 
 template <typename Scalar>
@@ -242,7 +242,7 @@ BasicTensor<Scalar>::BasicTensor(const TensorShape& shape, Scalar fill_value)
       offset_(0),
       contiguous_(true),
       storage_(shape.numel() > 0
-                   ? std::make_shared<std::vector<Scalar>>(shape.numel(), fill_value)
+                   ? std::make_shared<StorageVector>(shape.numel(), fill_value)
                    : nullptr) {}
 
 template <typename Scalar>
@@ -256,7 +256,7 @@ BasicTensor<Scalar>::BasicTensor(const TensorShape& shape, std::vector<Scalar> d
         throw std::invalid_argument("Tensor data vector size must match shape.numel()");
     }
     if (shape_.numel() > 0) {
-        storage_ = std::make_shared<std::vector<Scalar>>(std::move(data_vec));
+        storage_ = std::make_shared<StorageVector>(data_vec.begin(), data_vec.end());
     }
 }
 
@@ -585,7 +585,7 @@ BasicTensor<Scalar> BasicTensor<Scalar>::clone() const {
     out.strides_ = shape_.row_major_strides();
     out.offset_ = 0;
     out.contiguous_ = true;
-    out.storage_ = std::make_shared<std::vector<Scalar>>(shape_.numel());
+    out.storage_ = std::make_shared<StorageVector>(shape_.numel());
     if (contiguous_) {
         std::memcpy(out.storage_->data(), data(), shape_.numel() * sizeof(Scalar));
     } else {
@@ -615,7 +615,7 @@ void BasicTensor<Scalar>::resize_in_place(const TensorShape& new_shape) {
     if (storage_ != nullptr && storage_.use_count() == 1 && offset_ == 0) {
         storage_->resize(needed);
     } else {
-        storage_ = std::make_shared<std::vector<Scalar>>(needed);
+        storage_ = std::make_shared<StorageVector>(needed);
         offset_ = 0;
     }
     shape_ = new_shape;
