@@ -12,6 +12,7 @@ function(ai_add_test test_name target_name source_file)
 endfunction()
 
 ai_add_test(smoke test_smoke test_smoke.cpp)
+ai_add_test(tensor test_tensor test_tensor.cpp)
 ai_add_test(parameter test_parameter test_parameter.cpp)
 ai_add_test(module test_module test_module.cpp)
 ai_add_test(linear test_linear test_linear.cpp)
