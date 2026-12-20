@@ -65,6 +65,12 @@ public:
     [[nodiscard]] std::vector<Parameter*> parameters() override;
 
     /**
+     * @brief Returns named non-owning pointers to owned trainable parameters.
+     * @return {{"weight", &weight_}, {"bias", &bias_}} when has_bias(), else {{"weight", &weight_}}.
+     */
+    [[nodiscard]] std::vector<NamedParameter> named_parameters() override;
+
+    /**
      * @brief Returns the expected input feature dimension.
      * @return Number of input features (D_in).
      */

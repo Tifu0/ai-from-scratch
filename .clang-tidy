@@ -9,6 +9,6 @@ Checks: >
   modernize-use-override,
   cppcoreguidelines-narrowing-conversions
 WarningsAsErrors: ''
-HeaderFilterRegex: '^(core/include|models/01_mlp)/.*'
+HeaderFilterRegex: '^(core/include|models)/.*'
 FormatStyle: file
 ...

@@ -12,6 +12,10 @@
 
 namespace ai {
 
+namespace detail {
+struct CheckpointAccess;
+}  // namespace detail
+
 /**
  * @brief Abstract base class for deterministic learning-rate schedulers.
  *
@@ -80,6 +84,8 @@ protected:
                                                  std::size_t step) const = 0;
 
 private:
+    friend struct detail::CheckpointAccess;
+
     Optimizer& optimizer_;
     std::vector<float> base_lrs_;
     std::size_t step_count_{0};
@@ -114,6 +120,8 @@ public:
     [[nodiscard]] float gamma() const noexcept;
 
 private:
+    friend struct detail::CheckpointAccess;
+
     [[nodiscard]] float compute_group_lr(std::size_t group_index,
                                          float base_lr,
                                          std::size_t step) const override;
@@ -152,6 +160,8 @@ public:
     [[nodiscard]] float start_factor() const noexcept;
 
 private:
+    friend struct detail::CheckpointAccess;
+
     [[nodiscard]] float compute_group_lr(std::size_t group_index,
                                          float base_lr,
                                          std::size_t step) const override;
@@ -191,6 +201,8 @@ public:
     [[nodiscard]] float min_lr() const noexcept;
 
 private:
+    friend struct detail::CheckpointAccess;
+
     [[nodiscard]] float compute_group_lr(std::size_t group_index,
                                          float base_lr,
                                          std::size_t step) const override;
@@ -251,6 +263,8 @@ public:
     [[nodiscard]] float start_factor() const noexcept;
 
 private:
+    friend struct detail::CheckpointAccess;
+
     [[nodiscard]] float compute_group_lr(std::size_t group_index,
                                          float base_lr,
                                          std::size_t step) const override;

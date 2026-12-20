@@ -23,7 +23,7 @@ Namespace: `ai` | Types: `class ModuleList final`, `class Sequential : public Mo
   - `ModuleList() = default` and `explicit ModuleList(std::vector<std::unique_ptr<Module>> modules)` (validates all pointers non-null atomically before moving into state and syncing `is_training()`).
   - Registration: `add(std::unique_ptr<Module> module)` and `add<ModuleT>(Args&&... args) -> ModuleT&` (constrained by `std::derived_from<ModuleT, Module>`).
   - Inspection & iteration: `size()`, `empty()`, `at(index)` (const/non-const, `std::out_of_range`), `operator[](index)`, and `begin()` / `end()` / `cbegin()` / `cend()` over owned `std::unique_ptr<Module>` entries.
-  - Parameter & mode orchestration: `parameters()` delegates to `collect_unique_parameters` across all child modules in index order (throwing `std::logic_error` on `nullptr` and deduplicating deterministically); `zero_grad()` resets gradients across unique parameters; `set_training(bool)` and `is_training()` propagate and track mode consistently.
+  - Parameter, buffer & mode orchestration: `parameters()` and `buffers()` delegate to `collect_unique_parameters` / `collect_unique_buffers` across child modules in index order; `named_parameters()` and `named_buffers()` join each child index (`"0"`, `"1"`, ...) and local entry name with `.` and deduplicate via `collect_unique_named_parameters` / `collect_unique_named_buffers`; `zero_grad()` resets gradients across unique parameters; `set_training(bool)` and `is_training()` propagate and track mode consistently.
 - **`ai::Sequential` (`public Module`):**
   - Internally delegates child storage, registration, indexing, deduplicated `parameters()`, and child `set_training()` synchronization to an owned `ModuleList`.
   - `forward(const Tensor& input) -> Tensor`: requires `!empty()` (`std::logic_error`) and `!input.empty()` (`std::invalid_argument`), runs children `0 .. size() - 1` sequentially, and records `last_output_shape_` only after the entire chain succeeds and `is_grad_enabled()` is true.
@@ -33,7 +33,7 @@ Namespace: `ai` | Types: `class ModuleList final`, `class Sequential : public Mo
   - Accessors: `block() -> Module&` and `block() const -> const Module&` (noexcept).
   - `forward(const Tensor& input) -> Tensor`: validates `!input.empty()`, evaluates `fx = block_->forward(input)`, verifies `fx.shape() == input.shape()` (`std::invalid_argument` if mismatched), records `last_shape_` when `is_grad_enabled()`, and returns element-wise `input + fx`.
   - `backward(const Tensor& grad_output) -> Tensor`: validates prior `forward()` state (`std::logic_error`) and `grad_output.shape() == last_shape_` (`std::invalid_argument`), evaluates `dfx = block_->backward(grad_output)`, verifies `dfx.shape() == last_shape_`, and returns element-wise `grad_output + dfx`.
-  - `parameters()` collects and deduplicates `block_->parameters()` via `collect_unique_parameters`; `set_training(bool)` updates `Module::set_training` and propagates to `block_`.
+  - `parameters()` and `buffers()` collect and deduplicate `block_` entries; `named_parameters()` and `named_buffers()` prefix child entries with `block.` and deduplicate; `set_training(bool)` updates `Module::set_training` and propagates to `block_`.
 
 ## 3. Tensor / Matrix Shapes & Memory Layout
 - All activations and gradients use `ai::Tensor` (32-bit float, Row-Major storage, ranks `1..8`).

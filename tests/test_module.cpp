@@ -125,6 +125,48 @@ private:
     ai::Parameter valid_param_;
 };
 
+class FallbackBuffersAndParamsModule final : public ai::Module {
+public:
+    FallbackBuffersAndParamsModule()
+        : p0_(ai::TensorShape({2, 2})),
+          p1_(ai::TensorShape({2})),
+          b0_(ai::TensorShape({2}), 1.0f),
+          b1_(ai::TensorShape({2}), 2.0f) {}
+
+    ai::Tensor forward(const ai::Tensor& input) override {
+        return input.clone();
+    }
+    ai::Tensor backward(const ai::Tensor& grad_output) override {
+        return grad_output.clone();
+    }
+
+    std::vector<ai::Parameter*> parameters() override {
+        return {&p0_, &p1_, &p0_};
+    }
+    std::vector<ai::Tensor*> buffers() override {
+        return {&b0_, &b1_, &b0_};
+    }
+
+    ai::Parameter& p0() noexcept {
+        return p0_;
+    }
+    ai::Parameter& p1() noexcept {
+        return p1_;
+    }
+    ai::Tensor& b0() noexcept {
+        return b0_;
+    }
+    ai::Tensor& b1() noexcept {
+        return b1_;
+    }
+
+private:
+    ai::Parameter p0_;
+    ai::Parameter p1_;
+    ai::Tensor b0_;
+    ai::Tensor b1_;
+};
+
 void test_polymorphic_destruction_and_stateless_defaults() {
     bool destroyed = false;
     {
@@ -133,6 +175,11 @@ void test_polymorphic_destruction_and_stateless_defaults() {
 
         AI_CHECK_MSG(mod->parameters().empty(),
                      "default parameters() should return an empty vector");
+        AI_CHECK_MSG(mod->buffers().empty(), "default buffers() should return an empty vector");
+        AI_CHECK_MSG(mod->named_parameters().empty(),
+                     "default named_parameters() should return an empty vector");
+        AI_CHECK_MSG(mod->named_buffers().empty(),
+                     "default named_buffers() should return an empty vector");
         mod->zero_grad();
 
         const ai::Tensor x(ai::TensorShape({2, 3}),
@@ -280,6 +327,77 @@ void test_collect_unique_parameters_deduplication_and_null_error() {
         "collect_unique_parameters must throw std::logic_error on nullptr");
 }
 
+void test_collect_unique_buffers_and_named_helpers() {
+    FallbackBuffersAndParamsModule mod;
+    const auto named_params = mod.named_parameters();
+    AI_CHECK_MSG(named_params.size() == 2,
+                 "default named_parameters() must deduplicate fallback parameters");
+    AI_CHECK_MSG(named_params[0].first == "0" && named_params[0].second == &mod.p0(),
+                 "default named_parameters()[0] mismatch");
+    AI_CHECK_MSG(named_params[1].first == "1" && named_params[1].second == &mod.p1(),
+                 "default named_parameters()[1] mismatch");
+
+    const auto named_bufs = mod.named_buffers();
+    AI_CHECK_MSG(named_bufs.size() == 2,
+                 "default named_buffers() must deduplicate fallback buffers");
+    AI_CHECK_MSG(named_bufs[0].first == "0" && named_bufs[0].second == &mod.b0(),
+                 "default named_buffers()[0] mismatch");
+    AI_CHECK_MSG(named_bufs[1].first == "1" && named_bufs[1].second == &mod.b1(),
+                 "default named_buffers()[1] mismatch");
+
+    ai::Tensor b1(ai::TensorShape({2}));
+    ai::Tensor b2(ai::TensorShape({3}));
+    const std::vector<ai::Tensor*> raw_bufs = {&b2, &b1, &b2};
+    const auto unique_bufs = ai::collect_unique_buffers(raw_bufs);
+    AI_CHECK_MSG(unique_bufs.size() == 2 && unique_bufs[0] == &b2 && unique_bufs[1] == &b1,
+                 "collect_unique_buffers must deduplicate in first-appearance order");
+
+    const std::vector<ai::Tensor*> null_bufs = {&b1, nullptr};
+    ai::test::expect_throws<std::logic_error>(
+        [&]() { static_cast<void>(ai::collect_unique_buffers(null_bufs)); },
+        "collect_unique_buffers must throw std::logic_error on nullptr");
+
+    ai::Parameter p1(ai::TensorShape({2}));
+    ai::Parameter p2(ai::TensorShape({2}));
+    const std::vector<ai::NamedParameter> raw_named_params = {
+        {"first", &p1}, {"second", &p2}, {"alias", &p1}};
+    const auto unique_named_params = ai::collect_unique_named_parameters(raw_named_params);
+    AI_CHECK_MSG(unique_named_params.size() == 2 && unique_named_params[0].first == "first" &&
+                     unique_named_params[0].second == &p1 &&
+                     unique_named_params[1].first == "second" &&
+                     unique_named_params[1].second == &p2,
+                 "collect_unique_named_parameters must keep first-appearance canonical name");
+
+    const std::vector<ai::NamedParameter> empty_name_params = {{"", &p1}};
+    ai::test::expect_throws<std::logic_error>(
+        [&]() { static_cast<void>(ai::collect_unique_named_parameters(empty_name_params)); },
+        "collect_unique_named_parameters must reject empty name");
+
+    const std::vector<ai::NamedParameter> null_named_params = {{"w", nullptr}};
+    ai::test::expect_throws<std::logic_error>(
+        [&]() { static_cast<void>(ai::collect_unique_named_parameters(null_named_params)); },
+        "collect_unique_named_parameters must reject nullptr");
+
+    const std::vector<ai::NamedParameter> colliding_params = {{"w", &p1}, {"w", &p2}};
+    ai::test::expect_throws<std::logic_error>(
+        [&]() { static_cast<void>(ai::collect_unique_named_parameters(colliding_params)); },
+        "collect_unique_named_parameters must reject duplicate name for distinct pointers");
+
+    const std::vector<ai::NamedBuffer> raw_named_bufs = {
+        {"running_mean", &b1}, {"running_var", &b2}, {"alias_mean", &b1}};
+    const auto unique_named_bufs = ai::collect_unique_named_buffers(raw_named_bufs);
+    AI_CHECK_MSG(unique_named_bufs.size() == 2 && unique_named_bufs[0].first == "running_mean" &&
+                     unique_named_bufs[0].second == &b1 &&
+                     unique_named_bufs[1].first == "running_var" &&
+                     unique_named_bufs[1].second == &b2,
+                 "collect_unique_named_buffers must keep first-appearance canonical name");
+
+    const std::vector<ai::NamedBuffer> colliding_bufs = {{"buf", &b1}, {"buf", &b2}};
+    ai::test::expect_throws<std::logic_error>(
+        [&]() { static_cast<void>(ai::collect_unique_named_buffers(colliding_bufs)); },
+        "collect_unique_named_buffers must reject duplicate name for distinct pointers");
+}
+
 }  // namespace
 
 int main() {
@@ -289,6 +407,7 @@ int main() {
     test_null_parameter_pointer_error();
     test_no_grad_guard_nesting_exceptions_and_threads();
     test_collect_unique_parameters_deduplication_and_null_error();
+    test_collect_unique_buffers_and_named_helpers();
 
     std::cout << "Module tests passed.\n";
     return 0;

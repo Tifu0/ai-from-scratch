@@ -20,6 +20,7 @@ This specification defines the build-system performance options, Eigen `3.4.0` c
 ## 2. Build System & CMake Contracts
 - **Root Options (`CMakeLists.txt`):**
   - `AI_ENABLE_NATIVE_ARCH` (`BOOL`, default `OFF` for portable distribution and CI): when `ON`, enables native CPU instruction-set optimization in non-`Debug` configurations only (`-march=native` on GCC and Clang; `/arch:AVX2` on MSVC), omitted in `Debug` builds so debugging accuracy and baseline diagnostics remain uncompromised.
+  - `AI_BUILD_BENCHMARKS` (`BOOL`, default `OFF`): when `ON`, adds `benchmarks/` and builds the optional `ai_bench` executable linked strictly to `ai::core`.
   - `AI_ENABLE_OPENMP` (`BOOL`, default `OFF`): when `ON`, requires `find_package(OpenMP REQUIRED)` at configure time and links `OpenMP::OpenMP_CXX` publicly to `ai_core`.
 - **Target Propagation (`core/CMakeLists.txt`):**
   - All `AI_ENABLE_NATIVE_ARCH` compile flags and `OpenMP::OpenMP_CXX` dependencies attach to `ai_core` via `target_compile_options(ai_core PUBLIC ...)` and `target_link_libraries(ai_core PUBLIC ...)` rather than mutating global `CMAKE_CXX_FLAGS`.
@@ -40,9 +41,10 @@ The CI workflow runs on pushes to `main` and all pull requests targeting `main`,
 - **Optional Windows Matrix:** Validates MSVC or MinGW build and `ctest` on `windows-latest` when runner toolchain behavior is deterministic and stable.
 
 ## 4. Tooling & Documentation Hygiene (`AUD-025`)
-- **`Doxyfile`:** Targets `core/include` and `models/01_mlp` recursively (`*.hpp`), writes HTML output into gitignored `build/doxygen` (`OUTPUT_DIRECTORY = build`, `HTML_OUTPUT = doxygen`), sets `EXTRACT_ALL = NO`, enables `WARN_IF_UNDOCUMENTED = YES`, `WARN_IF_DOC_ERROR = YES`, `WARN_IF_INCOMPLETE_DOC = YES`, `WARN_NO_PARAMDOC = YES`, and enforces `WARN_AS_ERROR = YES`.
+- **`Doxyfile`:** Targets `core/include` and `models` recursively (`*.hpp`), writes HTML output into gitignored `build/doxygen` (`OUTPUT_DIRECTORY = build`, `HTML_OUTPUT = doxygen`), sets `EXTRACT_ALL = NO`, enables `WARN_IF_UNDOCUMENTED = YES`, `WARN_IF_DOC_ERROR = YES`, `WARN_IF_INCOMPLETE_DOC = YES`, `WARN_NO_PARAMDOC = YES`, and enforces `WARN_AS_ERROR = YES`.
 - **`.clang-format`:** Follows Google-derived C++20 style aligned with existing files (4-space indentation, no tabs, 100-column limit, left-aligned pointers/references, attached braces, case-sensitive include sorting, `ReflowComments: false`, `BinPackParameters: false`, `BinPackArguments: false`).
-- **`.clang-tidy`:** Enables high-signal bug, performance, modernization, and narrowing checks (`bugprone-*` excluding `bugprone-easily-swappable-parameters`, `performance-*`, `readability-redundant-*`, `modernize-use-nullptr`, `modernize-use-override`, `cppcoreguidelines-narrowing-conversions`) scoped to repository headers (`core/include` and `models/01_mlp`).
+- **`.clang-tidy`:** Enables high-signal bug, performance, modernization, and narrowing checks (`bugprone-*` excluding `bugprone-easily-swappable-parameters`, `performance-*`, `readability-redundant-*`, `modernize-use-nullptr`, `modernize-use-override`, `cppcoreguidelines-narrowing-conversions`) scoped to repository headers (`core/include` and `models`).
+- **CI `format-lint` job:** Runs `git diff --check` and `clang-format --dry-run --Werror` scoped to added or modified `.hpp`/`.cpp` hunk lines in each PR (or `HEAD~1..HEAD` on pushes to `main`), preventing regressions without requiring mass reformatting of untouched legacy files.
 
 ## 5. Verification Plan (Spec-TDD)
 - **Red -> Green CMake Parity:** Confirm Eigen `3.4.0` (`-DCMAKE_DISABLE_FIND_PACKAGE_Eigen3=ON`) fails strict `-Werror` before adding system-include propagation, then passes cleanly with zero project warnings after updating `CMakeLists.txt`.

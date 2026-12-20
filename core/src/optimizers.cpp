@@ -1,4 +1,5 @@
 #include "ai/optimizers.hpp"
+#include "checkpoint_access.hpp"
 
 #include <Eigen/Core>
 #include <cmath>
@@ -594,5 +595,206 @@ void clip_grad_value(const std::vector<Parameter*>& parameters, float clip_value
         g = g.isNaN().select(g, g.max(-clip_value).min(clip_value));
     }
 }
+
+namespace detail {
+
+namespace {
+
+float validate_ckpt_non_negative_finite(float value, const char* name) {
+    if (!std::isfinite(value) || value < 0.0f) {
+        throw std::runtime_error(std::string("Checkpoint optimizer ") + name +
+                                 " must be finite and non-negative");
+    }
+    return value;
+}
+
+float validate_ckpt_beta(float value, const char* name) {
+    if (!std::isfinite(value) || value < 0.0f || value >= 1.0f) {
+        throw std::runtime_error(std::string("Checkpoint optimizer ") + name +
+                                 " must be finite and in [0.0, 1.0)");
+    }
+    return value;
+}
+
+float validate_ckpt_positive_finite(float value, const char* name) {
+    if (!std::isfinite(value) || value <= 0.0f) {
+        throw std::runtime_error(std::string("Checkpoint optimizer ") + name +
+                                 " must be finite and strictly positive");
+    }
+    return value;
+}
+
+void validate_ckpt_tensor_list(const std::vector<Parameter*>& params,
+                               const std::vector<Tensor>& buffers,
+                               const char* label) {
+    if (buffers.size() != params.size()) {
+        throw std::invalid_argument(std::string("Checkpoint ") + label +
+                                    " buffer count does not match optimizer parameters");
+    }
+    for (std::size_t i = 0; i < params.size(); ++i) {
+        if (params[i] == nullptr || params[i]->empty()) {
+            throw std::logic_error("Optimizer contains a null or empty Parameter pointer");
+        }
+        if (!buffers[i].is_contiguous() || buffers[i].shape() != params[i]->shape()) {
+            throw std::invalid_argument(std::string("Checkpoint ") + label +
+                                        " buffer shape does not match optimizer Parameter shape");
+        }
+    }
+}
+
+std::vector<Tensor> clone_contiguous_tensors(const std::vector<Tensor>& src) {
+    std::vector<Tensor> out;
+    out.reserve(src.size());
+    for (const Tensor& t : src) {
+        out.push_back(t.clone());
+    }
+    return out;
+}
+
+}  // namespace
+
+OptimizerSnapshot CheckpointAccess::snapshot_optimizer(const Optimizer& optimizer) {
+    OptimizerSnapshot snap;
+    snap.default_lr = optimizer.lr_;
+    snap.default_weight_decay = optimizer.default_weight_decay_;
+    snap.groups.reserve(optimizer.param_groups_.size());
+    for (const ParamGroup& group : optimizer.param_groups_) {
+        if (group.parameters.size() > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::runtime_error("Optimizer parameter group exceeds uint32_t count limit");
+        }
+        snap.groups.push_back(
+            GroupSnapshot{group.lr.value_or(optimizer.lr_),
+                          group.weight_decay.value_or(optimizer.default_weight_decay_),
+                          static_cast<std::uint32_t>(group.parameters.size())});
+    }
+
+    if (const auto* sgd = dynamic_cast<const SGD*>(&optimizer); sgd != nullptr) {
+        snap.kind = OptimizerKind::SGD;
+        snap.step_count = 0;
+        snap.momentum = sgd->momentum_;
+        snap.nesterov = sgd->nesterov_;
+        snap.velocities = clone_contiguous_tensors(sgd->velocities_);
+        return snap;
+    }
+    if (const auto* adam = dynamic_cast<const Adam*>(&optimizer); adam != nullptr) {
+        snap.kind = OptimizerKind::Adam;
+        snap.step_count = static_cast<std::uint64_t>(adam->engine_->step_count);
+        snap.beta1 = adam->engine_->beta1;
+        snap.beta2 = adam->engine_->beta2;
+        snap.eps = adam->engine_->eps;
+        snap.m = clone_contiguous_tensors(adam->engine_->m);
+        snap.v = clone_contiguous_tensors(adam->engine_->v);
+        return snap;
+    }
+    if (const auto* adamw = dynamic_cast<const AdamW*>(&optimizer); adamw != nullptr) {
+        snap.kind = OptimizerKind::AdamW;
+        snap.step_count = static_cast<std::uint64_t>(adamw->engine_->step_count);
+        snap.beta1 = adamw->engine_->beta1;
+        snap.beta2 = adamw->engine_->beta2;
+        snap.eps = adamw->engine_->eps;
+        snap.m = clone_contiguous_tensors(adamw->engine_->m);
+        snap.v = clone_contiguous_tensors(adamw->engine_->v);
+        return snap;
+    }
+    throw std::invalid_argument("Unsupported Optimizer subclass for checkpoint serialization");
+}
+
+void CheckpointAccess::validate_optimizer_snapshot(const Optimizer& target,
+                                                   const OptimizerSnapshot& snapshot) {
+    static_cast<void>(validate_ckpt_non_negative_finite(snapshot.default_lr, "default_lr"));
+    static_cast<void>(
+        validate_ckpt_non_negative_finite(snapshot.default_weight_decay, "default_weight_decay"));
+
+    if (snapshot.step_count > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+        throw std::runtime_error("Checkpoint optimizer step_count exceeds std::size_t range");
+    }
+
+    if (snapshot.groups.size() != target.param_groups_.size()) {
+        throw std::invalid_argument(
+            "Checkpoint optimizer parameter group count does not match target optimizer");
+    }
+    for (std::size_t i = 0; i < snapshot.groups.size(); ++i) {
+        static_cast<void>(validate_ckpt_non_negative_finite(snapshot.groups[i].lr, "group.lr"));
+        static_cast<void>(validate_ckpt_non_negative_finite(snapshot.groups[i].weight_decay,
+                                                            "group.weight_decay"));
+        if (static_cast<std::size_t>(snapshot.groups[i].param_count) !=
+            target.param_groups_[i].parameters.size()) {
+            throw std::invalid_argument(
+                "Checkpoint optimizer group parameter count does not match target optimizer");
+        }
+    }
+
+    switch (snapshot.kind) {
+        case OptimizerKind::SGD: {
+            if (dynamic_cast<const SGD*>(&target) == nullptr) {
+                throw std::invalid_argument(
+                    "Checkpoint optimizer kind (SGD) does not match target optimizer");
+            }
+            if (snapshot.step_count != 0) {
+                throw std::runtime_error("Checkpoint SGD step_count must be 0");
+            }
+            static_cast<void>(validate_ckpt_non_negative_finite(snapshot.momentum, "momentum"));
+            if (snapshot.nesterov && snapshot.momentum <= 0.0f) {
+                throw std::runtime_error(
+                    "Checkpoint SGD with Nesterov momentum requires momentum > 0");
+            }
+            if (snapshot.momentum == 0.0f) {
+                if (!snapshot.velocities.empty()) {
+                    throw std::runtime_error(
+                        "Checkpoint vanilla SGD must not contain velocity buffers");
+                }
+            } else {
+                validate_ckpt_tensor_list(target.parameters_, snapshot.velocities, "SGD velocity");
+            }
+            return;
+        }
+        case OptimizerKind::Adam:
+        case OptimizerKind::AdamW: {
+            const bool is_adam = (dynamic_cast<const Adam*>(&target) != nullptr);
+            const bool is_adamw = (dynamic_cast<const AdamW*>(&target) != nullptr);
+            if ((snapshot.kind == OptimizerKind::Adam && !is_adam) ||
+                (snapshot.kind == OptimizerKind::AdamW && !is_adamw)) {
+                throw std::invalid_argument(
+                    "Checkpoint optimizer kind does not match target optimizer");
+            }
+            static_cast<void>(validate_ckpt_beta(snapshot.beta1, "beta1"));
+            static_cast<void>(validate_ckpt_beta(snapshot.beta2, "beta2"));
+            static_cast<void>(validate_ckpt_positive_finite(snapshot.eps, "eps"));
+            validate_ckpt_tensor_list(target.parameters_, snapshot.m, "Adam first-moment");
+            validate_ckpt_tensor_list(target.parameters_, snapshot.v, "Adam second-moment");
+            return;
+        }
+    }
+    throw std::runtime_error("Unsupported optimizer kind in checkpoint");
+}
+
+void CheckpointAccess::commit_optimizer_snapshot(Optimizer& target,
+                                                 OptimizerSnapshot&& snapshot) noexcept {
+    target.lr_ = snapshot.default_lr;
+    target.default_weight_decay_ = snapshot.default_weight_decay;
+    for (std::size_t i = 0; i < snapshot.groups.size(); ++i) {
+        target.param_groups_[i].lr = snapshot.groups[i].lr;
+        target.param_groups_[i].weight_decay = snapshot.groups[i].weight_decay;
+    }
+
+    if (snapshot.kind == OptimizerKind::SGD) {
+        auto* sgd = static_cast<SGD*>(&target);
+        sgd->momentum_ = snapshot.momentum;
+        sgd->nesterov_ = snapshot.nesterov;
+        sgd->velocities_ = std::move(snapshot.velocities);
+        return;
+    }
+    AdamEngine* engine = (snapshot.kind == OptimizerKind::Adam)
+                             ? static_cast<Adam*>(&target)->engine_.get()
+                             : static_cast<AdamW*>(&target)->engine_.get();
+    engine->beta1 = snapshot.beta1;
+    engine->beta2 = snapshot.beta2;
+    engine->eps = snapshot.eps;
+    engine->step_count = static_cast<std::size_t>(snapshot.step_count);
+    engine->m = std::move(snapshot.m);
+    engine->v = std::move(snapshot.v);
+}
+
+}  // namespace detail
 
 }  // namespace ai

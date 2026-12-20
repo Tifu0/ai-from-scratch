@@ -155,6 +155,27 @@ public:
     [[nodiscard]] std::vector<Parameter*> parameters();
 
     /**
+     * @brief Collects deduplicated non-owning buffer Tensor pointers across all children in order.
+     * @return Deduplicated vector of Tensor pointers preserving first-appearance order.
+     * @throws std::logic_error If any child module returns a nullptr Tensor pointer.
+     */
+    [[nodiscard]] std::vector<Tensor*> buffers();
+
+    /**
+     * @brief Collects deduplicated named parameters prefixed by zero-based child index ("0.weight").
+     * @return Deduplicated vector of NamedParameter entries preserving first-appearance order.
+     * @throws std::logic_error If any child returns nullptr, an empty name, or colliding names.
+     */
+    [[nodiscard]] std::vector<NamedParameter> named_parameters();
+
+    /**
+     * @brief Collects deduplicated named buffers prefixed by zero-based child index ("0.running_mean").
+     * @return Deduplicated vector of NamedBuffer entries preserving first-appearance order.
+     * @throws std::logic_error If any child returns nullptr, an empty name, or colliding names.
+     */
+    [[nodiscard]] std::vector<NamedBuffer> named_buffers();
+
+    /**
      * @brief Resets gradients to zero across all unique child parameters.
      * @throws std::logic_error If any child module returns a nullptr Parameter pointer.
      */
@@ -286,6 +307,27 @@ public:
     [[nodiscard]] std::vector<Parameter*> parameters() override;
 
     /**
+     * @brief Collects deduplicated non-owning buffer Tensor pointers across children.
+     * @return Deduplicated vector of Tensor pointers preserving first-appearance order.
+     * @throws std::logic_error If any child module returns a nullptr Tensor pointer.
+     */
+    [[nodiscard]] std::vector<Tensor*> buffers() override;
+
+    /**
+     * @brief Collects deduplicated named parameters prefixed by zero-based child index.
+     * @return Deduplicated vector of NamedParameter entries preserving first-appearance order.
+     * @throws std::logic_error If any child returns nullptr, an empty name, or colliding names.
+     */
+    [[nodiscard]] std::vector<NamedParameter> named_parameters() override;
+
+    /**
+     * @brief Collects deduplicated named buffers prefixed by zero-based child index.
+     * @return Deduplicated vector of NamedBuffer entries preserving first-appearance order.
+     * @throws std::logic_error If any child returns nullptr, an empty name, or colliding names.
+     */
+    [[nodiscard]] std::vector<NamedBuffer> named_buffers() override;
+
+    /**
      * @brief Updates the container training mode and propagates it to all child modules.
      * @param training True for training mode; false for evaluation/inference mode.
      */
@@ -347,6 +389,27 @@ public:
      * @throws std::logic_error If the inner block returns any nullptr Parameter pointer.
      */
     [[nodiscard]] std::vector<Parameter*> parameters() override;
+
+    /**
+     * @brief Collects deduplicated non-owning buffer Tensor pointers from the wrapped block.
+     * @return Deduplicated vector of Tensor pointers preserving first-appearance order.
+     * @throws std::logic_error If the inner block returns any nullptr Tensor pointer.
+     */
+    [[nodiscard]] std::vector<Tensor*> buffers() override;
+
+    /**
+     * @brief Collects deduplicated named parameters from the wrapped block prefixed with "block.".
+     * @return Deduplicated vector of NamedParameter entries preserving first-appearance order.
+     * @throws std::logic_error If the inner block returns nullptr, an empty name, or collisions.
+     */
+    [[nodiscard]] std::vector<NamedParameter> named_parameters() override;
+
+    /**
+     * @brief Collects deduplicated named buffers from the wrapped block prefixed with "block.".
+     * @return Deduplicated vector of NamedBuffer entries preserving first-appearance order.
+     * @throws std::logic_error If the inner block returns nullptr, an empty name, or collisions.
+     */
+    [[nodiscard]] std::vector<NamedBuffer> named_buffers() override;
 
     /**
      * @brief Updates the Residual training mode and propagates it to the wrapped block.
