@@ -1,6 +1,6 @@
 # Feature: Buffers, Hierarchical Names, Binary Checkpoints, Tooling & Benchmarks
 
-- **Status:** `Draft`
+- **Status:** `Implemented`
 - **Target Headers:** `core/include/ai/module.hpp`, `core/include/ai/linear.hpp`, `core/include/ai/sequential.hpp`, `core/include/ai/optimizers.hpp`, `core/include/ai/schedulers.hpp`, `core/include/ai/serialization.hpp`
 - **Target Sources:** `core/src/module.cpp`, `core/src/linear.cpp`, `core/src/sequential.cpp`, `core/src/optimizers.cpp`, `core/src/schedulers.cpp`, `core/src/serialization.cpp`, `benchmarks/CMakeLists.txt`, `benchmarks/main.cpp`
 - **Target Tooling:** `Doxyfile`, `.clang-tidy`, `.github/workflows/ci.yml`, `CMakeLists.txt`, `AGENTS.md`
@@ -39,8 +39,8 @@ Namespace: `ai` | Headers: `core/include/ai/module.hpp`, `core/include/ai/linear
   - Stateless modules (activations, `Softmax`, `LogSoftmax`, `Dropout`): inherit empty `buffers()`, `named_parameters()`, and `named_buffers()`.
 - **Weight-sharing representation invariant:**
   - Shared/tied `Parameter*` or `Tensor*` pointers appearing in multiple children are emitted exactly once under their canonical first-appearance dotted path, matching the length and pointer ordering of `parameters()` and `buffers()`. Subsequent aliases referencing the same address are omitted so checkpoints never duplicate tied storage and optimizers never double-update tied weights.
-- **Address-stability & constness decision (confirmed at checkpoint):**
-  - Proposed default: `parameters()`, `buffers()`, `named_parameters()`, and `named_buffers()` remain non-const virtuals (consistent with existing `ai::evaluate(Module&, ...)` and `ai::fit(Module&, ...)`), avoiding `const_cast` and duplicate virtual pairs.
+- **Address-stability & constness decision:**
+  - `parameters()`, `buffers()`, `named_parameters()`, and `named_buffers()` remain non-const virtuals (consistent with existing `ai::evaluate(Module&, ...)` and `ai::fit(Module&, ...)`), avoiding `const_cast` and duplicate virtual pairs.
 
 ## 3. Binary Checkpoint Serialization Contracts (`ai::io`)
 Namespace: `ai::io` | Header: `core/include/ai/serialization.hpp` | Source: `core/src/serialization.cpp`
@@ -57,7 +57,7 @@ Namespace: `ai::io` | Header: `core/include/ai/serialization.hpp` | Source: `cor
   - **Fixed Header (24 bytes, little-endian):**
     1. Offset 0, 4 bytes: ASCII magic `"AICP"`.
     2. Offset 4, 4 bytes: format version (`uint32_t`, strictly `1`).
-    3. Offset 8, 4 bytes: flags (`uint32_t`; bit 0 = `0` for little-endian, bit 1 = `1` indicating CRC32 trailer present; bits `2..31` must be `0`).
+    3. Offset 8, 4 bytes: flags (`uint32_t`; bit 0 = `0` for little-endian, bit 1 = CRC32 trailer present, always `1` on write and accepted as `0` or `1` on read; bits `2..31` must be `0`).
     4. Offset 12, 4 bytes: section mask (`uint32_t`; bit 0 = parameters, bit 1 = buffers, bit 2 = optimizer, bit 3 = scheduler, bit 4 = metadata; unknown bits rejected).
     5. Offset 16, 8 bytes: `payload_size` (`uint64_t`), exact byte count between header end and trailer start.
   - **Payload sections (strictly ordered by section bit):**
@@ -78,7 +78,7 @@ Namespace: `ai::io` | Header: `core/include/ai/serialization.hpp` | Source: `cor
   - `load_checkpoint` executes in three strict phases:
     1. **Integrity & framing:** verify file exists and size >= header size, validate magic, version, flags, section mask, exact `payload_size` against EOF (zero trailing bytes allowed), and CRC32 over header + payload.
     2. **Staging & full validation:** decode every section into temporary owning structures in memory while verifying every count/length/byte size against remaining unread bytes before allocating, rejecting duplicate/missing/extra keys, verifying ranks/shapes/dtypes/domain bounds, and confirming zero unread bytes remain.
-    3. **Non-throwing commit:** update model parameter data and buffers (preserving storage pointers via `std::memcpy` when destination is contiguous, exclusively owned, and shape-matching; using `noexcept` move-assignment otherwise), leave `Parameter::grad` untouched, commit optimizer state via `noexcept` moves and scalar assignments, commit scheduler state via `noexcept` moves and scalar assignments, and optionally move metadata into `*out_metadata`.
+    3. **Non-throwing commit:** replace model parameter data and buffer tensors with the staged contiguous Row-Major tensors via `noexcept` move-assignment (preserving `Parameter*` and `Tensor*` addresses without mutating external shared-storage views), leave `Parameter::grad` untouched, commit optimizer state via `noexcept` moves and scalar assignments, commit scheduler state via `noexcept` moves and scalar assignments, and optionally move metadata into `*out_metadata`.
   - Any failure in Phases 1 or 2 throws while leaving `model`, `optimizer`, `scheduler`, and `*out_metadata` bit-for-bit intact.
 
 ## 4. Tooling & CI Contracts

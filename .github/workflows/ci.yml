@@ -144,6 +144,61 @@ jobs:
       - name: Run Doxygen (WARN_AS_ERROR = YES)
         run: doxygen Doxyfile
 
+  format-lint:
+    name: Format & Whitespace Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install clang-format
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-format
+
+      - name: Check whitespace and changed C++ formatting
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_REF="origin/${{ github.base_ref }}"
+            git fetch --no-tags origin "${{ github.base_ref }}"
+            RANGE="${BASE_REF}...HEAD"
+          else
+            RANGE="HEAD~1..HEAD"
+          fi
+          git diff --check "${RANGE}"
+          python3 - "${RANGE}" <<'PY'
+          import collections, re, subprocess, sys
+
+          diff = subprocess.check_output(
+              ["git", "diff", "-U0", "--diff-filter=ACM", sys.argv[1], "--", "*.hpp", "*.cpp"],
+              text=True,
+          )
+          hunks = collections.defaultdict(list)
+          current = None
+          for line in diff.splitlines():
+              if line.startswith("+++ b/"):
+                  current = line[6:]
+              elif current and line.startswith("@@ "):
+                  m = re.search(r"\+(\d+)(?:,(\d+))?", line)
+                  if not m:
+                      continue
+                  start = int(m.group(1))
+                  count = 1 if m.group(2) is None else int(m.group(2))
+                  if count > 0:
+                      hunks[current].append(f"--lines={start}:{start + count - 1}")
+          if not hunks:
+              print(f"No added or modified C++ lines in {sys.argv[1]}.")
+              sys.exit(0)
+          failed = False
+          for path, line_flags in sorted(hunks.items()):
+              res = subprocess.run(["clang-format", "--dry-run", "--Werror", *line_flags, path])
+              if res.returncode != 0:
+                  failed = True
+          sys.exit(1 if failed else 0)
+          PY
+
   windows-msvc:
     name: Windows MSVC (Debug & Release AVX2)
     runs-on: windows-latest

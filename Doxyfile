@@ -5,7 +5,7 @@ HTML_OUTPUT            = doxygen
 GENERATE_HTML          = YES
 GENERATE_LATEX         = NO
 
-INPUT                  = core/include models/01_mlp
+INPUT                  = core/include models
 FILE_PATTERNS          = *.hpp
 RECURSIVE              = YES
 
