@@ -20,6 +20,7 @@ namespace ai {
 
 namespace detail {
 struct AdamEngine;
+struct CheckpointAccess;
 }  // namespace detail
 
 /**
@@ -183,6 +184,8 @@ protected:
     void validate_parameters_for_step() const;
 
 private:
+    friend struct detail::CheckpointAccess;
+
     std::vector<ParamGroup> param_groups_;
     std::vector<Parameter*> parameters_;
     float lr_;
@@ -254,6 +257,8 @@ public:
     [[nodiscard]] bool nesterov() const noexcept;
 
 private:
+    friend struct detail::CheckpointAccess;
+
     float momentum_;
     bool nesterov_;
     std::vector<Tensor> velocities_;
@@ -344,6 +349,8 @@ public:
     [[nodiscard]] std::size_t step_count() const noexcept;
 
 private:
+    friend struct detail::CheckpointAccess;
+
     std::unique_ptr<detail::AdamEngine> engine_;
 };
 
@@ -433,6 +440,8 @@ public:
     [[nodiscard]] std::size_t step_count() const noexcept;
 
 private:
+    friend struct detail::CheckpointAccess;
+
     std::unique_ptr<detail::AdamEngine> engine_;
 };
 
