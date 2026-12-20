@@ -135,6 +135,13 @@ std::vector<Parameter*> Linear::parameters() {
     return {&weight_};
 }
 
+std::vector<NamedParameter> Linear::named_parameters() {
+    if (use_bias_) {
+        return {{"weight", &weight_}, {"bias", &bias_}};
+    }
+    return {{"weight", &weight_}};
+}
+
 Eigen::Index Linear::in_features() const noexcept {
     return in_features_;
 }

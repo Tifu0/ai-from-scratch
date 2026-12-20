@@ -200,6 +200,59 @@ public:
     ai::Tensor backward(const ai::Tensor& grad_output) override { return grad_output.clone(); }
 };
 
+class NamedStateModule final : public ai::Module {
+public:
+    NamedStateModule(ai::Parameter* p_a,
+                     ai::Parameter* p_b,
+                     ai::Tensor* b_mean,
+                     ai::Tensor* b_var = nullptr)
+        : p_a_(p_a), p_b_(p_b), b_mean_(b_mean), b_var_(b_var) {}
+
+    ai::Tensor forward(const ai::Tensor& input) override { return input.clone(); }
+    ai::Tensor backward(const ai::Tensor& grad_output) override { return grad_output.clone(); }
+
+    std::vector<ai::Parameter*> parameters() override {
+        if (p_b_ != nullptr) {
+            return {p_a_, p_b_};
+        }
+        return {p_a_};
+    }
+
+    std::vector<ai::NamedParameter> named_parameters() override {
+        if (p_b_ != nullptr) {
+            return {{"w", p_a_}, {"b", p_b_}};
+        }
+        return {{"w", p_a_}};
+    }
+
+    std::vector<ai::Tensor*> buffers() override {
+        if (b_var_ != nullptr) {
+            return {b_mean_, b_var_};
+        }
+        return {b_mean_};
+    }
+
+    std::vector<ai::NamedBuffer> named_buffers() override {
+        if (b_var_ != nullptr) {
+            return {{"running_mean", b_mean_}, {"running_var", b_var_}};
+        }
+        return {{"running_mean", b_mean_}};
+    }
+
+private:
+    ai::Parameter* p_a_;
+    ai::Parameter* p_b_;
+    ai::Tensor* b_mean_;
+    ai::Tensor* b_var_;
+};
+
+class NullBufferModule final : public ai::Module {
+public:
+    ai::Tensor forward(const ai::Tensor& input) override { return input.clone(); }
+    ai::Tensor backward(const ai::Tensor& grad_output) override { return grad_output.clone(); }
+    std::vector<ai::Tensor*> buffers() override { return {nullptr}; }
+};
+
 void test_construction_registration_and_inspection() {
     ai::Sequential empty_seq;
     AI_CHECK_MSG(empty_seq.empty(), "default Sequential must be empty");
@@ -753,6 +806,100 @@ void test_residual_nd_and_finite_diff() {
                  "Residual(Linear) 2D backward shape mismatch");
 }
 
+void test_hierarchical_names_and_buffers() {
+    ai::Linear lin_bias(3, 4, ai::InitStrategy::He, 1U, true);
+    const auto lin_named = lin_bias.named_parameters();
+    AI_CHECK_MSG(lin_named.size() == 2 &&
+                     lin_named[0].first == "weight" && lin_named[0].second == &lin_bias.weight() &&
+                     lin_named[1].first == "bias" && lin_named[1].second == &lin_bias.bias(),
+                 "Linear named_parameters() with bias mismatch");
+    AI_CHECK_MSG(lin_bias.buffers().empty() && lin_bias.named_buffers().empty(),
+                 "Linear must expose zero buffers");
+
+    ai::Linear lin_no_bias(3, 4, ai::InitStrategy::He, 2U, false);
+    const auto lin_nb_named = lin_no_bias.named_parameters();
+    AI_CHECK_MSG(lin_nb_named.size() == 1 &&
+                     lin_nb_named[0].first == "weight" &&
+                     lin_nb_named[0].second == &lin_no_bias.weight(),
+                 "Linear named_parameters() without bias mismatch");
+
+    ai::Sequential seq;
+    auto& fc0 = seq.add<ai::Linear>(2, 3, ai::InitStrategy::He, 3U, true);
+    seq.add<ai::ReLU>();
+    auto& fc2 = seq.add<ai::Linear>(3, 2, ai::InitStrategy::Xavier, 4U, false);
+    auto& nested = seq.add<ai::Sequential>();
+    auto& nested_fc0 = nested.add<ai::Linear>(2, 2, ai::InitStrategy::Xavier, 5U, true);
+
+    const auto seq_named = seq.named_parameters();
+    const auto seq_params = seq.parameters();
+    AI_CHECK_MSG(seq_named.size() == 5 && seq_params.size() == 5,
+                 "nested Sequential named_parameters() count mismatch");
+    AI_CHECK_MSG(seq_named[0].first == "0.weight" && seq_named[0].second == seq_params[0] &&
+                     seq_named[0].second == &fc0.weight(),
+                 "seq_named[0] mismatch");
+    AI_CHECK_MSG(seq_named[1].first == "0.bias" && seq_named[1].second == &fc0.bias(),
+                 "seq_named[1] mismatch");
+    AI_CHECK_MSG(seq_named[2].first == "2.weight" && seq_named[2].second == &fc2.weight(),
+                 "seq_named[2] mismatch");
+    AI_CHECK_MSG(seq_named[3].first == "3.0.weight" && seq_named[3].second == &nested_fc0.weight(),
+                 "seq_named[3] mismatch");
+    AI_CHECK_MSG(seq_named[4].first == "3.0.bias" && seq_named[4].second == &nested_fc0.bias(),
+                 "seq_named[4] mismatch");
+
+    ai::Parameter shared_w(ai::TensorShape({2, 2}));
+    ai::Parameter own_b(ai::TensorShape({2}));
+    ai::Tensor shared_mean(ai::TensorShape({2}), 0.25f);
+    ai::Tensor own_var(ai::TensorShape({2}), 1.5f);
+
+    ai::ModuleList shared_list;
+    shared_list.add<NamedStateModule>(&shared_w, &own_b, &shared_mean, &own_var);
+    shared_list.add<NamedStateModule>(&shared_w, nullptr, &shared_mean, nullptr);
+    const auto list_named_p = shared_list.named_parameters();
+    const auto list_p = shared_list.parameters();
+    AI_CHECK_MSG(list_named_p.size() == 2 && list_p.size() == 2 &&
+                     list_named_p[0].first == "0.w" && list_named_p[0].second == &shared_w &&
+                     list_named_p[1].first == "0.b" && list_named_p[1].second == &own_b,
+                 "ModuleList::named_parameters() must deduplicate tied pointers");
+    const auto list_named_b = shared_list.named_buffers();
+    const auto list_b = shared_list.buffers();
+    AI_CHECK_MSG(list_named_b.size() == 2 && list_b.size() == 2 &&
+                     list_named_b[0].first == "0.running_mean" &&
+                     list_named_b[0].second == &shared_mean &&
+                     list_named_b[1].first == "0.running_var" &&
+                     list_named_b[1].second == &own_var,
+                 "ModuleList::named_buffers() must deduplicate tied buffers");
+
+    auto res_inner = std::make_unique<ai::Sequential>();
+    auto& res_fc = res_inner->add<ai::Linear>(2, 2, ai::InitStrategy::Xavier, 6U, true);
+    res_inner->add<NamedStateModule>(&shared_w, nullptr, &shared_mean, &own_var);
+    ai::Residual res(std::move(res_inner));
+    const auto res_named_p = res.named_parameters();
+    AI_CHECK_MSG(res_named_p.size() == 3 &&
+                     res_named_p[0].first == "block.0.weight" &&
+                     res_named_p[0].second == &res_fc.weight() &&
+                     res_named_p[1].first == "block.0.bias" &&
+                     res_named_p[1].second == &res_fc.bias() &&
+                     res_named_p[2].first == "block.1.w" &&
+                     res_named_p[2].second == &shared_w,
+                 "Residual::named_parameters() prefix mismatch");
+    const auto res_named_b = res.named_buffers();
+    AI_CHECK_MSG(res_named_b.size() == 2 &&
+                     res_named_b[0].first == "block.1.running_mean" &&
+                     res_named_b[0].second == &shared_mean &&
+                     res_named_b[1].first == "block.1.running_var" &&
+                     res_named_b[1].second == &own_var,
+                 "Residual::named_buffers() prefix mismatch");
+
+    ai::Sequential bad_buf_seq;
+    bad_buf_seq.add<NullBufferModule>();
+    ai::test::expect_throws<std::logic_error>(
+        [&]() { static_cast<void>(bad_buf_seq.buffers()); },
+        "Sequential::buffers() must throw std::logic_error on nullptr");
+    ai::test::expect_throws<std::logic_error>(
+        [&]() { static_cast<void>(bad_buf_seq.named_buffers()); },
+        "Sequential::named_buffers() must throw std::logic_error on nullptr");
+}
+
 }  // namespace
 
 int main() {
@@ -765,6 +912,7 @@ int main() {
     test_no_grad_guard_skips_cache_mutation();
     test_module_list_and_parameter_deduplication();
     test_residual_nd_and_finite_diff();
+    test_hierarchical_names_and_buffers();
 
     std::cout << "Sequential tests passed.\n";
     return 0;

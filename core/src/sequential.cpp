@@ -1,6 +1,7 @@
 #include "ai/sequential.hpp"
 
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace ai {
@@ -17,6 +18,25 @@ Tensor add_tensors_elementwise(const Tensor& a, const Tensor& b) {
     Eigen::Map<Eigen::ArrayXf> out_arr(out.data(), n);
     out_arr = a_arr + b_arr;
     return out;
+}
+
+template <typename Ptr>
+void append_prefixed_entries(std::vector<std::pair<std::string, Ptr*>>& dst,
+                             const std::string& prefix,
+                             std::vector<std::pair<std::string, Ptr*>> child_entries,
+                             const char* kind_label) {
+    dst.reserve(dst.size() + child_entries.size());
+    for (auto& [name, ptr] : child_entries) {
+        if (ptr == nullptr) {
+            throw std::logic_error(std::string("Child module returned a null ") + kind_label +
+                                   " pointer");
+        }
+        if (name.empty()) {
+            throw std::logic_error(std::string("Child module returned an empty ") + kind_label +
+                                   " name");
+        }
+        dst.emplace_back(prefix + "." + name, ptr);
+    }
 }
 
 }  // namespace
@@ -109,6 +129,37 @@ std::vector<Parameter*> ModuleList::parameters() {
         raw.insert(raw.end(), child_params.begin(), child_params.end());
     }
     return collect_unique_parameters(raw);
+}
+
+std::vector<Tensor*> ModuleList::buffers() {
+    std::vector<Tensor*> raw;
+    for (const auto& mod : modules_) {
+        std::vector<Tensor*> child_buffers = mod->buffers();
+        for (const Tensor* buffer : child_buffers) {
+            if (buffer == nullptr) {
+                throw std::logic_error("ModuleList child module returned a null Tensor pointer");
+            }
+        }
+        raw.insert(raw.end(), child_buffers.begin(), child_buffers.end());
+    }
+    return collect_unique_buffers(raw);
+}
+
+std::vector<NamedParameter> ModuleList::named_parameters() {
+    std::vector<NamedParameter> raw;
+    for (std::size_t i = 0; i < modules_.size(); ++i) {
+        append_prefixed_entries(
+            raw, std::to_string(i), modules_[i]->named_parameters(), "Parameter");
+    }
+    return collect_unique_named_parameters(raw);
+}
+
+std::vector<NamedBuffer> ModuleList::named_buffers() {
+    std::vector<NamedBuffer> raw;
+    for (std::size_t i = 0; i < modules_.size(); ++i) {
+        append_prefixed_entries(raw, std::to_string(i), modules_[i]->named_buffers(), "buffer");
+    }
+    return collect_unique_named_buffers(raw);
 }
 
 void ModuleList::zero_grad() {
@@ -218,6 +269,18 @@ std::vector<Parameter*> Sequential::parameters() {
     return modules_.parameters();
 }
 
+std::vector<Tensor*> Sequential::buffers() {
+    return modules_.buffers();
+}
+
+std::vector<NamedParameter> Sequential::named_parameters() {
+    return modules_.named_parameters();
+}
+
+std::vector<NamedBuffer> Sequential::named_buffers() {
+    return modules_.named_buffers();
+}
+
 void Sequential::set_training(bool training) {
     Module::set_training(training);
     modules_.set_training(training);
@@ -282,6 +345,22 @@ Tensor Residual::backward(const Tensor& grad_output) {
 
 std::vector<Parameter*> Residual::parameters() {
     return collect_unique_parameters(block_->parameters());
+}
+
+std::vector<Tensor*> Residual::buffers() {
+    return collect_unique_buffers(block_->buffers());
+}
+
+std::vector<NamedParameter> Residual::named_parameters() {
+    std::vector<NamedParameter> raw;
+    append_prefixed_entries(raw, "block", block_->named_parameters(), "Parameter");
+    return collect_unique_named_parameters(raw);
+}
+
+std::vector<NamedBuffer> Residual::named_buffers() {
+    std::vector<NamedBuffer> raw;
+    append_prefixed_entries(raw, "block", block_->named_buffers(), "buffer");
+    return collect_unique_named_buffers(raw);
 }
 
 void Residual::set_training(bool training) {

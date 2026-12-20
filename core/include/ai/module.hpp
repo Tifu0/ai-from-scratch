@@ -9,9 +9,17 @@
 #include "ai/tensor.hpp"
 
 #include <span>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace ai {
+
+/// Pairs a canonical hierarchical dotted name with a non-owning Parameter pointer.
+using NamedParameter = std::pair<std::string, Parameter*>;
+
+/// Pairs a canonical hierarchical dotted name with a non-owning buffer Tensor pointer.
+using NamedBuffer = std::pair<std::string, Tensor*>;
 
 /**
  * @brief Abstract base interface for differentiable neural network modules.
@@ -59,6 +67,33 @@ public:
     [[nodiscard]] virtual std::vector<Parameter*> parameters();
 
     /**
+     * @brief Returns mutable non-owning pointers to persistent non-trainable state buffers.
+     * @return Vector of Tensor pointers; empty by default for modules without buffers.
+     */
+    [[nodiscard]] virtual std::vector<Tensor*> buffers();
+
+    /**
+     * @brief Returns deduplicated (name, Parameter*) pairs with deterministic dotted paths.
+     *
+     * The default implementation wraps parameters() using zero-based string indices ("0", "1",
+     * ...) so custom subclasses overriding only parameters() remain serializable.
+     *
+     * @return Deduplicated vector of NamedParameter entries in first-appearance order.
+     * @throws std::logic_error If any entry contains nullptr or an empty/colliding name.
+     */
+    [[nodiscard]] virtual std::vector<NamedParameter> named_parameters();
+
+    /**
+     * @brief Returns deduplicated (name, Tensor*) pairs for persistent non-trainable buffers.
+     *
+     * The default implementation wraps buffers() using zero-based string indices ("0", "1", ...).
+     *
+     * @return Deduplicated vector of NamedBuffer entries in first-appearance order.
+     * @throws std::logic_error If any entry contains nullptr or an empty/colliding name.
+     */
+    [[nodiscard]] virtual std::vector<NamedBuffer> named_buffers();
+
+    /**
      * @brief Resets gradients to zero across all parameters returned by parameters().
      * @throws std::logic_error If any entry returned by parameters() is nullptr.
      */
@@ -88,6 +123,42 @@ private:
  */
 [[nodiscard]] std::vector<Parameter*> collect_unique_parameters(
     std::span<Parameter* const> params);
+
+/**
+ * @brief Deduplicates buffer Tensor pointers while validating non-null entries and preserving order.
+ * @param buffers Non-owning span of buffer Tensor pointers collected from child modules.
+ * @return Vector containing each unique Tensor* in deterministic first-appearance order.
+ * @throws std::logic_error If any pointer in buffers is nullptr.
+ */
+[[nodiscard]] std::vector<Tensor*> collect_unique_buffers(std::span<Tensor* const> buffers);
+
+/**
+ * @brief Deduplicates named parameter entries by pointer while retaining canonical first names.
+ *
+ * Shared/tied Parameter pointers appearing more than once are emitted once under their
+ * first-appearance dotted path.
+ *
+ * @param params Non-owning span of NamedParameter entries collected from a module tree.
+ * @return Deduplicated vector of NamedParameter entries preserving first-appearance order.
+ * @throws std::logic_error If any pointer is nullptr, any name is empty, or two distinct
+ *         Parameter pointers share the same name.
+ */
+[[nodiscard]] std::vector<NamedParameter> collect_unique_named_parameters(
+    std::span<const NamedParameter> params);
+
+/**
+ * @brief Deduplicates named buffer entries by pointer while retaining canonical first names.
+ *
+ * Shared Tensor buffers appearing more than once are emitted once under their
+ * first-appearance dotted path.
+ *
+ * @param buffers Non-owning span of NamedBuffer entries collected from a module tree.
+ * @return Deduplicated vector of NamedBuffer entries preserving first-appearance order.
+ * @throws std::logic_error If any pointer is nullptr, any name is empty, or two distinct
+ *         Tensor pointers share the same name.
+ */
+[[nodiscard]] std::vector<NamedBuffer> collect_unique_named_buffers(
+    std::span<const NamedBuffer> buffers);
 
 /**
  * @brief Reports whether backward activation caching is enabled on the current thread.
