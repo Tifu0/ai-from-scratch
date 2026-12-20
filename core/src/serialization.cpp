@@ -7,7 +7,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <fstream>
 #include <limits>
 #include <span>
@@ -794,9 +793,12 @@ void load_checkpoint(const std::filesystem::path& path,
             throw std::invalid_argument(
                 "Checkpoint does not contain the requested scheduler section");
         }
-        const Optimizer* effective_opt =
-            (optimizer != nullptr) ? optimizer
-                                   : &detail::CheckpointAccess::scheduler_optimizer(*scheduler);
+        const Optimizer& bound_opt = detail::CheckpointAccess::scheduler_optimizer(*scheduler);
+        if (optimizer != nullptr && &bound_opt != optimizer) {
+            throw std::invalid_argument(
+                "load_checkpoint scheduler is bound to a different Optimizer instance");
+        }
+        const Optimizer* effective_opt = (optimizer != nullptr) ? optimizer : &bound_opt;
         detail::CheckpointAccess::validate_scheduler_snapshot(
             *scheduler, staged_sched, effective_opt);
     }

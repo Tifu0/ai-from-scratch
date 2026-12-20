@@ -944,10 +944,13 @@ void test_partial_load_mismatches_and_edge_cases(const fs::path& dir) {
             [&]() { ai::io::load_checkpoint(weights_only, dst_inf, nullptr, &bad_sched); },
             "requesting missing scheduler section must throw");
 
-        // Scheduler bound to a different optimizer rejected on save
+        // Scheduler bound to a different optimizer rejected on save and load
         ai::test::expect_throws<std::invalid_argument>(
             [&]() { ai::io::save_checkpoint(dir / "bad_bind.aicp", src, &src_opt, &bad_sched); },
             "save_checkpoint must reject scheduler bound to a different optimizer");
+        ai::test::expect_throws<std::invalid_argument>(
+            [&]() { ai::io::load_checkpoint(full_path, dst_inf, &src_opt, &bad_sched); },
+            "load_checkpoint must reject scheduler bound to a different optimizer");
     }
 
     // 2. Stateless zero-parameter model + empty-group optimizer/scheduler
