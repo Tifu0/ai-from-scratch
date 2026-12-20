@@ -133,16 +133,32 @@ public:
           b0_(ai::TensorShape({2}), 1.0f),
           b1_(ai::TensorShape({2}), 2.0f) {}
 
-    ai::Tensor forward(const ai::Tensor& input) override { return input.clone(); }
-    ai::Tensor backward(const ai::Tensor& grad_output) override { return grad_output.clone(); }
+    ai::Tensor forward(const ai::Tensor& input) override {
+        return input.clone();
+    }
+    ai::Tensor backward(const ai::Tensor& grad_output) override {
+        return grad_output.clone();
+    }
 
-    std::vector<ai::Parameter*> parameters() override { return {&p0_, &p1_, &p0_}; }
-    std::vector<ai::Tensor*> buffers() override { return {&b0_, &b1_, &b0_}; }
+    std::vector<ai::Parameter*> parameters() override {
+        return {&p0_, &p1_, &p0_};
+    }
+    std::vector<ai::Tensor*> buffers() override {
+        return {&b0_, &b1_, &b0_};
+    }
 
-    ai::Parameter& p0() noexcept { return p0_; }
-    ai::Parameter& p1() noexcept { return p1_; }
-    ai::Tensor& b0() noexcept { return b0_; }
-    ai::Tensor& b1() noexcept { return b1_; }
+    ai::Parameter& p0() noexcept {
+        return p0_;
+    }
+    ai::Parameter& p1() noexcept {
+        return p1_;
+    }
+    ai::Tensor& b0() noexcept {
+        return b0_;
+    }
+    ai::Tensor& b1() noexcept {
+        return b1_;
+    }
 
 private:
     ai::Parameter p0_;
@@ -159,8 +175,7 @@ void test_polymorphic_destruction_and_stateless_defaults() {
 
         AI_CHECK_MSG(mod->parameters().empty(),
                      "default parameters() should return an empty vector");
-        AI_CHECK_MSG(mod->buffers().empty(),
-                     "default buffers() should return an empty vector");
+        AI_CHECK_MSG(mod->buffers().empty(), "default buffers() should return an empty vector");
         AI_CHECK_MSG(mod->named_parameters().empty(),
                      "default named_parameters() should return an empty vector");
         AI_CHECK_MSG(mod->named_buffers().empty(),
@@ -347,8 +362,7 @@ void test_collect_unique_buffers_and_named_helpers() {
     const std::vector<ai::NamedParameter> raw_named_params = {
         {"first", &p1}, {"second", &p2}, {"alias", &p1}};
     const auto unique_named_params = ai::collect_unique_named_parameters(raw_named_params);
-    AI_CHECK_MSG(unique_named_params.size() == 2 &&
-                     unique_named_params[0].first == "first" &&
+    AI_CHECK_MSG(unique_named_params.size() == 2 && unique_named_params[0].first == "first" &&
                      unique_named_params[0].second == &p1 &&
                      unique_named_params[1].first == "second" &&
                      unique_named_params[1].second == &p2,
@@ -372,8 +386,7 @@ void test_collect_unique_buffers_and_named_helpers() {
     const std::vector<ai::NamedBuffer> raw_named_bufs = {
         {"running_mean", &b1}, {"running_var", &b2}, {"alias_mean", &b1}};
     const auto unique_named_bufs = ai::collect_unique_named_buffers(raw_named_bufs);
-    AI_CHECK_MSG(unique_named_bufs.size() == 2 &&
-                     unique_named_bufs[0].first == "running_mean" &&
+    AI_CHECK_MSG(unique_named_bufs.size() == 2 && unique_named_bufs[0].first == "running_mean" &&
                      unique_named_bufs[0].second == &b1 &&
                      unique_named_bufs[1].first == "running_var" &&
                      unique_named_bufs[1].second == &b2,

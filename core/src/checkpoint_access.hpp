@@ -10,11 +10,7 @@
 
 namespace ai::detail {
 
-enum class OptimizerKind : std::uint8_t {
-    SGD = 1,
-    Adam = 2,
-    AdamW = 3
-};
+enum class OptimizerKind : std::uint8_t { SGD = 1, Adam = 2, AdamW = 3 };
 
 enum class SchedulerKind : std::uint8_t {
     StepLR = 1,
@@ -68,7 +64,8 @@ struct CheckpointAccess {
                                             const OptimizerSnapshot& snapshot);
     static void commit_optimizer_snapshot(Optimizer& target, OptimizerSnapshot&& snapshot) noexcept;
 
-    [[nodiscard]] static const Optimizer& scheduler_optimizer(const LRScheduler& scheduler) noexcept;
+    [[nodiscard]] static const Optimizer& scheduler_optimizer(
+        const LRScheduler& scheduler) noexcept;
     [[nodiscard]] static SchedulerSnapshot snapshot_scheduler(const LRScheduler& scheduler);
     static void validate_scheduler_snapshot(const LRScheduler& target,
                                             const SchedulerSnapshot& snapshot,

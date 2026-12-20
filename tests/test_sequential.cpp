@@ -208,8 +208,12 @@ public:
                      ai::Tensor* b_var = nullptr)
         : p_a_(p_a), p_b_(p_b), b_mean_(b_mean), b_var_(b_var) {}
 
-    ai::Tensor forward(const ai::Tensor& input) override { return input.clone(); }
-    ai::Tensor backward(const ai::Tensor& grad_output) override { return grad_output.clone(); }
+    ai::Tensor forward(const ai::Tensor& input) override {
+        return input.clone();
+    }
+    ai::Tensor backward(const ai::Tensor& grad_output) override {
+        return grad_output.clone();
+    }
 
     std::vector<ai::Parameter*> parameters() override {
         if (p_b_ != nullptr) {
@@ -248,9 +252,15 @@ private:
 
 class NullBufferModule final : public ai::Module {
 public:
-    ai::Tensor forward(const ai::Tensor& input) override { return input.clone(); }
-    ai::Tensor backward(const ai::Tensor& grad_output) override { return grad_output.clone(); }
-    std::vector<ai::Tensor*> buffers() override { return {nullptr}; }
+    ai::Tensor forward(const ai::Tensor& input) override {
+        return input.clone();
+    }
+    ai::Tensor backward(const ai::Tensor& grad_output) override {
+        return grad_output.clone();
+    }
+    std::vector<ai::Tensor*> buffers() override {
+        return {nullptr};
+    }
 };
 
 void test_construction_registration_and_inspection() {
@@ -809,17 +819,16 @@ void test_residual_nd_and_finite_diff() {
 void test_hierarchical_names_and_buffers() {
     ai::Linear lin_bias(3, 4, ai::InitStrategy::He, 1U, true);
     const auto lin_named = lin_bias.named_parameters();
-    AI_CHECK_MSG(lin_named.size() == 2 &&
-                     lin_named[0].first == "weight" && lin_named[0].second == &lin_bias.weight() &&
-                     lin_named[1].first == "bias" && lin_named[1].second == &lin_bias.bias(),
+    AI_CHECK_MSG(lin_named.size() == 2 && lin_named[0].first == "weight" &&
+                     lin_named[0].second == &lin_bias.weight() && lin_named[1].first == "bias" &&
+                     lin_named[1].second == &lin_bias.bias(),
                  "Linear named_parameters() with bias mismatch");
     AI_CHECK_MSG(lin_bias.buffers().empty() && lin_bias.named_buffers().empty(),
                  "Linear must expose zero buffers");
 
     ai::Linear lin_no_bias(3, 4, ai::InitStrategy::He, 2U, false);
     const auto lin_nb_named = lin_no_bias.named_parameters();
-    AI_CHECK_MSG(lin_nb_named.size() == 1 &&
-                     lin_nb_named[0].first == "weight" &&
+    AI_CHECK_MSG(lin_nb_named.size() == 1 && lin_nb_named[0].first == "weight" &&
                      lin_nb_named[0].second == &lin_no_bias.weight(),
                  "Linear named_parameters() without bias mismatch");
 
@@ -856,17 +865,16 @@ void test_hierarchical_names_and_buffers() {
     shared_list.add<NamedStateModule>(&shared_w, nullptr, &shared_mean, nullptr);
     const auto list_named_p = shared_list.named_parameters();
     const auto list_p = shared_list.parameters();
-    AI_CHECK_MSG(list_named_p.size() == 2 && list_p.size() == 2 &&
-                     list_named_p[0].first == "0.w" && list_named_p[0].second == &shared_w &&
-                     list_named_p[1].first == "0.b" && list_named_p[1].second == &own_b,
+    AI_CHECK_MSG(list_named_p.size() == 2 && list_p.size() == 2 && list_named_p[0].first == "0.w" &&
+                     list_named_p[0].second == &shared_w && list_named_p[1].first == "0.b" &&
+                     list_named_p[1].second == &own_b,
                  "ModuleList::named_parameters() must deduplicate tied pointers");
     const auto list_named_b = shared_list.named_buffers();
     const auto list_b = shared_list.buffers();
     AI_CHECK_MSG(list_named_b.size() == 2 && list_b.size() == 2 &&
                      list_named_b[0].first == "0.running_mean" &&
                      list_named_b[0].second == &shared_mean &&
-                     list_named_b[1].first == "0.running_var" &&
-                     list_named_b[1].second == &own_var,
+                     list_named_b[1].first == "0.running_var" && list_named_b[1].second == &own_var,
                  "ModuleList::named_buffers() must deduplicate tied buffers");
 
     auto res_inner = std::make_unique<ai::Sequential>();
@@ -874,17 +882,14 @@ void test_hierarchical_names_and_buffers() {
     res_inner->add<NamedStateModule>(&shared_w, nullptr, &shared_mean, &own_var);
     ai::Residual res(std::move(res_inner));
     const auto res_named_p = res.named_parameters();
-    AI_CHECK_MSG(res_named_p.size() == 3 &&
-                     res_named_p[0].first == "block.0.weight" &&
+    AI_CHECK_MSG(res_named_p.size() == 3 && res_named_p[0].first == "block.0.weight" &&
                      res_named_p[0].second == &res_fc.weight() &&
                      res_named_p[1].first == "block.0.bias" &&
                      res_named_p[1].second == &res_fc.bias() &&
-                     res_named_p[2].first == "block.1.w" &&
-                     res_named_p[2].second == &shared_w,
+                     res_named_p[2].first == "block.1.w" && res_named_p[2].second == &shared_w,
                  "Residual::named_parameters() prefix mismatch");
     const auto res_named_b = res.named_buffers();
-    AI_CHECK_MSG(res_named_b.size() == 2 &&
-                     res_named_b[0].first == "block.1.running_mean" &&
+    AI_CHECK_MSG(res_named_b.size() == 2 && res_named_b[0].first == "block.1.running_mean" &&
                      res_named_b[0].second == &shared_mean &&
                      res_named_b[1].first == "block.1.running_var" &&
                      res_named_b[1].second == &own_var,

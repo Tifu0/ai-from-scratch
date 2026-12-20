@@ -155,13 +155,13 @@ void write_file_bytes(const fs::path& p, const std::vector<std::uint8_t>& bytes)
     }
 }
 
-std::vector<std::uint8_t> build_aicp_frame(std::uint32_t version,
-                                           std::uint32_t flags,
-                                           std::uint32_t section_mask,
-                                           const std::vector<std::uint8_t>& payload,
-                                           const char magic[4] = "AICP",
-                                           std::uint64_t override_payload_size =
-                                               std::numeric_limits<std::uint64_t>::max()) {
+std::vector<std::uint8_t> build_aicp_frame(
+    std::uint32_t version,
+    std::uint32_t flags,
+    std::uint32_t section_mask,
+    const std::vector<std::uint8_t>& payload,
+    const char magic[4] = "AICP",
+    std::uint64_t override_payload_size = std::numeric_limits<std::uint64_t>::max()) {
     std::vector<std::uint8_t> bytes;
     bytes.reserve(24 + payload.size() + 4);
     for (int i = 0; i < 4; ++i) {
@@ -170,10 +170,9 @@ std::vector<std::uint8_t> build_aicp_frame(std::uint32_t version,
     append_u32_le(bytes, version);
     append_u32_le(bytes, flags);
     append_u32_le(bytes, section_mask);
-    const std::uint64_t ps =
-        (override_payload_size == std::numeric_limits<std::uint64_t>::max())
-            ? static_cast<std::uint64_t>(payload.size())
-            : override_payload_size;
+    const std::uint64_t ps = (override_payload_size == std::numeric_limits<std::uint64_t>::max())
+                                 ? static_cast<std::uint64_t>(payload.size())
+                                 : override_payload_size;
     append_u64_le(bytes, ps);
     bytes.insert(bytes.end(), payload.begin(), payload.end());
     if ((flags & kFlagHasCrc32) != 0U) {
@@ -197,21 +196,31 @@ public:
             Eigen::Map<Eigen::RowVectorXf> var_map(running_var_.data(), cols);
             const auto batch_mean = x_mat.colwise().mean();
             mean_map = 0.9f * mean_map + 0.1f * batch_mean;
-            var_map = 0.9f * var_map + 0.1f * (x_mat.rowwise() - batch_mean).array().square().colwise().mean().matrix();
+            var_map =
+                0.9f * var_map +
+                0.1f * (x_mat.rowwise() - batch_mean).array().square().colwise().mean().matrix();
         }
         return input.clone();
     }
 
-    ai::Tensor backward(const ai::Tensor& grad_output) override { return grad_output.clone(); }
+    ai::Tensor backward(const ai::Tensor& grad_output) override {
+        return grad_output.clone();
+    }
 
-    std::vector<ai::Tensor*> buffers() override { return {&running_mean_, &running_var_}; }
+    std::vector<ai::Tensor*> buffers() override {
+        return {&running_mean_, &running_var_};
+    }
 
     std::vector<ai::NamedBuffer> named_buffers() override {
         return {{"running_mean", &running_mean_}, {"running_var", &running_var_}};
     }
 
-    ai::Tensor& running_mean() noexcept { return running_mean_; }
-    ai::Tensor& running_var() noexcept { return running_var_; }
+    ai::Tensor& running_mean() noexcept {
+        return running_mean_;
+    }
+    ai::Tensor& running_var() noexcept {
+        return running_var_;
+    }
 
 private:
     ai::Tensor running_mean_;
@@ -229,16 +238,24 @@ public:
         net_.add<ai::Linear>(5, 3, ai::InitStrategy::Xavier, 33U, false);
     }
 
-    ai::Tensor forward(const ai::Tensor& input) override { return net_.forward(input); }
+    ai::Tensor forward(const ai::Tensor& input) override {
+        return net_.forward(input);
+    }
     ai::Tensor backward(const ai::Tensor& grad_output) override {
         return net_.backward(grad_output);
     }
-    std::vector<ai::Parameter*> parameters() override { return net_.parameters(); }
-    std::vector<ai::Tensor*> buffers() override { return net_.buffers(); }
+    std::vector<ai::Parameter*> parameters() override {
+        return net_.parameters();
+    }
+    std::vector<ai::Tensor*> buffers() override {
+        return net_.buffers();
+    }
     std::vector<ai::NamedParameter> named_parameters() override {
         return net_.named_parameters();
     }
-    std::vector<ai::NamedBuffer> named_buffers() override { return net_.named_buffers(); }
+    std::vector<ai::NamedBuffer> named_buffers() override {
+        return net_.named_buffers();
+    }
     void set_training(bool training) override {
         Module::set_training(training);
         net_.set_training(training);
@@ -250,8 +267,12 @@ private:
 
 class StatelessModule final : public ai::Module {
 public:
-    ai::Tensor forward(const ai::Tensor& input) override { return input.clone(); }
-    ai::Tensor backward(const ai::Tensor& grad_output) override { return grad_output.clone(); }
+    ai::Tensor forward(const ai::Tensor& input) override {
+        return input.clone();
+    }
+    ai::Tensor backward(const ai::Tensor& grad_output) override {
+        return grad_output.clone();
+    }
 };
 
 class StridedBufferModule final : public ai::Module {
@@ -260,11 +281,21 @@ public:
         : base_(ai::TensorShape({2, 3}), std::vector<float>{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}),
           strided_(base_.permute({1, 0})) {}
 
-    ai::Tensor forward(const ai::Tensor& input) override { return input.clone(); }
-    ai::Tensor backward(const ai::Tensor& grad_output) override { return grad_output.clone(); }
-    std::vector<ai::Tensor*> buffers() override { return {&strided_}; }
-    std::vector<ai::NamedBuffer> named_buffers() override { return {{"table", &strided_}}; }
-    ai::Tensor& buffer() noexcept { return strided_; }
+    ai::Tensor forward(const ai::Tensor& input) override {
+        return input.clone();
+    }
+    ai::Tensor backward(const ai::Tensor& grad_output) override {
+        return grad_output.clone();
+    }
+    std::vector<ai::Tensor*> buffers() override {
+        return {&strided_};
+    }
+    std::vector<ai::NamedBuffer> named_buffers() override {
+        return {{"table", &strided_}};
+    }
+    ai::Tensor& buffer() noexcept {
+        return strided_;
+    }
 
 private:
     ai::Tensor base_;
@@ -273,14 +304,23 @@ private:
 
 class SharedStorageModule final : public ai::Module {
 public:
-    explicit SharedStorageModule(ai::Tensor shared_tensor)
-        : buf_(std::move(shared_tensor)) {}
+    explicit SharedStorageModule(ai::Tensor shared_tensor) : buf_(std::move(shared_tensor)) {}
 
-    ai::Tensor forward(const ai::Tensor& input) override { return input.clone(); }
-    ai::Tensor backward(const ai::Tensor& grad_output) override { return grad_output.clone(); }
-    std::vector<ai::Tensor*> buffers() override { return {&buf_}; }
-    std::vector<ai::NamedBuffer> named_buffers() override { return {{"buf", &buf_}}; }
-    ai::Tensor& buf() noexcept { return buf_; }
+    ai::Tensor forward(const ai::Tensor& input) override {
+        return input.clone();
+    }
+    ai::Tensor backward(const ai::Tensor& grad_output) override {
+        return grad_output.clone();
+    }
+    std::vector<ai::Tensor*> buffers() override {
+        return {&buf_};
+    }
+    std::vector<ai::NamedBuffer> named_buffers() override {
+        return {{"buf", &buf_}};
+    }
+    ai::Tensor& buf() noexcept {
+        return buf_;
+    }
 
 private:
     ai::Tensor buf_;
@@ -289,12 +329,14 @@ private:
 class TiedWeightsModule final : public ai::Module {
 public:
     TiedWeightsModule()
-        : shared_w_(ai::Tensor(ai::TensorShape({2, 2}),
-                               std::vector<float>{0.5f, -0.25f, 1.25f, 0.75f})) {
+        : shared_w_(
+              ai::Tensor(ai::TensorShape({2, 2}), std::vector<float>{0.5f, -0.25f, 1.25f, 0.75f})) {
         seq_.add<ai::Linear>(2, 2, ai::InitStrategy::Xavier, 9U, false);
     }
 
-    ai::Tensor forward(const ai::Tensor& input) override { return seq_.forward(input); }
+    ai::Tensor forward(const ai::Tensor& input) override {
+        return seq_.forward(input);
+    }
     ai::Tensor backward(const ai::Tensor& grad_output) override {
         return seq_.backward(grad_output);
     }
@@ -312,7 +354,9 @@ public:
         return ai::collect_unique_named_parameters(raw);
     }
 
-    ai::Parameter& shared_w() noexcept { return shared_w_; }
+    ai::Parameter& shared_w() noexcept {
+        return shared_w_;
+    }
 
 private:
     ai::Sequential seq_;
@@ -440,9 +484,10 @@ void assert_models_bitwise_equal(ai::Module& a, ai::Module& b, const char* msg) 
     for (std::size_t i = 0; i < ba.size(); ++i) {
         AI_CHECK_MSG(tensors_bitwise_equal(*ba[i], *bb[i]), msg);
     }
-    const ai::Tensor probe(ai::TensorShape({3, 4}),
-                           std::vector<float>{0.1f, -0.3f, 0.7f, 0.2f, -0.5f, 0.4f,
-                                              -0.8f, 0.6f, 0.9f, -0.2f, 0.3f, -0.4f});
+    const ai::Tensor probe(
+        ai::TensorShape({3, 4}),
+        std::vector<float>{
+            0.1f, -0.3f, 0.7f, 0.2f, -0.5f, 0.4f, -0.8f, 0.6f, 0.9f, -0.2f, 0.3f, -0.4f});
     a.set_training(false);
     b.set_training(false);
     const ai::Tensor ya = a.forward(probe);
@@ -466,8 +511,7 @@ void verify_round_trip(const fs::path& ckpt_path,
         run_step(ref_net, *ref_opt, ref_sched.get(), s);
     }
 
-    const ai::io::Metadata saved_meta{
-        {"arch", "stateful_net"}, {"empty_value", ""}, {"step", "3"}};
+    const ai::io::Metadata saved_meta{{"arch", "stateful_net"}, {"empty_value", ""}, {"step", "3"}};
     ai::io::save_checkpoint(ckpt_path, ref_net, ref_opt.get(), ref_sched.get(), saved_meta);
 
     StatefulNet loaded_net;
@@ -482,7 +526,8 @@ void verify_round_trip(const fs::path& ckpt_path,
     auto loaded_sched = make_sched(*loaded_opt);
     ai::io::Metadata loaded_meta{{"stale", "yes"}};
 
-    ai::io::load_checkpoint(ckpt_path, loaded_net, loaded_opt.get(), loaded_sched.get(), &loaded_meta);
+    ai::io::load_checkpoint(
+        ckpt_path, loaded_net, loaded_opt.get(), loaded_sched.get(), &loaded_meta);
 
     AI_CHECK_MSG(loaded_meta == saved_meta, label);
     assert_models_bitwise_equal(ref_net, loaded_net, label);
@@ -509,15 +554,21 @@ void test_bitwise_round_trip_optimizers_and_schedulers(const fs::path& dir) {
     verify_round_trip(
         dir / "sgd_vanilla.aicp",
         [](ai::Module& m) { return std::make_unique<ai::SGD>(m.parameters(), 0.05f, 0.0f, 1e-3f); },
-        [](ai::Module& m) { return std::make_unique<ai::SGD>(m.parameters(), 0.9f, 0.8f, 0.1f, true); },
+        [](ai::Module& m) {
+            return std::make_unique<ai::SGD>(m.parameters(), 0.9f, 0.8f, 0.1f, true);
+        },
         [](ai::Optimizer& o) { return std::make_unique<ai::StepLR>(o, 2, 0.5f); },
         "SGD vanilla + StepLR bitwise round-trip failed");
 
     // 2. SGD momentum + LinearWarmup
     verify_round_trip(
         dir / "sgd_momentum.aicp",
-        [](ai::Module& m) { return std::make_unique<ai::SGD>(m.parameters(), 0.05f, 0.9f, 1e-4f, false); },
-        [](ai::Module& m) { return std::make_unique<ai::SGD>(m.parameters(), 0.5f, 0.0f, 0.0f, false); },
+        [](ai::Module& m) {
+            return std::make_unique<ai::SGD>(m.parameters(), 0.05f, 0.9f, 1e-4f, false);
+        },
+        [](ai::Module& m) {
+            return std::make_unique<ai::SGD>(m.parameters(), 0.5f, 0.0f, 0.0f, false);
+        },
         [](ai::Optimizer& o) { return std::make_unique<ai::LinearWarmup>(o, 5, 0.2f); },
         "SGD momentum + LinearWarmup bitwise round-trip failed");
 
@@ -525,12 +576,12 @@ void test_bitwise_round_trip_optimizers_and_schedulers(const fs::path& dir) {
     verify_round_trip(
         dir / "sgd_nesterov.aicp",
         [](ai::Module& m) {
-            return std::make_unique<ai::SGD>(make_two_groups(m, 0.04f, 1e-3f, 0.02f, 0.0f),
-                                             0.04f, 0.85f, 0.0f, true);
+            return std::make_unique<ai::SGD>(
+                make_two_groups(m, 0.04f, 1e-3f, 0.02f, 0.0f), 0.04f, 0.85f, 0.0f, true);
         },
         [](ai::Module& m) {
-            return std::make_unique<ai::SGD>(make_two_groups(m, 0.5f, 0.5f, 0.5f, 0.5f),
-                                             0.5f, 0.0f, 0.0f, false);
+            return std::make_unique<ai::SGD>(
+                make_two_groups(m, 0.5f, 0.5f, 0.5f, 0.5f), 0.5f, 0.0f, 0.0f, false);
         },
         [](ai::Optimizer& o) { return std::make_unique<ai::CosineAnnealingLR>(o, 8, 1e-4f); },
         "SGD Nesterov + ParamGroups + CosineAnnealingLR bitwise round-trip failed");
@@ -539,12 +590,12 @@ void test_bitwise_round_trip_optimizers_and_schedulers(const fs::path& dir) {
     verify_round_trip(
         dir / "adam_groups.aicp",
         [](ai::Module& m) {
-            return std::make_unique<ai::Adam>(make_two_groups(m, 1e-2f, 1e-3f, 5e-3f, 2e-3f),
-                                              1e-2f, 0.88f, 0.995f, 1e-7f, 0.0f);
+            return std::make_unique<ai::Adam>(
+                make_two_groups(m, 1e-2f, 1e-3f, 5e-3f, 2e-3f), 1e-2f, 0.88f, 0.995f, 1e-7f, 0.0f);
         },
         [](ai::Module& m) {
-            return std::make_unique<ai::Adam>(make_two_groups(m, 0.2f, 0.1f, 0.3f, 0.2f),
-                                              0.2f, 0.5f, 0.6f, 1e-3f, 0.0f);
+            return std::make_unique<ai::Adam>(
+                make_two_groups(m, 0.2f, 0.1f, 0.3f, 0.2f), 0.2f, 0.5f, 0.6f, 1e-3f, 0.0f);
         },
         [](ai::Optimizer& o) {
             return std::make_unique<ai::WarmupCosineLR>(o, 2, 10, 1e-4f, 0.1f);
@@ -581,7 +632,8 @@ void test_truncation_bitflips_and_trailing_garbage(const fs::path& dir) {
     ai::WarmupCosineLR target_sched(target_opt, 1, 5, 0.0f, 0.5f);
     target_net.parameters()[0]->grad.fill(4.25f);
     ai::io::Metadata target_meta{{"keep", "me"}};
-    const StateSnapshot snap = capture_snapshot(target_net, &target_opt, &target_sched, &target_meta);
+    const StateSnapshot snap =
+        capture_snapshot(target_net, &target_opt, &target_sched, &target_meta);
 
     // Exhaustive truncation at every byte offset [0, size - 1]
     const fs::path corrupt_path = dir / "corrupt.aicp";
@@ -595,9 +647,12 @@ void test_truncation_bitflips_and_trailing_garbage(const fs::path& dir) {
                     corrupt_path, target_net, &target_opt, &target_sched, &target_meta);
             },
             "truncated checkpoint must throw");
-        assert_snapshot_unchanged(
-            snap, target_net, &target_opt, &target_sched, &target_meta,
-            "truncated checkpoint mutated target state");
+        assert_snapshot_unchanged(snap,
+                                  target_net,
+                                  &target_opt,
+                                  &target_sched,
+                                  &target_meta,
+                                  "truncated checkpoint mutated target state");
     }
 
     // Trailing garbage bytes past EOF
@@ -611,9 +666,12 @@ void test_truncation_bitflips_and_trailing_garbage(const fs::path& dir) {
                     corrupt_path, target_net, &target_opt, &target_sched, &target_meta);
             },
             "checkpoint with trailing garbage must throw");
-        assert_snapshot_unchanged(
-            snap, target_net, &target_opt, &target_sched, &target_meta,
-            "trailing garbage mutated target state");
+        assert_snapshot_unchanged(snap,
+                                  target_net,
+                                  &target_opt,
+                                  &target_sched,
+                                  &target_meta,
+                                  "trailing garbage mutated target state");
     }
 
     // Deterministic single-bit flip property-based sweep across header, payload, and CRC trailer
@@ -630,9 +688,12 @@ void test_truncation_bitflips_and_trailing_garbage(const fs::path& dir) {
                     corrupt_path, target_net, &target_opt, &target_sched, &target_meta);
             },
             "single-bit-flipped checkpoint must throw");
-        assert_snapshot_unchanged(
-            snap, target_net, &target_opt, &target_sched, &target_meta,
-            "bit-flipped checkpoint mutated target state");
+        assert_snapshot_unchanged(snap,
+                                  target_net,
+                                  &target_opt,
+                                  &target_sched,
+                                  &target_meta,
+                                  "bit-flipped checkpoint mutated target state");
     }
 
     // Valid-CRC semantic corruptions (Phase 2 staging validation)
@@ -794,8 +855,8 @@ void test_truncation_bitflips_and_trailing_garbage(const fs::path& dir) {
         auto bytes = read_file_bytes(p);
         // Replace first float32 occurrence of 0.1f inside optimizer section with NaN, then re-CRC
         const std::uint32_t target_bits = std::bit_cast<std::uint32_t>(0.1f);
-        const std::uint32_t nan_bits = std::bit_cast<std::uint32_t>(
-            std::numeric_limits<float>::quiet_NaN());
+        const std::uint32_t nan_bits =
+            std::bit_cast<std::uint32_t>(std::numeric_limits<float>::quiet_NaN());
         bool patched = false;
         for (std::size_t i = 24; i + 4 <= bytes.size() - 4; ++i) {
             const std::uint32_t w = static_cast<std::uint32_t>(bytes[i]) |
@@ -812,9 +873,8 @@ void test_truncation_bitflips_and_trailing_garbage(const fs::path& dir) {
         const std::uint32_t new_crc = compute_crc32(bytes, bytes.size() - 4);
         write_u32_le(bytes, bytes.size() - 4, new_crc);
         write_file_bytes(p, bytes);
-        ai::test::expect_throws<std::exception>(
-            [&]() { ai::io::load_checkpoint(p, lin, &sgd); },
-            "NaN optimizer lr must throw even with valid CRC");
+        ai::test::expect_throws<std::exception>([&]() { ai::io::load_checkpoint(p, lin, &sgd); },
+                                                "NaN optimizer lr must throw even with valid CRC");
         AI_CHECK_MSG(float_bitwise_equal(sgd.lr(), 0.1f),
                      "NaN optimizer lr must leave optimizer unchanged");
     }
@@ -886,9 +946,7 @@ void test_partial_load_mismatches_and_edge_cases(const fs::path& dir) {
 
         // Scheduler bound to a different optimizer rejected on save
         ai::test::expect_throws<std::invalid_argument>(
-            [&]() {
-                ai::io::save_checkpoint(dir / "bad_bind.aicp", src, &src_opt, &bad_sched);
-            },
+            [&]() { ai::io::save_checkpoint(dir / "bad_bind.aicp", src, &src_opt, &bad_sched); },
             "save_checkpoint must reject scheduler bound to a different optimizer");
     }
 

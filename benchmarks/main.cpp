@@ -100,14 +100,12 @@ double bench_linear(std::size_t batch, std::size_t in_dim, std::size_t out_dim) 
     // Warm forward cache once before timing backward.
     static_cast<void>(layer.forward(x));
 
-    const double fwd_flops =
-        2.0 * static_cast<double>(batch) * static_cast<double>(in_dim) *
-            static_cast<double>(out_dim) +
-        static_cast<double>(batch) * static_cast<double>(out_dim);
-    const double bwd_flops =
-        4.0 * static_cast<double>(batch) * static_cast<double>(in_dim) *
-            static_cast<double>(out_dim) +
-        static_cast<double>(batch) * static_cast<double>(out_dim);
+    const double fwd_flops = 2.0 * static_cast<double>(batch) * static_cast<double>(in_dim) *
+                                 static_cast<double>(out_dim) +
+                             static_cast<double>(batch) * static_cast<double>(out_dim);
+    const double bwd_flops = 4.0 * static_cast<double>(batch) * static_cast<double>(in_dim) *
+                                 static_cast<double>(out_dim) +
+                             static_cast<double>(batch) * static_cast<double>(out_dim);
 
     const std::string shape_tag = "(" + std::to_string(batch) + "," + std::to_string(in_dim) +
                                   ")->(" + std::to_string(batch) + "," + std::to_string(out_dim) +
@@ -134,9 +132,8 @@ double bench_batched_matmul_3d(std::size_t b, std::size_t m, std::size_t k, std:
     const ai::Tensor rhs = make_random_tensor(ai::TensorShape({b, k, n}), 202U);
     const double flops = 2.0 * static_cast<double>(b) * static_cast<double>(m) *
                          static_cast<double>(k) * static_cast<double>(n);
-    const std::string label = "batched_matmul 3D (" + std::to_string(b) + "," +
-                              std::to_string(m) + "," + std::to_string(k) + ")x(" +
-                              std::to_string(n) + ")";
+    const std::string label = "batched_matmul 3D (" + std::to_string(b) + "," + std::to_string(m) +
+                              "," + std::to_string(k) + ")x(" + std::to_string(n) + ")";
     const double ms = benchmark_median_ms(10, 40, [&]() {
         const ai::Tensor out = ai::batched_matmul(lhs, rhs);
         sink += touch_tensor(out);
@@ -152,9 +149,8 @@ double bench_batched_matmul_4d(
     const ai::Tensor rhs = make_random_tensor(ai::TensorShape({b, h, k, n}), 302U);
     const double flops = 2.0 * static_cast<double>(b) * static_cast<double>(h) *
                          static_cast<double>(m) * static_cast<double>(k) * static_cast<double>(n);
-    const std::string label = "batched_matmul 4D (" + std::to_string(b) + "," +
-                              std::to_string(h) + "," + std::to_string(m) + "," +
-                              std::to_string(k) + ")";
+    const std::string label = "batched_matmul 4D (" + std::to_string(b) + "," + std::to_string(h) +
+                              "," + std::to_string(m) + "," + std::to_string(k) + ")";
     const double ms = benchmark_median_ms(10, 40, [&]() {
         const ai::Tensor out = ai::batched_matmul(lhs, rhs);
         sink += touch_tensor(out);
@@ -246,6 +242,7 @@ int main() {
     checksum += bench_batched_matmul_4d(8, 8, 64, 64, 64);
     checksum += bench_mlp_epoch();
 
-    std::cout << "\nchecksum (anti-DCE): " << std::fixed << std::setprecision(6) << checksum << '\n';
+    std::cout << "\nchecksum (anti-DCE): " << std::fixed << std::setprecision(6) << checksum
+              << '\n';
     return 0;
 }

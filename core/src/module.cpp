@@ -31,8 +31,7 @@ std::vector<Ptr*> collect_unique_ptrs(std::span<Ptr* const> items, const char* n
 
 template <typename Ptr>
 std::vector<std::pair<std::string, Ptr*>> collect_unique_named(
-    std::span<const std::pair<std::string, Ptr*>> items,
-    const char* kind_label) {
+    std::span<const std::pair<std::string, Ptr*>> items, const char* kind_label) {
     std::vector<std::pair<std::string, Ptr*>> unique;
     unique.reserve(items.size());
     std::unordered_set<const Ptr*> seen_ptrs;

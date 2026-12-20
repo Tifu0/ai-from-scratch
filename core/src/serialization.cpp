@@ -128,7 +128,9 @@ class ByteReader {
 public:
     explicit ByteReader(std::span<const std::uint8_t> data) noexcept : data_(data) {}
 
-    [[nodiscard]] std::size_t remaining() const noexcept { return data_.size() - pos_; }
+    [[nodiscard]] std::size_t remaining() const noexcept {
+        return data_.size() - pos_;
+    }
 
     [[nodiscard]] std::uint8_t read_u8(const char* label) {
         ensure_available(1, label);
@@ -222,14 +224,16 @@ private:
     std::size_t pos_{0};
 };
 
-std::uint32_t read_header_u32_le(std::span<const std::uint8_t> header, std::size_t offset) noexcept {
+std::uint32_t read_header_u32_le(std::span<const std::uint8_t> header,
+                                 std::size_t offset) noexcept {
     return static_cast<std::uint32_t>(header[offset + 0]) |
            (static_cast<std::uint32_t>(header[offset + 1]) << 8U) |
            (static_cast<std::uint32_t>(header[offset + 2]) << 16U) |
            (static_cast<std::uint32_t>(header[offset + 3]) << 24U);
 }
 
-std::uint64_t read_header_u64_le(std::span<const std::uint8_t> header, std::size_t offset) noexcept {
+std::uint64_t read_header_u64_le(std::span<const std::uint8_t> header,
+                                 std::size_t offset) noexcept {
     std::uint64_t v = 0;
     for (unsigned i = 0; i < 8U; ++i) {
         v |= static_cast<std::uint64_t>(header[offset + i]) << (i * 8U);
@@ -312,7 +316,8 @@ detail::OptimizerSnapshot read_optimizer_section(ByteReader& reader) {
             throw std::runtime_error("Invalid boolean value for SGD nesterov in checkpoint");
         }
         snap.nesterov = (nesterov_byte == 1U);
-        const std::size_t vel_count = static_cast<std::size_t>(reader.read_u32_le("velocity count"));
+        const std::size_t vel_count =
+            static_cast<std::size_t>(reader.read_u32_le("velocity count"));
         if (vel_count > reader.remaining() / kMinTensorBytes) {
             throw std::runtime_error("Checkpoint SGD velocity count exceeds remaining payload");
         }
@@ -481,8 +486,7 @@ void write_atomic_file(const std::filesystem::path& target,
                        std::span<const std::uint8_t> payload,
                        std::uint32_t crc32) {
     const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
-    const std::filesystem::path temp_path =
-        target.string() + ".tmp." + std::to_string(nonce);
+    const std::filesystem::path temp_path = target.string() + ".tmp." + std::to_string(nonce);
     TempFileCleanup cleanup(temp_path);
 
     {
@@ -563,8 +567,7 @@ void save_checkpoint(const std::filesystem::path& path,
 
     const std::vector<NamedParameter> named_params =
         collect_unique_named_parameters(model.named_parameters());
-    const std::vector<NamedBuffer> named_bufs =
-        collect_unique_named_buffers(model.named_buffers());
+    const std::vector<NamedBuffer> named_bufs = collect_unique_named_buffers(model.named_buffers());
 
     for (const auto& [name, param] : named_params) {
         if (param->empty() || !param->shapes_match()) {
@@ -683,7 +686,8 @@ void load_checkpoint(const std::filesystem::path& path,
     const std::size_t payload_size = actual_payload_size;
     if (has_crc32) {
         const std::span<const std::uint8_t> covered(file_bytes.data(), kHeaderSize + payload_size);
-        const std::uint32_t expected_crc = read_header_u32_le(file_bytes, kHeaderSize + payload_size);
+        const std::uint32_t expected_crc =
+            read_header_u32_le(file_bytes, kHeaderSize + payload_size);
         if (compute_crc32(covered) != expected_crc) {
             throw std::runtime_error("Checkpoint CRC32 integrity check failed");
         }

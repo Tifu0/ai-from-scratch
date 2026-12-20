@@ -299,10 +299,9 @@ void CheckpointAccess::validate_scheduler_snapshot(const LRScheduler& target,
             "Checkpoint scheduler base_lrs count does not match target scheduler");
     }
     if (effective_optimizer != nullptr) {
-        const std::size_t expected_groups =
-            effective_optimizer->param_groups().empty()
-                ? std::size_t{1}
-                : effective_optimizer->param_groups().size();
+        const std::size_t expected_groups = effective_optimizer->param_groups().empty()
+                                                ? std::size_t{1}
+                                                : effective_optimizer->param_groups().size();
         if (snapshot.base_lrs.size() != expected_groups) {
             throw std::invalid_argument(
                 "Checkpoint scheduler base_lrs count does not match optimizer group count");

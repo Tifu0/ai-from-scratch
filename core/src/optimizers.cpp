@@ -662,10 +662,10 @@ OptimizerSnapshot CheckpointAccess::snapshot_optimizer(const Optimizer& optimize
         if (group.parameters.size() > std::numeric_limits<std::uint32_t>::max()) {
             throw std::runtime_error("Optimizer parameter group exceeds uint32_t count limit");
         }
-        snap.groups.push_back(GroupSnapshot{
-            group.lr.value_or(optimizer.lr_),
-            group.weight_decay.value_or(optimizer.default_weight_decay_),
-            static_cast<std::uint32_t>(group.parameters.size())});
+        snap.groups.push_back(
+            GroupSnapshot{group.lr.value_or(optimizer.lr_),
+                          group.weight_decay.value_or(optimizer.default_weight_decay_),
+                          static_cast<std::uint32_t>(group.parameters.size())});
     }
 
     if (const auto* sgd = dynamic_cast<const SGD*>(&optimizer); sgd != nullptr) {
@@ -715,8 +715,8 @@ void CheckpointAccess::validate_optimizer_snapshot(const Optimizer& target,
     }
     for (std::size_t i = 0; i < snapshot.groups.size(); ++i) {
         static_cast<void>(validate_ckpt_non_negative_finite(snapshot.groups[i].lr, "group.lr"));
-        static_cast<void>(validate_ckpt_non_negative_finite(
-            snapshot.groups[i].weight_decay, "group.weight_decay"));
+        static_cast<void>(validate_ckpt_non_negative_finite(snapshot.groups[i].weight_decay,
+                                                            "group.weight_decay"));
         if (static_cast<std::size_t>(snapshot.groups[i].param_count) !=
             target.param_groups_[i].parameters.size()) {
             throw std::invalid_argument(
