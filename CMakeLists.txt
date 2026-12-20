@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(AI_BUILD_TESTS "Build unit and gradient-checking tests" ON)
 option(AI_BUILD_MODELS "Build model executables" ON)
+option(AI_BUILD_BENCHMARKS "Build optional performance benchmarks (ai_bench)" OFF)
 option(AI_ENABLE_NATIVE_ARCH "Enable native CPU ISA optimizations (-march=native or /arch:AVX2) in non-Debug builds" OFF)
 option(AI_ENABLE_OPENMP "Enable OpenMP parallelization for Eigen via OpenMP::OpenMP_CXX" OFF)
 
@@ -61,4 +62,8 @@ endif()
 if(AI_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+if(AI_BUILD_BENCHMARKS)
+    add_subdirectory(benchmarks)
 endif()

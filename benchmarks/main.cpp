@@ -1,0 +1,251 @@
+#include "ai/activations.hpp"
+#include "ai/data.hpp"
+#include "ai/linear.hpp"
+#include "ai/losses.hpp"
+#include "ai/optimizers.hpp"
+#include "ai/sequential.hpp"
+#include "ai/tensor.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <iomanip>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double median_ms(std::vector<double>& samples_ms) {
+    std::sort(samples_ms.begin(), samples_ms.end());
+    const std::size_t n = samples_ms.size();
+    if (n % 2 == 1) {
+        return samples_ms[n / 2];
+    }
+    return 0.5 * (samples_ms[n / 2 - 1] + samples_ms[n / 2]);
+}
+
+template <typename Fn>
+double benchmark_median_ms(int warmup_iters, int timed_iters, Fn&& fn) {
+    for (int i = 0; i < warmup_iters; ++i) {
+        fn();
+    }
+    std::vector<double> samples_ms;
+    samples_ms.reserve(static_cast<std::size_t>(timed_iters));
+    for (int i = 0; i < timed_iters; ++i) {
+        const auto t0 = Clock::now();
+        fn();
+        const auto t1 = Clock::now();
+        const std::chrono::duration<double, std::milli> elapsed = t1 - t0;
+        samples_ms.push_back(elapsed.count());
+    }
+    return median_ms(samples_ms);
+}
+
+ai::Tensor make_random_tensor(const ai::TensorShape& shape, std::uint32_t seed) {
+    ai::Tensor t(shape);
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    float* ptr = t.data();
+    for (std::size_t i = 0; i < t.numel(); ++i) {
+        ptr[i] = dist(rng);
+    }
+    return t;
+}
+
+ai::IntTensor make_random_labels(std::size_t count, std::int32_t num_classes, std::uint32_t seed) {
+    ai::IntTensor t(ai::TensorShape({count}));
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<std::int32_t> dist(0, num_classes - 1);
+    std::int32_t* ptr = t.data();
+    for (std::size_t i = 0; i < count; ++i) {
+        ptr[i] = dist(rng);
+    }
+    return t;
+}
+
+double touch_tensor(const ai::Tensor& t) noexcept {
+    if (t.empty()) {
+        return 0.0;
+    }
+    const float* data = t.data();
+    return static_cast<double>(data[0]) + static_cast<double>(data[t.numel() - 1]);
+}
+
+void print_throughput_row(const std::string& label, double med_ms, double flops) {
+    const double gflops = (flops / (med_ms * 1e-3)) * 1e-9;
+    std::cout << std::left << std::setw(38) << label << std::right << std::setw(10) << std::fixed
+              << std::setprecision(4) << med_ms << " ms | " << std::setw(8) << std::fixed
+              << std::setprecision(2) << gflops << " GFLOPS/s\n";
+}
+
+double bench_linear(std::size_t batch, std::size_t in_dim, std::size_t out_dim) {
+    double sink = 0.0;
+    ai::Linear layer(static_cast<Eigen::Index>(in_dim),
+                     static_cast<Eigen::Index>(out_dim),
+                     ai::InitStrategy::He,
+                     101U,
+                     true);
+    const ai::Tensor x = make_random_tensor(ai::TensorShape({batch, in_dim}), 102U);
+    const ai::Tensor dy = make_random_tensor(ai::TensorShape({batch, out_dim}), 103U);
+
+    // Warm forward cache once before timing backward.
+    static_cast<void>(layer.forward(x));
+
+    const double fwd_flops =
+        2.0 * static_cast<double>(batch) * static_cast<double>(in_dim) *
+            static_cast<double>(out_dim) +
+        static_cast<double>(batch) * static_cast<double>(out_dim);
+    const double bwd_flops =
+        4.0 * static_cast<double>(batch) * static_cast<double>(in_dim) *
+            static_cast<double>(out_dim) +
+        static_cast<double>(batch) * static_cast<double>(out_dim);
+
+    const std::string shape_tag = "(" + std::to_string(batch) + "," + std::to_string(in_dim) +
+                                  ")->(" + std::to_string(batch) + "," + std::to_string(out_dim) +
+                                  ")";
+
+    const double fwd_ms = benchmark_median_ms(10, 40, [&]() {
+        const ai::Tensor y = layer.forward(x);
+        sink += touch_tensor(y);
+    });
+    print_throughput_row("Linear fwd " + shape_tag, fwd_ms, fwd_flops);
+
+    const double bwd_ms = benchmark_median_ms(10, 40, [&]() {
+        layer.zero_grad();
+        const ai::Tensor dx = layer.backward(dy);
+        sink += touch_tensor(dx);
+    });
+    print_throughput_row("Linear bwd " + shape_tag, bwd_ms, bwd_flops);
+    return sink;
+}
+
+double bench_batched_matmul_3d(std::size_t b, std::size_t m, std::size_t k, std::size_t n) {
+    double sink = 0.0;
+    const ai::Tensor lhs = make_random_tensor(ai::TensorShape({b, m, k}), 201U);
+    const ai::Tensor rhs = make_random_tensor(ai::TensorShape({b, k, n}), 202U);
+    const double flops = 2.0 * static_cast<double>(b) * static_cast<double>(m) *
+                         static_cast<double>(k) * static_cast<double>(n);
+    const std::string label = "batched_matmul 3D (" + std::to_string(b) + "," +
+                              std::to_string(m) + "," + std::to_string(k) + ")x(" +
+                              std::to_string(n) + ")";
+    const double ms = benchmark_median_ms(10, 40, [&]() {
+        const ai::Tensor out = ai::batched_matmul(lhs, rhs);
+        sink += touch_tensor(out);
+    });
+    print_throughput_row(label, ms, flops);
+    return sink;
+}
+
+double bench_batched_matmul_4d(
+    std::size_t b, std::size_t h, std::size_t m, std::size_t k, std::size_t n) {
+    double sink = 0.0;
+    const ai::Tensor lhs = make_random_tensor(ai::TensorShape({b, h, m, k}), 301U);
+    const ai::Tensor rhs = make_random_tensor(ai::TensorShape({b, h, k, n}), 302U);
+    const double flops = 2.0 * static_cast<double>(b) * static_cast<double>(h) *
+                         static_cast<double>(m) * static_cast<double>(k) * static_cast<double>(n);
+    const std::string label = "batched_matmul 4D (" + std::to_string(b) + "," +
+                              std::to_string(h) + "," + std::to_string(m) + "," +
+                              std::to_string(k) + ")";
+    const double ms = benchmark_median_ms(10, 40, [&]() {
+        const ai::Tensor out = ai::batched_matmul(lhs, rhs);
+        sink += touch_tensor(out);
+    });
+    print_throughput_row(label, ms, flops);
+    return sink;
+}
+
+double bench_mlp_epoch() {
+    constexpr std::size_t kSamples = 4096;
+    constexpr std::size_t kIn = 784;
+    constexpr std::size_t kHidden1 = 256;
+    constexpr std::size_t kHidden2 = 128;
+    constexpr std::size_t kClasses = 10;
+    constexpr Eigen::Index kBatch = 64;
+
+    const ai::Tensor inputs = make_random_tensor(ai::TensorShape({kSamples, kIn}), 401U);
+    const ai::IntTensor targets =
+        make_random_labels(kSamples, static_cast<std::int32_t>(kClasses), 402U);
+    const ai::TensorDataset dataset(inputs, targets);
+    ai::DataLoader loader(dataset, kBatch, true, 403U, false);
+
+    ai::Sequential model;
+    model.add<ai::Linear>(static_cast<Eigen::Index>(kIn),
+                          static_cast<Eigen::Index>(kHidden1),
+                          ai::InitStrategy::He,
+                          411U,
+                          true);
+    model.add<ai::ReLU>();
+    model.add<ai::Linear>(static_cast<Eigen::Index>(kHidden1),
+                          static_cast<Eigen::Index>(kHidden2),
+                          ai::InitStrategy::He,
+                          412U,
+                          true);
+    model.add<ai::ReLU>();
+    model.add<ai::Linear>(static_cast<Eigen::Index>(kHidden2),
+                          static_cast<Eigen::Index>(kClasses),
+                          ai::InitStrategy::Xavier,
+                          413U,
+                          true);
+
+    ai::AdamW optimizer(model.parameters(), 1e-3f, 0.9f, 0.999f, 1e-8f, 1e-2f);
+    ai::CrossEntropyLoss loss_fn(ai::Reduction::Mean);
+    ai::Batch batch;
+    double sink = 0.0;
+
+    const double epoch_ms = benchmark_median_ms(1, 5, [&]() {
+        loader.reset();
+        double epoch_loss = 0.0;
+        while (loader.has_next()) {
+            loader.next(batch);
+            model.zero_grad();
+            const ai::Tensor logits = model.forward(batch.inputs);
+            epoch_loss += static_cast<double>(loss_fn.forward(logits, batch.targets));
+            static_cast<void>(model.backward(loss_fn.backward()));
+            optimizer.step();
+        }
+        sink += epoch_loss;
+    });
+
+    const double epochs_per_sec = 1000.0 / epoch_ms;
+    std::cout << std::left << std::setw(38) << "MLP epoch (N=4096, B=64, AdamW)" << std::right
+              << std::setw(10) << std::fixed << std::setprecision(4) << epoch_ms << " ms | "
+              << std::setw(8) << std::fixed << std::setprecision(2) << epochs_per_sec
+              << " epochs/s\n";
+    return sink;
+}
+
+}  // namespace
+
+int main() {
+    std::cout << "=== ai_bench ===\n";
+#if AI_BENCH_NATIVE_ARCH
+    std::cout << "native_arch: ON\n";
+#else
+    std::cout << "native_arch: OFF\n";
+#endif
+#ifdef _OPENMP
+    std::cout << "openmp: ON (max_threads=" << omp_get_max_threads() << ")\n";
+#else
+    std::cout << "openmp: OFF\n";
+#endif
+    std::cout << "timer: std::chrono::steady_clock (median)\n\n";
+
+    double checksum = 0.0;
+    checksum += bench_linear(64, 784, 256);
+    checksum += bench_linear(64, 1024, 1024);
+    checksum += bench_batched_matmul_3d(16, 64, 128, 64);
+    checksum += bench_batched_matmul_4d(8, 8, 64, 64, 64);
+    checksum += bench_mlp_epoch();
+
+    std::cout << "\nchecksum (anti-DCE): " << std::fixed << std::setprecision(6) << checksum << '\n';
+    return 0;
+}
