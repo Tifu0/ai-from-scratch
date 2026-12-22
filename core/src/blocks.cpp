@@ -14,7 +14,9 @@ namespace {
 
 std::array<std::uint32_t, 3> derive_child_seeds(std::uint32_t seed) {
     std::mt19937 rng(seed);
-    return {rng(), rng(), rng()};
+    return {static_cast<std::uint32_t>(rng()),
+            static_cast<std::uint32_t>(rng()),
+            static_cast<std::uint32_t>(rng())};
 }
 
 template <typename Ptr>
