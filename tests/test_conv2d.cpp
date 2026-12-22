@@ -165,8 +165,9 @@ void test_1x1_fast_path_matches_im2col_detail() {
                 ai::Tensor(ai::TensorShape({6}), {0.2f, -0.3f, 0.1f, 0.4f, -0.5f, 0.25f});
         }
 
-        const ai::Tensor x = make_patterned_tensor(ai::TensorShape({3, 4, 5, 6}), 0.1f, -0.05f);
-        const ai::Tensor dy = make_patterned_tensor(ai::TensorShape({3, 6, 5, 6}), 0.08f, 0.03f);
+        // Batch size 16 exercises multi-threaded OpenMP accumulation and reduction paths.
+        const ai::Tensor x = make_patterned_tensor(ai::TensorShape({16, 4, 5, 6}), 0.1f, -0.05f);
+        const ai::Tensor dy = make_patterned_tensor(ai::TensorShape({16, 6, 5, 6}), 0.08f, 0.03f);
 
         conv.zero_grad();
         const ai::Tensor y_fast = conv.forward(x);
@@ -174,15 +175,44 @@ void test_1x1_fast_path_matches_im2col_detail() {
         const ai::Tensor dw_fast = conv.weight().grad.clone();
         const ai::Tensor db_fast = use_bias ? conv.bias().grad.clone() : ai::Tensor{};
 
+        // Repeat backward with persistent grad workspace and verify exact deterministic accumulation.
+        const ai::Tensor dx_fast_2 = conv.backward(dy);
+        AI_CHECK_MSG(ai::test::tensors_approx_equal(dx_fast_2, dx_fast, 0.0f, 0.0f),
+                     "repeated 1x1 backward dX must be bitwise deterministic");
+        ai::Tensor dw_expected = dw_fast.clone();
+        for (std::size_t i = 0; i < dw_expected.numel(); ++i) {
+            dw_expected.data()[i] *= 2.0f;
+        }
+        AI_CHECK_MSG(ai::test::tensors_approx_equal(conv.weight().grad, dw_expected, 1e-5f, 1e-5f),
+                     "repeated 1x1 backward must accumulate dW using persistent workspace");
+        if (use_bias) {
+            ai::Tensor db_expected = db_fast.clone();
+            for (std::size_t i = 0; i < db_expected.numel(); ++i) {
+                db_expected.data()[i] *= 2.0f;
+            }
+            AI_CHECK_MSG(
+                ai::test::tensors_approx_equal(conv.bias().grad, db_expected, 1e-5f, 1e-5f),
+                "repeated 1x1 backward must accumulate db using persistent workspace");
+        }
+
         ai::Tensor workspace;
+        ai::detail::Conv2DBackwardWorkspace grad_ws;
         const ai::Tensor* b_ptr = use_bias ? &conv.bias().data : nullptr;
         const ai::Tensor y_im2col = ai::detail::conv2d_forward_im2col(
             x, conv.weight().data, b_ptr, {1, 1}, {0, 0}, {1, 1}, workspace);
         ai::Tensor dw_im2col(conv.weight().shape(), 0.0f);
         ai::Tensor db_im2col = use_bias ? ai::Tensor(conv.bias().shape(), 0.0f) : ai::Tensor{};
         ai::Tensor* db_ptr = use_bias ? &db_im2col : nullptr;
-        const ai::Tensor dx_im2col = ai::detail::conv2d_backward_im2col(
-            dy, x, conv.weight().data, dw_im2col, db_ptr, {1, 1}, {0, 0}, {1, 1}, workspace);
+        const ai::Tensor dx_im2col = ai::detail::conv2d_backward_im2col(dy,
+                                                                        x,
+                                                                        conv.weight().data,
+                                                                        dw_im2col,
+                                                                        db_ptr,
+                                                                        {1, 1},
+                                                                        {0, 0},
+                                                                        {1, 1},
+                                                                        workspace,
+                                                                        &grad_ws);
 
         AI_CHECK_MSG(ai::test::tensors_approx_equal(y_fast, y_im2col, 1e-5f, 1e-5f),
                      "1x1 fast-path forward must match im2col");
@@ -194,6 +224,33 @@ void test_1x1_fast_path_matches_im2col_detail() {
             AI_CHECK_MSG(ai::test::tensors_approx_equal(db_fast, db_im2col, 1e-5f, 1e-5f),
                          "1x1 fast-path backward db must match im2col");
         }
+
+        // Verify persistent workspace handles a smaller batch size without losing exactness.
+        const ai::Tensor x_small =
+            make_patterned_tensor(ai::TensorShape({3, 4, 5, 6}), 0.1f, -0.05f);
+        const ai::Tensor dy_small =
+            make_patterned_tensor(ai::TensorShape({3, 6, 5, 6}), 0.08f, 0.03f);
+        conv.zero_grad();
+        static_cast<void>(conv.forward(x_small));
+        const ai::Tensor dx_small_fast = conv.backward(dy_small);
+        dw_im2col.fill(0.0f);
+        if (use_bias) {
+            db_im2col.fill(0.0f);
+        }
+        const ai::Tensor dx_small_im2col = ai::detail::conv2d_backward_im2col(dy_small,
+                                                                              x_small,
+                                                                              conv.weight().data,
+                                                                              dw_im2col,
+                                                                              db_ptr,
+                                                                              {1, 1},
+                                                                              {0, 0},
+                                                                              {1, 1},
+                                                                              workspace,
+                                                                              &grad_ws);
+        AI_CHECK_MSG(ai::test::tensors_approx_equal(dx_small_fast, dx_small_im2col, 1e-5f, 1e-5f),
+                     "1x1 backward after shrinking batch must match im2col");
+        AI_CHECK_MSG(ai::test::tensors_approx_equal(conv.weight().grad, dw_im2col, 1e-5f, 1e-5f),
+                     "1x1 dW after shrinking batch must match im2col");
     }
 }
 

@@ -33,6 +33,19 @@ struct Conv2DOptions {
 namespace detail {
 
 /**
+ * @brief Reusable 64-byte-aligned scratch storage for Conv2D backward gradient accumulation.
+ *
+ * Per-thread slices are padded to kTensorAlignment-byte boundaries when executing across
+ * multiple OpenMP threads to prevent false sharing while enabling monotonic buffer reuse.
+ */
+struct Conv2DBackwardWorkspace {
+    /// Contiguous float scratch tensor storing per-thread dW slices.
+    Tensor dw_scratch;
+    /// Contiguous 64-byte-aligned double buffer storing per-thread db slices.
+    std::vector<double, AlignedAllocator<double, kTensorAlignment>> db_scratch;
+};
+
+/**
  * @brief Computes NCHW 2D convolution forward pass using a per-thread reusable im2col workspace.
  *
  * Materializes non-contiguous read-only inputs internally. Sizes or reuses @p workspace to
@@ -74,6 +87,8 @@ namespace detail {
  * @param padding Non-negative vertical and horizontal zero-padding.
  * @param dilation Positive vertical and horizontal kernel dilation.
  * @param workspace Caller-owned scratch tensor resized or reused in place for im2col/col2im.
+ * @param grad_workspace Optional reusable backward scratch storage for per-thread dW/db slices;
+ *        when nullptr, transient local storage is used.
  * @return Contiguous Row-Major input gradient tensor of shape (B, C_in, H_in, W_in).
  * @throws std::invalid_argument If tensors are empty or have invalid ranks/shapes, gradient
  *         accumulators are non-contiguous, hyperparameters are out of range, or arithmetic
@@ -87,7 +102,8 @@ namespace detail {
                                             Size2D stride,
                                             Size2D padding,
                                             Size2D dilation,
-                                            Tensor& workspace);
+                                            Tensor& workspace,
+                                            Conv2DBackwardWorkspace* grad_workspace = nullptr);
 
 }  // namespace detail
 
@@ -236,6 +252,7 @@ private:
     Parameter bias_;
     Tensor cached_input_;
     Tensor col_workspace_;
+    detail::Conv2DBackwardWorkspace grad_workspace_;
 };
 
 }  // namespace ai

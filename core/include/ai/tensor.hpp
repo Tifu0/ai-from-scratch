@@ -15,6 +15,8 @@
 #include <memory>
 #include <new>
 #include <span>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace ai {
@@ -89,6 +91,28 @@ struct AlignedAllocator {
         constexpr std::size_t kEffectiveAlignment =
             (Alignment >= alignof(T)) ? Alignment : alignof(T);
         ::operator delete(ptr, std::align_val_t{kEffectiveAlignment});
+    }
+
+    /**
+     * @brief Default-initializes an element without zero-filling trivially default-constructible types.
+     * @tparam U Target element type.
+     * @param ptr Non-null destination address.
+     */
+    template <typename U>
+    void construct(U* ptr) noexcept(std::is_nothrow_default_constructible_v<U>) {
+        ::new (static_cast<void*>(ptr)) U;
+    }
+
+    /**
+     * @brief Constructs an element in place by forwarding arguments to its constructor.
+     * @tparam U Target element type.
+     * @tparam Args Constructor argument types.
+     * @param ptr Non-null destination address.
+     * @param args Arguments forwarded to U's constructor.
+     */
+    template <typename U, typename... Args>
+    void construct(U* ptr, Args&&... args) {
+        ::new (static_cast<void*>(ptr)) U(std::forward<Args>(args)...);
     }
 };
 
@@ -253,6 +277,18 @@ public:
      * @throws std::invalid_argument If data.size() != shape.numel().
      */
     BasicTensor(const TensorShape& shape, std::vector<Scalar> data);
+
+    /**
+     * @brief Allocates a contiguous 64-byte-aligned Row-Major tensor without zero-initializing elements.
+     *
+     * Intended strictly for write-only destinations where the entire buffer is guaranteed to be
+     * overwritten before any element is read. Elements contain indeterminate values until written.
+     * Returns an empty tensor with data() == nullptr when shape.empty() is true.
+     *
+     * @param shape Logical tensor shape (may be empty).
+     * @return Contiguous Row-Major tensor with uninitialized storage.
+     */
+    [[nodiscard]] static BasicTensor uninitialized(const TensorShape& shape);
 
     /**
      * @brief Returns the logical tensor shape descriptor.

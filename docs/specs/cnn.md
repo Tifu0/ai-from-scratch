@@ -46,8 +46,9 @@ Namespace: `ai`
   - Const inspection getters (`const noexcept`): `in_channels()`, `out_channels()`, `kernel_size()`, `stride()`, `padding()`, `dilation()`, `has_bias()`, `is_1x1_fast_path()`, `weight()`, `bias()`.
   - `is_1x1_fast_path()` returns `true` if and only if `kernel_size == {1, 1}`, `stride == {1, 1}`, `padding == {0, 0}`, and `dilation == {1, 1}`.
   - Internal `ai::detail` seam (documented for Doxygen, excluded from `Conv2D`'s public methods):
+    - `struct Conv2DBackwardWorkspace`: owns reusable contiguous 64-byte-aligned scratch buffers for per-thread `dW` (`Tensor dw_scratch`) and `db` (`std::vector<double, AlignedAllocator<double, kTensorAlignment>> db_scratch`) gradient accumulation, resized monotonically only when capacity grows and zero-filled before each accumulation pass.
     - `ai::detail::conv2d_forward_im2col(input, weight, bias_ptr, stride, padding, dilation, workspace) -> Tensor`
-    - `ai::detail::conv2d_backward_im2col(grad_output, input, weight, weight_grad, bias_grad_ptr, stride, padding, dilation, workspace) -> Tensor`
+    - `ai::detail::conv2d_backward_im2col(grad_output, input, weight, weight_grad, bias_grad_ptr, stride, padding, dilation, workspace, grad_workspace = nullptr) -> Tensor`
     - Shared directly by `Conv2D`'s general path, unit parity tests, and `ai_bench` so `1x1` fast-path vs `im2col` verification never relies on dilation workarounds.
 
 ### 2.3 Pooling & Flatten (`core/include/ai/pooling.hpp`)
@@ -118,7 +119,9 @@ Namespace: `ai`
   - Output `Y`: `(B, C_out, H_out, W_out)`.
   - `weight_`: `(C_out, C_in, K_h, K_w)`; `bias_`: `(C_out)` when enabled, else empty.
   - Workspace (`im2col` / `col2im`): strictly `O(num_threads * K * S)` floats where `K = C_in * K_h * K_w` and `S = H_out * W_out`, backed by 64-byte-aligned `Tensor` storage resized in place and reused across calls. Full `(B * S, K)` batch expansion is strictly prohibited.
-  - Under `NoGradGuard`, `cached_input_` is never populated (remains empty) and `im2col` workspace is kept transient (not retained permanently if not previously allocated for training).
+  - Backward gradient workspace: `Conv2D` persists a `detail::Conv2DBackwardWorkspace` holding contiguous 64-byte-aligned per-thread `dW` and `db` slices (padded to 64-byte cache-line stride when `num_threads > 1` to avoid false sharing), eliminating per-call heap allocations in `backward()` while preserving deterministic thread-index reduction order.
+  - Write-only outputs: `output` in both `1x1` and `im2col` forward passes and `grad_input` in `1x1` backward are allocated with `Tensor::uninitialized` because Eigen's `.noalias() =` overwrites the full buffer before reading. `grad_input` in `im2col` backward remains zero-initialized because `col2im_sample` accumulates via `+=`.
+  - Under `NoGradGuard`, `cached_input_` is never populated (remains empty), `grad_workspace_` is untouched, and `im2col` workspace is kept transient (not retained permanently if not previously allocated for training).
 - **Pooling shapes:**
   - Input `X`: `(B, C, H, W)`; Output `Y`: `(B, C, H_out, W_out)`.
   - `MaxPool2D::argmax_indices_`: `IntTensor` of shape `(B, C, H_out, W_out)` storing compact `std::int32_t` plane offsets in `[0, H * W - 1]`.
@@ -133,8 +136,8 @@ Namespace: `ai`
   - Effective kernel: $K_{h,\text{eff}} = d_h (K_h - 1) + 1$, $K_{w,\text{eff}} = d_w (K_w - 1) + 1$.
   - Output extents: $H_{\text{out}} = \lfloor (H + 2 p_h - K_{h,\text{eff}}) / s_h \rfloor + 1$, $W_{\text{out}} = \lfloor (W + 2 p_w - K_{w,\text{eff}}) / s_w \rfloor + 1$.
 - **Conv2D forward (per sample `b`):**
-  - `1x1` fast-path: $Y_b = W_{\text{mat}} X_b$ (with $W_{\text{mat}} \in \mathbb{R}^{C_{\text{out}} \times C_{\text{in}}}$, $X_b \in \mathbb{R}^{C_{\text{in}} \times (H W)}$), then add bias column vector $b$ per row if enabled.
-  - General path: build $C_b = \text{im2col}(X_b) \in \mathbb{R}^{K \times S}$ (zero-filled for out-of-bounds padded positions), compute $Y_b = W_{\text{mat}} C_b$ via `.noalias()`, then add bias per row if enabled.
+  - `1x1` fast-path: $Y_b = W_{\text{mat}} X_b$ (with $W_{\text{mat}} \in \mathbb{R}^{C_{\text{out}} \times C_{\text{in}}}$, $X_b \in \mathbb{R}^{C_{\text{in}} \times (H W)}$), then vectorized column-wise bias addition `out_mat.colwise() += b_vec` if enabled.
+  - General path: build $C_b = \text{im2col}(X_b) \in \mathbb{R}^{K \times S}$ (zero-filled for out-of-bounds padded positions), compute $Y_b = W_{\text{mat}} C_b$ via `.noalias()`, then vectorized column-wise bias addition `out_mat.colwise() += b_vec` if enabled.
 - **Conv2D backward (per sample `b`):**
   - Bias gradient (if enabled): accumulate $\sum_{b, h, w} dY_{b, c, h, w}$ in `double` across the batch before adding once to `bias_.grad[c]`.
   - Weight gradient: accumulate $\sum_b dY_b C_b^T$ (or $\sum_b dY_b X_b^T$ on `1x1` fast-path) without data races under OpenMP using thread-local accumulators reduced deterministically in thread-index order after the parallel loop.
