@@ -1,9 +1,11 @@
 #include "ai/activations.hpp"
+#include "ai/conv2d.hpp"
 #include "ai/data.hpp"
 #include "ai/linear.hpp"
 #include "ai/losses.hpp"
 #include "ai/optimizers.hpp"
 #include "ai/sequential.hpp"
+#include "ai/spatial.hpp"
 #include "ai/tensor.hpp"
 
 #include <algorithm>
@@ -219,6 +221,127 @@ double bench_mlp_epoch() {
     return sink;
 }
 
+double bench_conv2d() {
+    double sink = 0.0;
+    constexpr std::size_t kBatch = 32;
+    constexpr std::size_t kH = 16;
+    constexpr std::size_t kW = 16;
+
+    // 3x3 padded convolution (im2col path).
+    {
+        constexpr std::size_t kCin = 32;
+        constexpr std::size_t kCout = 64;
+        ai::Conv2D conv(static_cast<Eigen::Index>(kCin),
+                        static_cast<Eigen::Index>(kCout),
+                        ai::Size2D(3),
+                        ai::InitStrategy::He,
+                        501U,
+                        ai::Conv2DOptions{.padding = ai::Size2D(1), .use_bias = true});
+        const ai::Tensor x = make_random_tensor(ai::TensorShape({kBatch, kCin, kH, kW}), 502U);
+        const ai::Tensor dy = make_random_tensor(ai::TensorShape({kBatch, kCout, kH, kW}), 503U);
+        static_cast<void>(conv.forward(x));
+
+        const double macs = static_cast<double>(kBatch) * static_cast<double>(kCout) *
+                            static_cast<double>(kH) * static_cast<double>(kW) *
+                            static_cast<double>(kCin) * 9.0;
+        const double bias_ops = static_cast<double>(kBatch) * static_cast<double>(kCout) *
+                                static_cast<double>(kH) * static_cast<double>(kW);
+
+        const double fwd_ms = benchmark_median_ms(5, 20, [&]() {
+            const ai::Tensor y = conv.forward(x);
+            sink += touch_tensor(y);
+        });
+        print_throughput_row("Conv2D 3x3 im2col fwd (32,32->64,16)", fwd_ms, 2.0 * macs + bias_ops);
+
+        const double bwd_ms = benchmark_median_ms(5, 20, [&]() {
+            conv.zero_grad();
+            const ai::Tensor dx = conv.backward(dy);
+            sink += touch_tensor(dx);
+        });
+        print_throughput_row("Conv2D 3x3 im2col bwd (32,32->64,16)", bwd_ms, 4.0 * macs + bias_ops);
+    }
+
+    // 1x1 direct-GEMM fast-path vs explicit ai::detail::conv2d_*_im2col (identical FLOPs).
+    {
+        constexpr std::size_t kCin = 64;
+        constexpr std::size_t kCout = 128;
+        ai::Conv2D conv_fast(static_cast<Eigen::Index>(kCin),
+                             static_cast<Eigen::Index>(kCout),
+                             ai::Size2D(1),
+                             ai::InitStrategy::He,
+                             601U,
+                             ai::Conv2DOptions{.use_bias = true});
+        const ai::Tensor x = make_random_tensor(ai::TensorShape({kBatch, kCin, kH, kW}), 602U);
+        const ai::Tensor dy = make_random_tensor(ai::TensorShape({kBatch, kCout, kH, kW}), 603U);
+        static_cast<void>(conv_fast.forward(x));
+
+        const double macs = static_cast<double>(kBatch) * static_cast<double>(kCout) *
+                            static_cast<double>(kH) * static_cast<double>(kW) *
+                            static_cast<double>(kCin);
+        const double bias_ops = static_cast<double>(kBatch) * static_cast<double>(kCout) *
+                                static_cast<double>(kH) * static_cast<double>(kW);
+
+        // Measure pure forward compute under NoGradGuard to match conv2d_forward_im2col
+        // (which does not copy x into cached_input_).
+        const double fast_fwd_ms = benchmark_median_ms(10, 40, [&]() {
+            ai::NoGradGuard guard;
+            const ai::Tensor y = conv_fast.forward(x);
+            sink += touch_tensor(y);
+        });
+        print_throughput_row(
+            "Conv2D 1x1 fast fwd (32,64->128,16)", fast_fwd_ms, 2.0 * macs + bias_ops);
+
+        const double fast_bwd_ms = benchmark_median_ms(10, 40, [&]() {
+            conv_fast.zero_grad();
+            const ai::Tensor dx = conv_fast.backward(dy);
+            sink += touch_tensor(dx);
+        });
+        print_throughput_row(
+            "Conv2D 1x1 fast bwd (32,64->128,16)", fast_bwd_ms, 4.0 * macs + bias_ops);
+
+        ai::Tensor workspace;
+        ai::Tensor dw(conv_fast.weight().shape(), 0.0f);
+        ai::Tensor db(conv_fast.bias().shape(), 0.0f);
+        const ai::Tensor* b_ptr = &conv_fast.bias().data;
+        ai::Tensor* db_ptr = &db;
+
+        const double im2col_fwd_ms = benchmark_median_ms(10, 40, [&]() {
+            const ai::Tensor y = ai::detail::conv2d_forward_im2col(x,
+                                                                   conv_fast.weight().data,
+                                                                   b_ptr,
+                                                                   ai::Size2D(1),
+                                                                   ai::Size2D(0),
+                                                                   ai::Size2D(1),
+                                                                   workspace);
+            sink += touch_tensor(y);
+        });
+        print_throughput_row(
+            "Conv2D 1x1 im2col fwd (32,64->128,16)", im2col_fwd_ms, 2.0 * macs + bias_ops);
+
+        const double im2col_bwd_ms = benchmark_median_ms(10, 40, [&]() {
+            dw.fill(0.0f);
+            db.fill(0.0f);
+            const ai::Tensor dx = ai::detail::conv2d_backward_im2col(dy,
+                                                                     x,
+                                                                     conv_fast.weight().data,
+                                                                     dw,
+                                                                     db_ptr,
+                                                                     ai::Size2D(1),
+                                                                     ai::Size2D(0),
+                                                                     ai::Size2D(1),
+                                                                     workspace);
+            sink += touch_tensor(dx);
+        });
+        print_throughput_row(
+            "Conv2D 1x1 im2col bwd (32,64->128,16)", im2col_bwd_ms, 4.0 * macs + bias_ops);
+
+        std::cout << "Conv2D 1x1 fast-path speedup: fwd=" << std::fixed << std::setprecision(2)
+                  << (im2col_fwd_ms / fast_fwd_ms) << "x, bwd=" << (im2col_bwd_ms / fast_bwd_ms)
+                  << "x\n";
+    }
+    return sink;
+}
+
 }  // namespace
 
 int main() {
@@ -241,6 +364,7 @@ int main() {
     checksum += bench_batched_matmul_3d(16, 64, 128, 64);
     checksum += bench_batched_matmul_4d(8, 8, 64, 64, 64);
     checksum += bench_mlp_epoch();
+    checksum += bench_conv2d();
 
     std::cout << "\nchecksum (anti-DCE): " << std::fixed << std::setprecision(6) << checksum
               << '\n';
