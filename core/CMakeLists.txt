@@ -1,5 +1,8 @@
 add_library(ai_core STATIC
     src/activations.cpp
+    src/blocks.cpp
+    src/cifar10.cpp
+    src/conv2d.cpp
     src/core.cpp
     src/data.cpp
     src/factories.cpp
@@ -7,8 +10,10 @@ add_library(ai_core STATIC
     src/losses.cpp
     src/metrics.cpp
     src/module.cpp
+    src/normalization.cpp
     src/optimizers.cpp
     src/parameter.cpp
+    src/pooling.cpp
     src/regularization.cpp
     src/schedulers.cpp
     src/sequential.cpp
@@ -16,6 +21,7 @@ add_library(ai_core STATIC
     src/softmax.cpp
     src/tensor.cpp
     src/trainer.cpp
+    src/transforms.cpp
 )
 
 add_library(ai::core ALIAS ai_core)
