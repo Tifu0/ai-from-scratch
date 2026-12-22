@@ -24,17 +24,6 @@ static_assert(!std::is_copy_constructible_v<ai::MaxPool2D>,
 static_assert(!std::is_move_constructible_v<ai::AvgPool2D>,
               "ai::AvgPool2D must not be move-constructible");
 
-double weighted_loss_double(const ai::Tensor& output, const ai::Tensor& weights) {
-    AI_CHECK_MSG(output.shape() == weights.shape(), "weighted_loss_double shapes must match");
-    const ai::Tensor oc = output.contiguous();
-    const ai::Tensor wc = weights.contiguous();
-    double sum = 0.0;
-    for (std::size_t i = 0; i < oc.numel(); ++i) {
-        sum += static_cast<double>(oc.data()[i]) * static_cast<double>(wc.data()[i]);
-    }
-    return sum;
-}
-
 ai::Tensor make_unique_spaced_tensor(const ai::TensorShape& shape) {
     ai::Tensor t(shape);
     float* p = t.data();
@@ -171,7 +160,7 @@ void test_finite_difference_gradients() {
         ai::test::check_finite_diff(
             x,
             analytic_dx,
-            [&]() { return weighted_loss_double(pool.forward(x), up); },
+            [&]() { return ai::test::weighted_loss(pool.forward(x), up); },
             kEps,
             kAbsTol,
             kRelTol,
@@ -188,7 +177,7 @@ void test_finite_difference_gradients() {
         ai::test::check_finite_diff(
             x,
             analytic_dx,
-            [&]() { return weighted_loss_double(pool.forward(x), up); },
+            [&]() { return ai::test::weighted_loss(pool.forward(x), up); },
             kEps,
             kAbsTol,
             kRelTol,
@@ -205,11 +194,28 @@ void test_finite_difference_gradients() {
         ai::test::check_finite_diff(
             x,
             analytic_dx,
-            [&]() { return weighted_loss_double(pool.forward(x), up); },
+            [&]() { return ai::test::weighted_loss(pool.forward(x), up); },
             kEps,
             kAbsTol,
             kRelTol,
             "AdaptiveAvgPool2D finite-diff mismatch");
+    }
+
+    // AdaptiveAvgPool2D upsampling: (2, 2) -> (4, 4).
+    {
+        ai::AdaptiveAvgPool2D pool(4);
+        ai::Tensor x = make_unique_spaced_tensor(ai::TensorShape({2, 2, 2, 2}));
+        const ai::Tensor y = pool.forward(x);
+        const ai::Tensor up = make_unique_spaced_tensor(y.shape());
+        const ai::Tensor analytic_dx = pool.backward(up);
+        ai::test::check_finite_diff(
+            x,
+            analytic_dx,
+            [&]() { return ai::test::weighted_loss(pool.forward(x), up); },
+            kEps,
+            kAbsTol,
+            kRelTol,
+            "AdaptiveAvgPool2D upsampling finite-diff mismatch");
     }
 }
 
@@ -248,6 +254,29 @@ void test_no_grad_and_errors() {
             static_cast<void>(max_pool.backward(ai::Tensor(ai::TensorShape({1, 1, 2, 2}), 1.0f)));
         },
         "MaxPool2D backward after NoGradGuard-only forward must throw");
+
+    ai::AvgPool2D avg_pool(2);
+    {
+        ai::NoGradGuard guard;
+        static_cast<void>(avg_pool.forward(ai::Tensor(ai::TensorShape({1, 1, 4, 4}), 1.0f)));
+    }
+    ai::test::expect_throws<std::logic_error>(
+        [&]() {
+            static_cast<void>(avg_pool.backward(ai::Tensor(ai::TensorShape({1, 1, 2, 2}), 1.0f)));
+        },
+        "AvgPool2D backward after NoGradGuard-only forward must throw");
+
+    ai::AdaptiveAvgPool2D adaptive_pool(2);
+    {
+        ai::NoGradGuard guard;
+        static_cast<void>(adaptive_pool.forward(ai::Tensor(ai::TensorShape({1, 1, 4, 4}), 1.0f)));
+    }
+    ai::test::expect_throws<std::logic_error>(
+        [&]() {
+            static_cast<void>(
+                adaptive_pool.backward(ai::Tensor(ai::TensorShape({1, 1, 2, 2}), 1.0f)));
+        },
+        "AdaptiveAvgPool2D backward after NoGradGuard-only forward must throw");
 
     ai::Flatten flatten;
     ai::test::expect_throws<std::invalid_argument>(

@@ -6,10 +6,10 @@
 #include "ai/schedulers.hpp"
 #include "ai/sequential.hpp"
 #include "grad_check.hpp"
+#include "test_io_helpers.hpp"
 #include "test_utils.hpp"
 
 #include <bit>
-#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -35,25 +35,6 @@ constexpr std::uint32_t kSecBuffers = 1U << 1U;
 constexpr std::uint32_t kSecOptimizer = 1U << 2U;
 constexpr std::uint32_t kSecScheduler = 1U << 3U;
 constexpr std::uint32_t kSecMetadata = 1U << 4U;
-
-struct TempDirGuard {
-    fs::path path;
-
-    explicit TempDirGuard(const std::string& tag) {
-        const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
-        path = fs::temp_directory_path() /
-               ("ai_from_scratch_ckpt_" + tag + "_" + std::to_string(tick));
-        fs::create_directories(path);
-    }
-
-    ~TempDirGuard() {
-        std::error_code ec;
-        fs::remove_all(path, ec);
-    }
-
-    TempDirGuard(const TempDirGuard&) = delete;
-    TempDirGuard& operator=(const TempDirGuard&) = delete;
-};
 
 [[nodiscard]] bool float_bitwise_equal(float a, float b) noexcept {
     return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
@@ -1031,10 +1012,10 @@ void test_partial_load_mismatches_and_edge_cases(const fs::path& dir) {
 }  // namespace
 
 int main() {
-    TempDirGuard temp("suite");
-    test_bitwise_round_trip_optimizers_and_schedulers(temp.path);
-    test_truncation_bitflips_and_trailing_garbage(temp.path);
-    test_partial_load_mismatches_and_edge_cases(temp.path);
+    ai::test::TempDirGuard temp("ckpt_suite");
+    test_bitwise_round_trip_optimizers_and_schedulers(temp.path());
+    test_truncation_bitflips_and_trailing_garbage(temp.path());
+    test_partial_load_mismatches_and_edge_cases(temp.path());
 
     std::cout << "Serialization tests passed.\n";
     return 0;

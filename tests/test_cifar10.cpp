@@ -1,6 +1,7 @@
 #include "ai/cifar10.hpp"
 #include "ai/data.hpp"
 #include "grad_check.hpp"
+#include "test_io_helpers.hpp"
 #include "test_utils.hpp"
 
 #include <array>
@@ -14,19 +15,6 @@
 #include <vector>
 
 namespace {
-
-struct TempDir {
-    std::filesystem::path path;
-    TempDir() {
-        path = std::filesystem::temp_directory_path() / "ai_from_scratch_cifar10_test";
-        std::filesystem::remove_all(path);
-        std::filesystem::create_directories(path);
-    }
-    ~TempDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(path, ec);
-    }
-};
 
 void write_binary(const std::filesystem::path& file_path, const std::vector<std::uint8_t>& bytes) {
     std::ofstream ofs(file_path, std::ios::binary | std::ios::trunc);
@@ -52,8 +40,8 @@ std::vector<std::uint8_t> make_synthetic_records(std::size_t count, std::uint8_t
 }
 
 void test_load_batch_planar_layout_and_scaling() {
-    TempDir tmp;
-    const auto batch_path = tmp.path / "data_batch_1.bin";
+    ai::test::TempDirGuard tmp("cifar10");
+    const auto batch_path = tmp.path() / "data_batch_1.bin";
     const auto raw = make_synthetic_records(3, 2);
     write_binary(batch_path, raw);
 
@@ -88,18 +76,18 @@ void test_load_batch_planar_layout_and_scaling() {
 }
 
 void test_load_train_test_and_dataloader_integration() {
-    TempDir tmp;
+    ai::test::TempDirGuard tmp("cifar10");
     for (int i = 1; i <= 5; ++i) {
-        write_binary(tmp.path / ("data_batch_" + std::to_string(i) + ".bin"),
+        write_binary(tmp.path() / ("data_batch_" + std::to_string(i) + ".bin"),
                      make_synthetic_records(2, static_cast<std::uint8_t>(i)));
     }
-    write_binary(tmp.path / "test_batch.bin", make_synthetic_records(4, 0));
+    write_binary(tmp.path() / "test_batch.bin", make_synthetic_records(4, 0));
 
-    const ai::TensorDataset train_ds = ai::CIFAR10Loader::load_train(tmp.path, true);
+    const ai::TensorDataset train_ds = ai::CIFAR10Loader::load_train(tmp.path(), true);
     AI_CHECK_MSG(train_ds.size() == 10, "load_train must concatenate 5 batches");
-    const ai::TensorDataset train_cap = ai::CIFAR10Loader::load_train(tmp.path, true, 5);
+    const ai::TensorDataset train_cap = ai::CIFAR10Loader::load_train(tmp.path(), true, 5);
     AI_CHECK_MSG(train_cap.size() == 5, "load_train max_samples cap mismatch");
-    const ai::TensorDataset test_ds = ai::CIFAR10Loader::load_test(tmp.path, true);
+    const ai::TensorDataset test_ds = ai::CIFAR10Loader::load_test(tmp.path(), true);
     AI_CHECK_MSG(test_ds.size() == 4, "load_test size mismatch");
 
     ai::DataLoader loader(train_ds, 4, true, 123U, false);
@@ -111,26 +99,26 @@ void test_load_train_test_and_dataloader_integration() {
 }
 
 void test_corruption_and_error_handling() {
-    TempDir tmp;
-    const auto truncated = tmp.path / "truncated.bin";
+    ai::test::TempDirGuard tmp("cifar10");
+    const auto truncated = tmp.path() / "truncated.bin";
     write_binary(truncated, std::vector<std::uint8_t>(3072, 0));
     ai::test::expect_throws<std::runtime_error>(
         [&]() { static_cast<void>(ai::CIFAR10Loader::load_batch(truncated)); },
         "truncated CIFAR-10 file must throw std::runtime_error");
 
-    const auto trailing = tmp.path / "trailing.bin";
+    const auto trailing = tmp.path() / "trailing.bin";
     write_binary(trailing, std::vector<std::uint8_t>(3074, 0));
     ai::test::expect_throws<std::runtime_error>(
         [&]() { static_cast<void>(ai::CIFAR10Loader::load_batch(trailing)); },
         "trailing byte CIFAR-10 file must throw std::runtime_error");
 
-    const auto empty = tmp.path / "empty.bin";
+    const auto empty = tmp.path() / "empty.bin";
     write_binary(empty, {});
     ai::test::expect_throws<std::runtime_error>(
         [&]() { static_cast<void>(ai::CIFAR10Loader::load_batch(empty)); },
         "empty CIFAR-10 file must throw std::runtime_error");
 
-    const auto bad_label = tmp.path / "bad_label.bin";
+    const auto bad_label = tmp.path() / "bad_label.bin";
     auto bad_buf = make_synthetic_records(2, 0);
     bad_buf[3073] = 10;  // Invalid class label even when max_samples = 1.
     write_binary(bad_label, bad_buf);
@@ -142,16 +130,16 @@ void test_corruption_and_error_handling() {
         [&]() { static_cast<void>(ai::CIFAR10Loader::load_batch(bad_label, true, 0)); },
         "max_samples <= 0 must throw std::invalid_argument");
     ai::test::expect_throws<std::runtime_error>(
-        [&]() { static_cast<void>(ai::CIFAR10Loader::load_batch(tmp.path / "missing.bin")); },
+        [&]() { static_cast<void>(ai::CIFAR10Loader::load_batch(tmp.path() / "missing.bin")); },
         "missing file must throw std::runtime_error");
     ai::test::expect_throws<std::runtime_error>(
-        [&]() { static_cast<void>(ai::CIFAR10Loader::load_batch(tmp.path)); },
+        [&]() { static_cast<void>(ai::CIFAR10Loader::load_batch(tmp.path())); },
         "directory path must throw std::runtime_error");
     ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(ai::CIFAR10Loader::load_batches({})); },
         "empty batch_paths must throw std::invalid_argument");
 
-    const auto valid_batch = tmp.path / "valid.bin";
+    const auto valid_batch = tmp.path() / "valid.bin";
     write_binary(valid_batch, make_synthetic_records(2, 1));
     const std::array<std::filesystem::path, 2> mixed_paths{valid_batch, trailing};
     ai::test::expect_throws<std::runtime_error>(

@@ -7,12 +7,12 @@
 #include "ai/parameter.hpp"
 #include "ai/sequential.hpp"
 #include "grad_check.hpp"
+#include "test_io_helpers.hpp"
 #include "test_utils.hpp"
 
 #include <Eigen/Core>
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -128,45 +128,6 @@ void check_all_finite(const ai::Tensor& t, const char* message) {
     }
 }
 
-class TempDirGuard {
-public:
-    TempDirGuard() {
-        static std::uint64_t counter = 0;
-        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        path_ = std::filesystem::temp_directory_path() /
-                ("ai_from_scratch_data_test_" + std::to_string(stamp) + "_" +
-                 std::to_string(++counter));
-        std::filesystem::create_directories(path_);
-    }
-
-    ~TempDirGuard() noexcept {
-        std::error_code ec;
-        std::filesystem::remove_all(path_, ec);
-    }
-
-    TempDirGuard(const TempDirGuard&) = delete;
-    TempDirGuard& operator=(const TempDirGuard&) = delete;
-    TempDirGuard(TempDirGuard&&) = delete;
-    TempDirGuard& operator=(TempDirGuard&&) = delete;
-
-    std::filesystem::path file(const std::string& name) const {
-        return path_ / name;
-    }
-
-private:
-    std::filesystem::path path_;
-};
-
-void write_be_u32(std::ofstream& out, std::uint32_t value) {
-    const unsigned char bytes[4] = {
-        static_cast<unsigned char>((value >> 24) & 0xFFu),
-        static_cast<unsigned char>((value >> 16) & 0xFFu),
-        static_cast<unsigned char>((value >> 8) & 0xFFu),
-        static_cast<unsigned char>(value & 0xFFu),
-    };
-    out.write(reinterpret_cast<const char*>(bytes), 4);
-}
-
 void write_raw_bytes(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) {
     std::ofstream out(path, std::ios::binary);
     AI_CHECK_MSG(out.is_open(), "failed to open temp file for raw byte write");
@@ -178,31 +139,6 @@ void write_raw_bytes(const std::filesystem::path& path, const std::vector<std::u
     AI_CHECK_MSG(out.good(), "failed to flush temp raw byte file");
 }
 
-void write_idx_images_file(const std::filesystem::path& path,
-                           std::uint32_t magic,
-                           std::uint32_t count,
-                           std::uint32_t rows,
-                           std::uint32_t cols,
-                           const std::vector<std::uint8_t>& payload,
-                           const std::vector<std::uint8_t>& trailing = {}) {
-    std::ofstream out(path, std::ios::binary);
-    AI_CHECK_MSG(out.is_open(), "failed to open temp image IDX file for writing");
-    write_be_u32(out, magic);
-    write_be_u32(out, count);
-    write_be_u32(out, rows);
-    write_be_u32(out, cols);
-    if (!payload.empty()) {
-        out.write(reinterpret_cast<const char*>(payload.data()),
-                  static_cast<std::streamsize>(payload.size()));
-    }
-    if (!trailing.empty()) {
-        out.write(reinterpret_cast<const char*>(trailing.data()),
-                  static_cast<std::streamsize>(trailing.size()));
-    }
-    out.flush();
-    AI_CHECK_MSG(out.good(), "failed to flush temp image IDX file");
-}
-
 void write_idx_labels_file(const std::filesystem::path& path,
                            std::uint32_t magic,
                            std::uint32_t count,
@@ -210,8 +146,8 @@ void write_idx_labels_file(const std::filesystem::path& path,
                            const std::vector<std::uint8_t>& trailing = {}) {
     std::ofstream out(path, std::ios::binary);
     AI_CHECK_MSG(out.is_open(), "failed to open temp label IDX file for writing");
-    write_be_u32(out, magic);
-    write_be_u32(out, count);
+    ai::test::write_be_u32(out, magic);
+    ai::test::write_be_u32(out, count);
     if (!payload.empty()) {
         out.write(reinterpret_cast<const char*>(payload.data()),
                   static_cast<std::streamsize>(payload.size()));
@@ -634,7 +570,7 @@ void test_dataloader_shuffling_determinism_and_errors() {
 }
 
 void test_mnist_loader_valid_formats_and_options() {
-    TempDirGuard tmp;
+    ai::test::TempDirGuard tmp("data_valid");
 
     // 1. Standard 28x28 images + normalization true/false
     {
@@ -658,7 +594,7 @@ void test_mnist_loader_valid_formats_and_options() {
         const std::vector<std::uint8_t> lbl_bytes = {3u, 9u, 0u, 7u};
         const auto img_path = tmp.file("train-images-28x28.idx3-ubyte");
         const auto lbl_path = tmp.file("train-labels-28x28.idx1-ubyte");
-        write_idx_images_file(img_path, 0x00000803u, kCount, kRows, kCols, img_bytes);
+        ai::test::write_idx_images_raw(img_path, 0x00000803u, kCount, kRows, kCols, img_bytes);
         write_idx_labels_file(lbl_path, 0x00000801u, kCount, lbl_bytes);
 
         const ai::Tensor norm_imgs = ai::MNISTLoader::load_images(img_path, true);
@@ -723,7 +659,7 @@ void test_mnist_loader_valid_formats_and_options() {
 
         const auto img_path = tmp.file("emnist-4x5.idx3-ubyte");
         const auto lbl_path = tmp.file("emnist-labels.idx1-ubyte");
-        write_idx_images_file(img_path, 0x00000803u, kCount, kRows, kCols, img_bytes);
+        ai::test::write_idx_images_raw(img_path, 0x00000803u, kCount, kRows, kCols, img_bytes);
         write_idx_labels_file(lbl_path, 0x00000801u, kCount, lbl_bytes);
 
         const ai::TensorDataset subset = ai::MNISTLoader::load(img_path, lbl_path, true, 3);
@@ -757,7 +693,7 @@ void test_mnist_loader_valid_formats_and_options() {
 }
 
 void test_mnist_loader_error_handling() {
-    TempDirGuard tmp;
+    ai::test::TempDirGuard tmp("data_err");
 
     ai::test::expect_throws<std::runtime_error>(
         [&]() { static_cast<void>(ai::MNISTLoader::load_images(tmp.file("does_not_exist.idx3-ubyte"))); },
@@ -771,7 +707,8 @@ void test_mnist_loader_error_handling() {
 
     const auto valid_img = tmp.file("valid.idx3-ubyte");
     const auto valid_lbl = tmp.file("valid.idx1-ubyte");
-    write_idx_images_file(valid_img, 0x00000803u, 3, 2, 2, std::vector<std::uint8_t>(12, 1u));
+    ai::test::write_idx_images_raw(
+        valid_img, 0x00000803u, 3, 2, 2, std::vector<std::uint8_t>(12, 1u));
     write_idx_labels_file(valid_lbl, 0x00000801u, 3, {0u, 1u, 2u});
 
     for (Eigen::Index bad_max : {Eigen::Index{0}, Eigen::Index{-5}}) {
@@ -788,7 +725,8 @@ void test_mnist_loader_error_handling() {
 
     const auto bad_img_magic = tmp.file("bad_magic.idx3-ubyte");
     const auto bad_lbl_magic = tmp.file("bad_magic.idx1-ubyte");
-    write_idx_images_file(bad_img_magic, 0x00000801u, 2, 2, 2, std::vector<std::uint8_t>(8, 0u));
+    ai::test::write_idx_images_raw(
+        bad_img_magic, 0x00000801u, 2, 2, 2, std::vector<std::uint8_t>(8, 0u));
     write_idx_labels_file(bad_lbl_magic, 0x00000803u, 2, {0u, 1u});
     ai::test::expect_throws<std::runtime_error>(
         [&]() { static_cast<void>(ai::MNISTLoader::load_images(bad_img_magic)); },
@@ -812,9 +750,9 @@ void test_mnist_loader_error_handling() {
     const auto zero_rows_img = tmp.file("zero_rows.idx3-ubyte");
     const auto zero_cols_img = tmp.file("zero_cols.idx3-ubyte");
     const auto zero_count_lbl = tmp.file("zero_count.idx1-ubyte");
-    write_idx_images_file(zero_count_img, 0x00000803u, 0, 2, 2, {});
-    write_idx_images_file(zero_rows_img, 0x00000803u, 2, 0, 2, {});
-    write_idx_images_file(zero_cols_img, 0x00000803u, 2, 2, 0, {});
+    ai::test::write_idx_images_raw(zero_count_img, 0x00000803u, 0, 2, 2, {});
+    ai::test::write_idx_images_raw(zero_rows_img, 0x00000803u, 2, 0, 2, {});
+    ai::test::write_idx_images_raw(zero_cols_img, 0x00000803u, 2, 2, 0, {});
     write_idx_labels_file(zero_count_lbl, 0x00000801u, 0, {});
     ai::test::expect_throws<std::runtime_error>(
         [&]() { static_cast<void>(ai::MNISTLoader::load_images(zero_count_img)); },
@@ -831,7 +769,8 @@ void test_mnist_loader_error_handling() {
 
     const auto trunc_img_payload = tmp.file("trunc_payload.idx3-ubyte");
     const auto trunc_lbl_payload = tmp.file("trunc_payload.idx1-ubyte");
-    write_idx_images_file(trunc_img_payload, 0x00000803u, 3, 2, 2, std::vector<std::uint8_t>(11, 5u));
+    ai::test::write_idx_images_raw(
+        trunc_img_payload, 0x00000803u, 3, 2, 2, std::vector<std::uint8_t>(11, 5u));
     write_idx_labels_file(trunc_lbl_payload, 0x00000801u, 3, {0u, 1u});
     ai::test::expect_throws<std::runtime_error>(
         [&]() { static_cast<void>(ai::MNISTLoader::load_images(trunc_img_payload, true, 1)); },
@@ -842,7 +781,8 @@ void test_mnist_loader_error_handling() {
 
     const auto extra_img_bytes = tmp.file("extra_bytes.idx3-ubyte");
     const auto extra_lbl_bytes = tmp.file("extra_bytes.idx1-ubyte");
-    write_idx_images_file(extra_img_bytes, 0x00000803u, 3, 2, 2, std::vector<std::uint8_t>(12, 5u), {0xAAu});
+    ai::test::write_idx_images_raw(
+        extra_img_bytes, 0x00000803u, 3, 2, 2, std::vector<std::uint8_t>(12, 5u), {0xAAu});
     write_idx_labels_file(extra_lbl_bytes, 0x00000801u, 3, {0u, 1u, 2u}, {0xBBu});
     ai::test::expect_throws<std::runtime_error>(
         [&]() { static_cast<void>(ai::MNISTLoader::load_images(extra_img_bytes, true, 1)); },
@@ -852,7 +792,8 @@ void test_mnist_loader_error_handling() {
         "load_labels with trailing extra bytes must throw even when max_samples < count");
 
     const auto four_imgs = tmp.file("four.idx3-ubyte");
-    write_idx_images_file(four_imgs, 0x00000803u, 4, 2, 2, std::vector<std::uint8_t>(16, 2u));
+    ai::test::write_idx_images_raw(
+        four_imgs, 0x00000803u, 4, 2, 2, std::vector<std::uint8_t>(16, 2u));
     ai::test::expect_throws<std::runtime_error>(
         [&]() { static_cast<void>(ai::MNISTLoader::load(four_imgs, valid_lbl)); },
         "MNISTLoader::load with N_images != N_labels must throw std::runtime_error");
@@ -861,7 +802,8 @@ void test_mnist_loader_error_handling() {
         "MNISTLoader::load with N_images != N_labels must throw even with smaller max_samples");
 
     const auto overflow_img = tmp.file("overflow_alloc.idx3-ubyte");
-    write_idx_images_file(overflow_img, 0x00000803u, 0x40000000u, 0x00010000u, 0x00010000u, {});
+    ai::test::write_idx_images_raw(
+        overflow_img, 0x00000803u, 0x40000000u, 0x00010000u, 0x00010000u, {});
     bool threw_limit = false;
     try {
         static_cast<void>(ai::MNISTLoader::load_images(overflow_img));

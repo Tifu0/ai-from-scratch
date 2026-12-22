@@ -1,6 +1,8 @@
 #include "cnn_cli.hpp"
 #include "cnn_model.hpp"
 #include "cnn_trainer.hpp"
+#include "grad_check.hpp"
+#include "test_io_helpers.hpp"
 #include "test_utils.hpp"
 
 #include "ai/data.hpp"
@@ -11,7 +13,6 @@
 #include "ai/serialization.hpp"
 #include "ai/tensor.hpp"
 
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -20,7 +21,6 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <system_error>
 #include <vector>
 
 namespace {
@@ -58,44 +58,6 @@ private:
     std::vector<std::string> storage_;
     std::vector<char*> ptrs_;
 };
-
-class TempDirGuard {
-public:
-    TempDirGuard() {
-        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        path_ =
-            std::filesystem::temp_directory_path() / ("ai_cnn_unit_test_" + std::to_string(stamp));
-        std::filesystem::create_directories(path_);
-    }
-
-    ~TempDirGuard() noexcept {
-        std::error_code ec;
-        std::filesystem::remove_all(path_, ec);
-    }
-
-    TempDirGuard(const TempDirGuard&) = delete;
-    TempDirGuard& operator=(const TempDirGuard&) = delete;
-    TempDirGuard(TempDirGuard&&) = delete;
-    TempDirGuard& operator=(TempDirGuard&&) = delete;
-
-    std::filesystem::path file(const std::string& name) const {
-        return path_ / name;
-    }
-
-private:
-    std::filesystem::path path_;
-};
-
-template <typename Fn>
-void expect_invalid_arg(Fn&& fn, const char* msg) {
-    bool caught = false;
-    try {
-        fn();
-    } catch (const std::invalid_argument&) {
-        caught = true;
-    }
-    AI_CHECK_MSG(caught, msg);
-}
 
 bool all_finite(const ai::Tensor& tensor) {
     const ai::Tensor contig = tensor.contiguous();
@@ -385,7 +347,7 @@ void test_cli_defaults_and_parsing() {
     };
     for (const auto& case_args : bad_cases) {
         ArgvBuilder args(case_args);
-        expect_invalid_arg(
+        ai::test::expect_throws<std::invalid_argument>(
             [&] { static_cast<void>(ai::cnn::parse_args(args.argc(), args.argv())); },
             "parse_args must reject invalid CLI input");
     }
@@ -394,8 +356,9 @@ void test_cli_defaults_and_parsing() {
     {
         char prog[] = "ai_cnn";
         char* raw_argv[2] = {prog, nullptr};
-        expect_invalid_arg([&] { static_cast<void>(ai::cnn::parse_args(2, raw_argv)); },
-                           "parse_args must reject null argv entry");
+        ai::test::expect_throws<std::invalid_argument>(
+            [&] { static_cast<void>(ai::cnn::parse_args(2, raw_argv)); },
+            "parse_args must reject null argv entry");
     }
 }
 
@@ -480,30 +443,34 @@ void test_cnn_model_topologies_and_gradients() {
     }
 
     // Invalid configurations.
-    expect_invalid_arg([] { static_cast<void>(ai::cnn::build_cnn(CNNConfig{.in_channels = 0})); },
-                       "build_cnn must reject in_channels <= 0");
-    expect_invalid_arg([] { static_cast<void>(ai::cnn::build_cnn(CNNConfig{.image_h = 0})); },
-                       "build_cnn must reject image_h <= 0");
-    expect_invalid_arg([] { static_cast<void>(ai::cnn::build_cnn(CNNConfig{.image_w = -4})); },
-                       "build_cnn must reject image_w <= 0");
-    expect_invalid_arg([] { static_cast<void>(ai::cnn::build_cnn(CNNConfig{.num_classes = 0})); },
-                       "build_cnn must reject num_classes < 1");
-    expect_invalid_arg(
+    ai::test::expect_throws<std::invalid_argument>(
+        [] { static_cast<void>(ai::cnn::build_cnn(CNNConfig{.in_channels = 0})); },
+        "build_cnn must reject in_channels <= 0");
+    ai::test::expect_throws<std::invalid_argument>(
+        [] { static_cast<void>(ai::cnn::build_cnn(CNNConfig{.image_h = 0})); },
+        "build_cnn must reject image_h <= 0");
+    ai::test::expect_throws<std::invalid_argument>(
+        [] { static_cast<void>(ai::cnn::build_cnn(CNNConfig{.image_w = -4})); },
+        "build_cnn must reject image_w <= 0");
+    ai::test::expect_throws<std::invalid_argument>(
+        [] { static_cast<void>(ai::cnn::build_cnn(CNNConfig{.num_classes = 0})); },
+        "build_cnn must reject num_classes < 1");
+    ai::test::expect_throws<std::invalid_argument>(
         [] { static_cast<void>(ai::cnn::build_cnn(CNNConfig{.arch = static_cast<CNNArch>(99)})); },
         "build_cnn must reject invalid CNNArch");
-    expect_invalid_arg(
+    ai::test::expect_throws<std::invalid_argument>(
         [] {
             static_cast<void>(
                 ai::cnn::build_cnn(CNNConfig{.activation = static_cast<ActivationType>(99)}));
         },
         "build_cnn must reject invalid ActivationType");
-    expect_invalid_arg(
+    ai::test::expect_throws<std::invalid_argument>(
         [] {
             static_cast<void>(ai::cnn::build_cnn(
                 CNNConfig{.arch = CNNArch::LeNet, .image_h = 11, .image_w = 28}));
         },
         "build_cnn LeNet must reject image_h < 12");
-    expect_invalid_arg(
+    ai::test::expect_throws<std::invalid_argument>(
         [] {
             static_cast<void>(ai::cnn::build_cnn(
                 CNNConfig{.arch = CNNArch::ConvNet, .image_h = 3, .image_w = 28}));
@@ -512,7 +479,7 @@ void test_cnn_model_topologies_and_gradients() {
 }
 
 void test_cnn_trainer_scheduler_and_checkpoints() {
-    TempDirGuard tmp;
+    ai::test::TempDirGuard tmp("cnn_unit");
 
     // build_scheduler validation & policies.
     {
@@ -540,10 +507,10 @@ void test_cnn_trainer_scheduler_and_checkpoints() {
         auto* step_short_ptr = dynamic_cast<ai::StepLR*>(step_short.get());
         AI_CHECK(step_short_ptr != nullptr && step_short_ptr->step_size() == 1U);
 
-        expect_invalid_arg(
+        ai::test::expect_throws<std::invalid_argument>(
             [&] { static_cast<void>(ai::cnn::build_scheduler(SchedulerType::Cosine, *opt, 0)); },
             "build_scheduler must reject total_epochs <= 0");
-        expect_invalid_arg(
+        ai::test::expect_throws<std::invalid_argument>(
             [&] {
                 static_cast<void>(
                     ai::cnn::build_scheduler(static_cast<SchedulerType>(99), *opt, 4));
@@ -565,14 +532,14 @@ void test_cnn_trainer_scheduler_and_checkpoints() {
         auto opt = ai::cnn::build_optimizer(
             OptimizerConfig{.type = OptimizerType::AdamW, .lr = 1e-2f}, valid_model->parameters());
 
-        expect_invalid_arg(
+        ai::test::expect_throws<std::invalid_argument>(
             [&] {
                 static_cast<void>(
                     ai::cnn::train_cnn(empty_model, *opt, train_ds, CNNTrainOptions{}));
             },
             "train_cnn must reject empty Sequential");
 
-        expect_invalid_arg(
+        ai::test::expect_throws<std::invalid_argument>(
             [&] {
                 CNNTrainOptions bad;
                 bad.start_epoch = -1;
@@ -580,7 +547,7 @@ void test_cnn_trainer_scheduler_and_checkpoints() {
             },
             "train_cnn must reject negative start_epoch");
 
-        expect_invalid_arg(
+        ai::test::expect_throws<std::invalid_argument>(
             [&] {
                 CNNTrainOptions bad;
                 bad.initial_best_loss = std::numeric_limits<float>::quiet_NaN();
@@ -588,7 +555,7 @@ void test_cnn_trainer_scheduler_and_checkpoints() {
             },
             "train_cnn must reject NaN initial_best_loss");
 
-        expect_invalid_arg(
+        ai::test::expect_throws<std::invalid_argument>(
             [&] {
                 CNNTrainOptions bad;
                 bad.initial_best_loss = -std::numeric_limits<float>::infinity();
@@ -596,7 +563,7 @@ void test_cnn_trainer_scheduler_and_checkpoints() {
             },
             "train_cnn must reject -inf initial_best_loss");
 
-        expect_invalid_arg(
+        ai::test::expect_throws<std::invalid_argument>(
             [&] {
                 CNNTrainOptions bad;
                 bad.save_checkpoint_path = std::filesystem::path{};
@@ -712,7 +679,7 @@ void test_cnn_trainer_scheduler_and_checkpoints() {
         opts.train.seed = 1U;
         opts.save_checkpoint_path = ckpt_path;
 
-        expect_invalid_arg(
+        ai::test::expect_throws<std::invalid_argument>(
             [&] { static_cast<void>(ai::cnn::train_cnn(nan_model, *opt, train_ds, opts)); },
             "NaN logits must be rejected before checkpointing");
         AI_CHECK_MSG(read_binary_file(ckpt_path) == before_bytes,
