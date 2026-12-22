@@ -5,7 +5,7 @@ Progressive implementation of neural network architectures from scratch in **C++
 ## Roadmap
 
 1. **MLP** (`models/01_mlp/`) — **Completed** (`ai_mlp_lib`, `ai_mlp`)
-2. **CNN** (`models/02_cnn/`) — Planned
+2. **CNN** (`models/02_cnn/`) — **Completed** (`ai_cnn_lib`, `ai_cnn`)
 3. **RNN + Attention** (`models/03_rnn_attention/`) — Planned
 4. **Transformer** (`models/04_transformer/`) — Planned
 5. **Mini-LLM** (`models/05_mini_llm/`) — Planned
@@ -44,14 +44,14 @@ ai-from-scratch/
 ├── models/                 # Stage executables and libraries
 │   ├── CMakeLists.txt
 │   ├── 01_mlp/             # Stage 1 configurable MLP library and CLI (ai_mlp_lib, ai_mlp)
-│   ├── 02_cnn/
+│   ├── 02_cnn/             # Stage 2 configurable CNN library and CLI (ai_cnn_lib, ai_cnn)
 │   ├── 03_rnn_attention/
 │   ├── 04_transformer/
 │   └── 05_mini_llm/
 ├── tests/                  # CTest unit, finite-difference gradient, and E2E suites
 │   ├── CMakeLists.txt
 │   ├── test_utils.hpp      # Shared minimal test assertion macros (AI_CHECK / AI_CHECK_MSG)
-│   └── test_*.cpp          # 15 test suites (13 core + 2 Stage 1 MLP)
+│   └── test_*.cpp          # 26 test suites (22 core + 2 Stage 1 MLP + 2 Stage 2 CNN)
 └── data/                   # Local datasets (gitignored except data/.gitkeep)
 ```
 
@@ -195,13 +195,74 @@ Measured locally (`Release` with `-DAI_ENABLE_NATIVE_ARCH=ON`, `hidden=256,128`,
 | **MNIST** (`60k / 10k`) | `relu` | `0.0661` | `97.97%` | `0.0678` | **`97.89%`** (`9789/10000`) | `1.09–1.81 s` |
 | **Fashion-MNIST** (`60k / 10k`) | `gelu` | `0.3091` | `88.38%` | `0.3389` | **`87.50%`** (`8750/10000`) | `1.16–1.75 s` |
 
+## Stage 2 CNN User Guide (`ai_cnn`)
+
+### 1. Architectures & Datasets
+`ai_cnn` builds three NCHW architectures (`lenet`, `convnet`, `mini_resnet`) directly over `ai_core` spatial layers (`Conv2D`, `AvgPool2D`, `MaxPool2D`, `AdaptiveAvgPool2D`, `BatchNorm2D`, `ResidualBlock`, `Flatten`, `Linear`) without coupling model construction to dataset loaders:
+- **`mnist` / `fashion_mnist`:** Loads raw big-endian IDX binary files from `--data-dir` (default: `data/mnist` or `data/fashion_mnist`), reshapes `(N, rows * cols)` zero-copy to `(N, 1, rows, cols)`, and infers `num_classes` from training labels with upfront validation.
+- **`cifar10`:** Loads binary batch files (`data_batch_1..5.bin`, `test_batch.bin`) from `--data-dir` (default: `data/cifar10`) via `ai::CIFAR10Loader` as `(N, 3, 32, 32)` with 10 classes.
+- **`--augment`:** Wraps only the training split in `ai::ImageDataset` (`RandomCrop`; adds `RandomHorizontalFlip(0.5)` on `fashion_mnist` and `cifar10`, omitted on `mnist` to preserve digit orientation).
+
+### 2. Running Examples
+
+```bash
+# 1. Train LeNet on MNIST with step LR decay and save best AICP checkpoint
+./build/models/02_cnn/ai_cnn --dataset mnist --arch lenet --scheduler step --epochs 3 --save-checkpoint mnist_lenet.aicp
+
+# 2. Resume training for 2 additional epochs from saved checkpoint (matching config flags)
+./build/models/02_cnn/ai_cnn --dataset mnist --arch lenet --scheduler step --epochs 2 --resume mnist_lenet.aicp --save-checkpoint mnist_lenet.aicp
+
+# 3. Train ConvNet on Fashion-MNIST with training-only augmentation
+./build/models/02_cnn/ai_cnn --dataset fashion_mnist --arch convnet --augment --lr 0.003 --scheduler cosine --epochs 3
+
+# 4. Train Mini-ResNet on CIFAR-10 with AdamW weight decay and augmentation
+./build/models/02_cnn/ai_cnn --dataset cifar10 --data-dir data/cifar10 --arch mini_resnet --augment --weight-decay 0.01 --scheduler cosine --epochs 10
+
+# 5. Show complete CLI help
+./build/models/02_cnn/ai_cnn --help
+```
+
+*(On Windows PowerShell/CMD, invoke `.\build\models\02_cnn\ai_cnn.exe`.)*
+
+### 3. CLI Options Reference
+
+| Category | Flag | Default | Description |
+| :--- | :--- | :--- | :--- |
+| **Dataset** | `--dataset <name>` | `mnist` | `mnist`, `fashion_mnist`, or `cifar10`. |
+| | `--data-dir <path>` | `data/<dataset>` | Dataset directory override. |
+| | `--max-train <N>` | all | Cap number of loaded training samples (`> 0`). |
+| | `--max-test <N>` | all | Cap number of loaded test samples (`> 0`). |
+| | `--augment` | `false` | Enable training-only `ImageDataset` augmentation. |
+| **Model** | `--arch <name>` | `convnet` | `lenet`, `convnet`, or `mini_resnet`. |
+| | `--activation <name>` | `relu` | `relu`, `leaky_relu`, `elu`, `sigmoid`, `tanh`, `silu`, or `gelu`. |
+| **Optimizer & LR** | `--optimizer <name>` | `adamw` | `sgd`, `adam`, or `adamw`. |
+| | `--lr <rate>` | `1e-3` (`0.05` for `sgd`) | Learning rate `>= 0.0`. |
+| | `--scheduler <name>` | `none` | `none`, `cosine` (`CosineAnnealingLR`), or `step` (`StepLR`). |
+| | `--weight-decay <wd>` | `0.0` | Weight decay coefficient `>= 0.0`. |
+| **Training & IO** | `--batch-size <B>` | `64` | Mini-batch size `> 0`. |
+| | `--epochs <E>` | `10` | Epochs to run (`E` additional epochs when `--resume` is set). |
+| | `--save-checkpoint <path>` | — | Save best-loss `AICP` v1 checkpoint (model, optimizer, scheduler, metadata). |
+| | `--resume <path>` | — | Resume from an `AICP` v1 checkpoint with strict metadata validation. |
+| | `--seed <S>` | `42` | Deterministic RNG seed for init, shuffling, and augmentation. |
+| | `-h`, `--help` | — | Print help message and exit. |
+
+### 4. Reference Stage 2 Benchmark Results
+Measured locally in `Release` with `-DAI_ENABLE_NATIVE_ARCH=ON` (GNU 14.2.0 MinGW, `optimizer=adamw`, `scheduler=cosine`, `batch_size=64`, `epochs=3`, `seed=42`, no augmentation; CIFAR-10 binary dataset was not present locally and was verified end-to-end on synthetic `3x32x32` binary batches):
+
+| Dataset | Arch | `lr` | Train Loss (Ep 3) | Train Acc (Ep 3) | Test Loss | Test Accuracy | Epoch Time |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **MNIST** (`60k / 10k`) | `lenet` | `1e-3` | `0.0413` | `98.73%` | `0.0367` | **`98.85%`** (`9885/10000`) | `13.48–14.41 s` |
+| **Fashion-MNIST** (`60k / 10k`) | `lenet` | `1e-3` | `0.3250` | `88.22%` | `0.3530` | **`87.16%`** (`8716/10000`) | `9.94–12.34 s` |
+| **Fashion-MNIST** (`10k / 2k`) | `convnet` | `3e-3` | `0.4909` | `82.95%` | `0.4993` | **`82.25%`** (`1645/2000`) | `4.77–6.63 s` |
+| **MNIST** (`10k / 2k`) | `mini_resnet` | `3e-3` | `0.0745` | `98.25%` | `0.1009` | **`96.75%`** (`1935/2000`) | `24.04–26.07 s` |
+
 ## Testing & Quality Tooling
 
 ```bash
-# Run all 15 unit, gradient-check, and MLP E2E tests
+# Run all 26 unit, gradient-check, MLP E2E, and CNN E2E tests
 ctest --test-dir build --output-on-failure
 
-# Verify core-only build without model executables (13 core test suites)
+# Verify core-only build without model executables (22 core test suites)
 cmake -B build-core -DCMAKE_BUILD_TYPE=Release -DAI_BUILD_MODELS=OFF
 cmake --build build-core --parallel
 ctest --test-dir build-core --output-on-failure
@@ -210,6 +271,6 @@ ctest --test-dir build-core --output-on-failure
 doxygen Doxyfile
 ```
 
-* `Doxyfile`: Strict documentation verification (`WARN_AS_ERROR = YES`) over `core/include/` and `models/01_mlp/`.
+* `Doxyfile`: Strict documentation verification (`WARN_AS_ERROR = YES`) over `core/include/` and `models/`.
 * `.clang-format` / `.clang-tidy`: Formatting and static-analysis rules aligned with C++20.
 * `.github/workflows/ci.yml`: Automated Linux (`Debug` strict `-Werror`, `Release` native arch, OpenMP, `AI_BUILD_MODELS=OFF`, Eigen `3.4.0` `FetchContent` parity, ASan+UBSan, `Doxygen`) and Windows MSVC checks.
