@@ -252,15 +252,33 @@ int main(int argc, char* argv[]) {
 
     ai::test::TempDirGuard tmp("cnn_e2e");
 
-    // 1. --help exits 0 and prints CLI options.
+    // 1. --help exits 0 and prints all 17 CLI options.
     {
         const ProcessResult res = run_process(exe_path, {"--help"}, tmp.path());
         AI_CHECK_MSG(res.exit_code == 0, "ai_cnn --help must exit 0");
-        AI_CHECK(res.stdout_text.find("--dataset") != std::string::npos);
-        AI_CHECK(res.stdout_text.find("--arch") != std::string::npos);
-        AI_CHECK(res.stdout_text.find("--scheduler") != std::string::npos);
-        AI_CHECK(res.stdout_text.find("--save-checkpoint") != std::string::npos);
-        AI_CHECK(res.stdout_text.find("--resume") != std::string::npos);
+        const std::vector<std::string> expected_flags = {
+            "--dataset",
+            "--data-dir",
+            "--max-train",
+            "--max-test",
+            "--augment",
+            "--arch",
+            "--activation",
+            "--optimizer",
+            "--lr",
+            "--scheduler",
+            "--weight-decay",
+            "--batch-size",
+            "--epochs",
+            "--save-checkpoint",
+            "--resume",
+            "--seed",
+            "-h, --help",
+        };
+        for (const std::string& flag : expected_flags) {
+            AI_CHECK_MSG(res.stdout_text.find(flag) != std::string::npos,
+                         "ai_cnn --help must list all 17 flags");
+        }
     }
 
     // 2. IDX 2-epoch train -> save-checkpoint -> resume (2 additional epochs) with loss drop.
@@ -294,8 +312,6 @@ int main(int argc, char* argv[]) {
                                                 "convnet",
                                                 "--optimizer",
                                                 "adamw",
-                                                "--lr",
-                                                "0.02",
                                                 "--scheduler",
                                                 "step",
                                                 "--batch-size",
@@ -310,6 +326,8 @@ int main(int argc, char* argv[]) {
                                                 ckpt_path.string()},
                                                tmp.path());
         AI_CHECK_MSG(run2.exit_code == 0, "IDX resume run2 must exit 0");
+        AI_CHECK_MSG(run2.stderr_text.find("--lr") == std::string::npos,
+                     "Omitting --lr on --resume must not emit an --lr override warning");
         AI_CHECK(run2.stdout_text.find("Epoch  3/4") != std::string::npos ||
                  run2.stdout_text.find("Epoch 3/4") != std::string::npos);
         AI_CHECK(run2.stdout_text.find("Final Test Evaluation") != std::string::npos);
@@ -402,7 +420,7 @@ int main(int argc, char* argv[]) {
         AI_CHECK(run2.stdout_text.find("Final Test Evaluation") != std::string::npos);
     }
 
-    // 4. Exhausted CosineAnnealingLR on --resume must emit warning on stderr.
+    // 4. Exhausted CosineAnnealingLR + explicit --lr on --resume must emit both warnings.
     {
         const auto data_dir = tmp.file("idx_cosine");
         const auto ckpt_path = tmp.file("idx_cos.aicp");
@@ -415,7 +433,7 @@ int main(int argc, char* argv[]) {
                                                 "--data-dir",
                                                 data_dir.string(),
                                                 "--arch",
-                                                "lenet",
+                                                "mini_resnet",
                                                 "--scheduler",
                                                 "cosine",
                                                 "--lr",
@@ -437,7 +455,7 @@ int main(int argc, char* argv[]) {
                                                 "--data-dir",
                                                 data_dir.string(),
                                                 "--arch",
-                                                "lenet",
+                                                "mini_resnet",
                                                 "--scheduler",
                                                 "cosine",
                                                 "--lr",
@@ -452,9 +470,17 @@ int main(int argc, char* argv[]) {
                                                 ckpt_path.string()},
                                                tmp.path());
         AI_CHECK_MSG(run2.exit_code == 0, "Exhausted cosine resume must still exit 0");
-        AI_CHECK_MSG(run2.stderr_text.find("Warning:") != std::string::npos &&
-                         run2.stderr_text.find("CosineAnnealingLR") != std::string::npos,
-                     "Resuming an exhausted CosineAnnealingLR must warn on stderr");
+        AI_CHECK_MSG(
+            run2.stderr_text.find("Warning:") != std::string::npos &&
+                run2.stderr_text.find("CosineAnnealingLR") != std::string::npos &&
+                run2.stderr_text.find("BatchNorm2D") != std::string::npos &&
+                run2.stderr_text.find("running_") != std::string::npos &&
+                run2.stderr_text.find("train()") != std::string::npos,
+            "Resuming an exhausted CosineAnnealingLR must clarify BatchNorm2D running_* updates");
+        AI_CHECK_MSG(run2.stderr_text.find("--lr") != std::string::npos &&
+                         run2.stderr_text.find("overridden") != std::string::npos &&
+                         run2.stderr_text.find("checkpoint") != std::string::npos,
+                     "Passing explicit --lr with --resume must warn that CLI --lr is overridden");
     }
 
     // 5. Unseen class in IDX test set must fail before Epoch 1.

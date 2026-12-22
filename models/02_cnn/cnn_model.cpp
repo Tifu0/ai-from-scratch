@@ -6,6 +6,7 @@
 #include "ai/normalization.hpp"
 #include "ai/pooling.hpp"
 #include "ai/spatial.hpp"
+#include "seed_utils.hpp"
 
 #include <limits>
 #include <stdexcept>
@@ -13,14 +14,6 @@
 namespace ai::cnn {
 
 namespace {
-
-std::uint32_t derive_seed(std::uint32_t base_seed, std::uint32_t index) noexcept {
-    // Weyl sequence + SplitMix32 finalizer guarantees distinct deterministic seeds per layer.
-    std::uint32_t z = base_seed + index * 0x9E3779B9U;
-    z = (z ^ (z >> 16U)) * 0x85EBCA6BU;
-    z = (z ^ (z >> 13U)) * 0xC2B2AE35U;
-    return z ^ (z >> 16U);
-}
 
 void add_conv_bn_act(ai::Sequential& model,
                      Eigen::Index in_channels,
@@ -65,7 +58,7 @@ std::unique_ptr<ai::Sequential> build_lenet(const CNNConfig& config) {
                            6,
                            ai::Size2D(5),
                            init,
-                           derive_seed(config.seed, seed_idx++),
+                           ai::models::derive_seed(config.seed, seed_idx++),
                            ai::Conv2DOptions{.stride = ai::Size2D(1),
                                              .padding = ai::Size2D(2),
                                              .dilation = ai::Size2D(1),
@@ -77,7 +70,7 @@ std::unique_ptr<ai::Sequential> build_lenet(const CNNConfig& config) {
                            16,
                            ai::Size2D(5),
                            init,
-                           derive_seed(config.seed, seed_idx++),
+                           ai::models::derive_seed(config.seed, seed_idx++),
                            ai::Conv2DOptions{.stride = ai::Size2D(1),
                                              .padding = ai::Size2D(0),
                                              .dilation = ai::Size2D(1),
@@ -86,12 +79,16 @@ std::unique_ptr<ai::Sequential> build_lenet(const CNNConfig& config) {
     model->add<ai::AvgPool2D>(ai::Size2D(2), ai::Size2D(2));
 
     model->add<ai::Flatten>();
-    model->add<ai::Linear>(flat_dim, 120, init, derive_seed(config.seed, seed_idx++), true);
-    model->add(ai::make_activation(config.activation));
-    model->add<ai::Linear>(120, 84, init, derive_seed(config.seed, seed_idx++), true);
-    model->add(ai::make_activation(config.activation));
     model->add<ai::Linear>(
-        84, config.num_classes, ai::InitStrategy::Xavier, derive_seed(config.seed, seed_idx), true);
+        flat_dim, 120, init, ai::models::derive_seed(config.seed, seed_idx++), true);
+    model->add(ai::make_activation(config.activation));
+    model->add<ai::Linear>(120, 84, init, ai::models::derive_seed(config.seed, seed_idx++), true);
+    model->add(ai::make_activation(config.activation));
+    model->add<ai::Linear>(84,
+                           config.num_classes,
+                           ai::InitStrategy::Xavier,
+                           ai::models::derive_seed(config.seed, seed_idx),
+                           true);
     return model;
 }
 
@@ -109,17 +106,22 @@ std::unique_ptr<ai::Sequential> build_convnet(const CNNConfig& config) {
                     16,
                     init,
                     config.activation,
-                    derive_seed(config.seed, seed_idx++));
+                    ai::models::derive_seed(config.seed, seed_idx++));
     model->add<ai::MaxPool2D>(ai::Size2D(2), ai::Size2D(2));
 
-    add_conv_bn_act(*model, 16, 32, init, config.activation, derive_seed(config.seed, seed_idx++));
+    add_conv_bn_act(
+        *model, 16, 32, init, config.activation, ai::models::derive_seed(config.seed, seed_idx++));
     model->add<ai::MaxPool2D>(ai::Size2D(2), ai::Size2D(2));
 
-    add_conv_bn_act(*model, 32, 64, init, config.activation, derive_seed(config.seed, seed_idx++));
+    add_conv_bn_act(
+        *model, 32, 64, init, config.activation, ai::models::derive_seed(config.seed, seed_idx++));
     model->add<ai::AdaptiveAvgPool2D>(ai::Size2D(1));
     model->add<ai::Flatten>();
-    model->add<ai::Linear>(
-        64, config.num_classes, ai::InitStrategy::Xavier, derive_seed(config.seed, seed_idx), true);
+    model->add<ai::Linear>(64,
+                           config.num_classes,
+                           ai::InitStrategy::Xavier,
+                           ai::models::derive_seed(config.seed, seed_idx),
+                           true);
     return model;
 }
 
@@ -133,25 +135,28 @@ std::unique_ptr<ai::Sequential> build_mini_resnet(const CNNConfig& config) {
                     16,
                     init,
                     config.activation,
-                    derive_seed(config.seed, seed_idx++));
+                    ai::models::derive_seed(config.seed, seed_idx++));
 
     // ResidualBlock omits post-addition activation by contract, so append activation explicitly.
     model->add<ai::ResidualBlock>(
-        16, 16, derive_seed(config.seed, seed_idx++), 1, config.activation);
+        16, 16, ai::models::derive_seed(config.seed, seed_idx++), 1, config.activation);
     model->add(ai::make_activation(config.activation));
 
     model->add<ai::ResidualBlock>(
-        16, 32, derive_seed(config.seed, seed_idx++), 2, config.activation);
+        16, 32, ai::models::derive_seed(config.seed, seed_idx++), 2, config.activation);
     model->add(ai::make_activation(config.activation));
 
     model->add<ai::ResidualBlock>(
-        32, 64, derive_seed(config.seed, seed_idx++), 2, config.activation);
+        32, 64, ai::models::derive_seed(config.seed, seed_idx++), 2, config.activation);
     model->add(ai::make_activation(config.activation));
 
     model->add<ai::AdaptiveAvgPool2D>(ai::Size2D(1));
     model->add<ai::Flatten>();
-    model->add<ai::Linear>(
-        64, config.num_classes, ai::InitStrategy::Xavier, derive_seed(config.seed, seed_idx), true);
+    model->add<ai::Linear>(64,
+                           config.num_classes,
+                           ai::InitStrategy::Xavier,
+                           ai::models::derive_seed(config.seed, seed_idx),
+                           true);
     return model;
 }
 

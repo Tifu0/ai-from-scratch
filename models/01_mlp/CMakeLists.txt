@@ -12,6 +12,8 @@ target_include_directories(ai_mlp_lib
 target_link_libraries(ai_mlp_lib
     PUBLIC
         ai::core
+    PRIVATE
+        ai_models_common
 )
 
 target_compile_features(ai_mlp_lib PUBLIC cxx_std_20)

@@ -209,6 +209,7 @@ void test_cli_defaults_and_parsing() {
         AI_CHECK(cfg.cnn.activation == ActivationType::ReLU);
         AI_CHECK(cfg.optimizer.type == OptimizerType::AdamW);
         AI_CHECK(std::abs(cfg.optimizer.lr - 1e-3f) < 1e-7f);
+        AI_CHECK(!cfg.lr_explicit);
         AI_CHECK(cfg.scheduler == SchedulerType::None);
         AI_CHECK(!cfg.augment);
         AI_CHECK(!cfg.save_checkpoint_path.has_value());
@@ -270,6 +271,7 @@ void test_cli_defaults_and_parsing() {
         AI_CHECK(cfg.cnn.activation == ActivationType::GELU);
         AI_CHECK(cfg.optimizer.type == OptimizerType::SGD);
         AI_CHECK(std::abs(cfg.optimizer.lr - 0.05f) < 1e-7f);
+        AI_CHECK(!cfg.lr_explicit);
         AI_CHECK(cfg.scheduler == SchedulerType::Cosine);
         AI_CHECK(std::abs(cfg.optimizer.weight_decay - 0.005f) < 1e-7f);
         AI_CHECK(cfg.train.batch_size == 32);
@@ -288,6 +290,13 @@ void test_cli_defaults_and_parsing() {
         ArgvBuilder args({"ai_cnn", "--lr", "0.02", "--optimizer", "sgd"});
         const CLIConfig cfg = ai::cnn::parse_args(args.argc(), args.argv());
         AI_CHECK(std::abs(cfg.optimizer.lr - 0.02f) < 1e-7f);
+        AI_CHECK(cfg.lr_explicit);
+    }
+    {
+        ArgvBuilder args({"ai_cnn", "--optimizer", "sgd", "--lr", "0.03"});
+        const CLIConfig cfg = ai::cnn::parse_args(args.argc(), args.argv());
+        AI_CHECK(std::abs(cfg.optimizer.lr - 0.03f) < 1e-7f);
+        AI_CHECK(cfg.lr_explicit);
     }
 
     // Valid float32 subnormal accepted.

@@ -642,6 +642,32 @@ void test_mnist_loader_valid_formats_and_options() {
         AI_CHECK_MSG(norm_batch.inputs.flatten_last_dim().row(0).isApprox(norm_mat.row(0), 0.0f) &&
                          norm_batch.inputs.flatten_last_dim().row(1).isApprox(norm_mat.row(3), 0.0f),
                      "MNISTLoader::load get_batch normalized pixel preservation mismatch");
+
+        const ai::TensorDataset nchw_norm = ai::MNISTLoader::load_nchw(img_path, lbl_path, true);
+        AI_CHECK_MSG(nchw_norm.inputs().shape() == ai::TensorShape({4U, 1U, 28U, 28U}),
+                     "28x28 load_nchw inputs shape mismatch");
+        AI_CHECK_MSG(nchw_norm.sample_shape() == ai::TensorShape({1U, 28U, 28U}),
+                     "28x28 load_nchw sample_shape mismatch");
+        AI_CHECK_MSG(nchw_norm.feature_dim() == static_cast<Eigen::Index>(kDim),
+                     "28x28 load_nchw feature_dim mismatch");
+        AI_CHECK_MSG(nchw_norm.targets().shape() == ai::TensorShape({4U}) &&
+                         nchw_norm.targets().data()[0] == 3 && nchw_norm.targets().data()[1] == 9 &&
+                         nchw_norm.targets().data()[2] == 0 && nchw_norm.targets().data()[3] == 7,
+                     "28x28 load_nchw labels mismatch");
+        for (std::size_t i = 0; i < nchw_norm.inputs().numel(); ++i) {
+            AI_CHECK_MSG(ai::test::approx_equal(
+                             nchw_norm.inputs().data()[i], norm_imgs.data()[i], 0.0f, 0.0f),
+                         "load_nchw normalized pixel buffer must match load_images");
+        }
+
+        const ai::TensorDataset nchw_raw = ai::MNISTLoader::load_nchw(img_path, lbl_path, false);
+        AI_CHECK_MSG(nchw_raw.inputs().shape() == ai::TensorShape({4U, 1U, 28U, 28U}),
+                     "28x28 unnormalized load_nchw inputs shape mismatch");
+        for (std::size_t i = 0; i < nchw_raw.inputs().numel(); ++i) {
+            AI_CHECK_MSG(
+                ai::test::approx_equal(nchw_raw.inputs().data()[i], raw_imgs.data()[i], 0.0f, 0.0f),
+                "load_nchw unnormalized pixel buffer must match load_images");
+        }
     }
 
     // 2. Arbitrary 4x5 resolution, labels > 9 (0..255), max_samples, and composition with DataLoader
@@ -689,6 +715,33 @@ void test_mnist_loader_valid_formats_and_options() {
                          b1.targets.data()[0] == 128 &&
                          b1.targets.data()[1] == 255,
                      "MNISTLoader -> DataLoader batch 1 labels mismatch");
+
+        const ai::TensorDataset nchw_subset =
+            ai::MNISTLoader::load_nchw(img_path, lbl_path, true, 3);
+        AI_CHECK_MSG(nchw_subset.inputs().shape() == ai::TensorShape({3U, 1U, 4U, 5U}),
+                     "MNISTLoader::load_nchw with max_samples=3 shape mismatch");
+        AI_CHECK_MSG(nchw_subset.sample_shape() == ai::TensorShape({1U, 4U, 5U}),
+                     "MNISTLoader::load_nchw with max_samples=3 sample_shape mismatch");
+        AI_CHECK_MSG(nchw_subset.targets().data()[0] == 0 &&
+                         nchw_subset.targets().data()[1] == 10 &&
+                         nchw_subset.targets().data()[2] == 15,
+                     "MNISTLoader::load_nchw with max_samples=3 labels mismatch");
+
+        const ai::TensorDataset nchw_full =
+            ai::MNISTLoader::load_nchw(img_path, lbl_path, false, 100);
+        AI_CHECK_MSG(nchw_full.inputs().shape() == ai::TensorShape({6U, 1U, 4U, 5U}),
+                     "MNISTLoader::load_nchw with max_samples > count shape mismatch");
+        for (std::size_t i = 0; i < expected_full.size(); ++i) {
+            AI_CHECK_MSG(nchw_full.targets().data()[i] == expected_full[i],
+                         "MNISTLoader::load_nchw must preserve uint8 labels > 9 up to 255");
+        }
+        ai::DataLoader nchw_loader(nchw_full, 4, false, 1U, false);
+        const ai::Batch nb0 = nchw_loader.next();
+        const ai::Batch nb1 = nchw_loader.next();
+        AI_CHECK_MSG(nb0.inputs.shape() == ai::TensorShape({4U, 1U, 4U, 5U}),
+                     "MNISTLoader::load_nchw -> DataLoader batch 0 shape mismatch");
+        AI_CHECK_MSG(nb1.inputs.shape() == ai::TensorShape({2U, 1U, 4U, 5U}),
+                     "MNISTLoader::load_nchw -> DataLoader batch 1 shape mismatch");
     }
 }
 
@@ -704,6 +757,15 @@ void test_mnist_loader_error_handling() {
     ai::test::expect_throws<std::runtime_error>(
         [&]() { static_cast<void>(ai::MNISTLoader::load_images(tmp.file(""))); },
         "load_images on directory path must throw std::runtime_error");
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() {
+            static_cast<void>(ai::MNISTLoader::load_nchw(tmp.file("does_not_exist.idx3-ubyte"),
+                                                         tmp.file("does_not_exist.idx1-ubyte")));
+        },
+        "load_nchw on missing file must throw std::runtime_error");
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::MNISTLoader::load_nchw(tmp.file(""), tmp.file(""))); },
+        "load_nchw on directory path must throw std::runtime_error");
 
     const auto valid_img = tmp.file("valid.idx3-ubyte");
     const auto valid_lbl = tmp.file("valid.idx1-ubyte");
@@ -721,6 +783,11 @@ void test_mnist_loader_error_handling() {
         ai::test::expect_throws<std::invalid_argument>(
             [&]() { static_cast<void>(ai::MNISTLoader::load(valid_img, valid_lbl, true, bad_max)); },
             "load with max_samples <= 0 must throw std::invalid_argument");
+        ai::test::expect_throws<std::invalid_argument>(
+            [&]() {
+                static_cast<void>(ai::MNISTLoader::load_nchw(valid_img, valid_lbl, true, bad_max));
+            },
+            "load_nchw with max_samples <= 0 must throw std::invalid_argument");
     }
 
     const auto bad_img_magic = tmp.file("bad_magic.idx3-ubyte");
@@ -800,6 +867,13 @@ void test_mnist_loader_error_handling() {
     ai::test::expect_throws<std::runtime_error>(
         [&]() { static_cast<void>(ai::MNISTLoader::load(four_imgs, valid_lbl, true, 2)); },
         "MNISTLoader::load with N_images != N_labels must throw even with smaller max_samples");
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::MNISTLoader::load_nchw(four_imgs, valid_lbl)); },
+        "MNISTLoader::load_nchw with N_images != N_labels must throw std::runtime_error");
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::MNISTLoader::load_nchw(four_imgs, valid_lbl, true, 2)); },
+        "MNISTLoader::load_nchw with N_images != N_labels must throw even with smaller "
+        "max_samples");
 
     const auto overflow_img = tmp.file("overflow_alloc.idx3-ubyte");
     ai::test::write_idx_images_raw(
@@ -836,6 +910,16 @@ void test_mnist_loader_error_handling() {
             }
             AI_CHECK_MSG(threw_non_regular,
                          "load_images on non-regular file must throw std::runtime_error mentioning not a regular file");
+            bool threw_non_regular_nchw = false;
+            try {
+                static_cast<void>(ai::MNISTLoader::load_nchw(non_regular, valid_lbl));
+            } catch (const std::runtime_error& ex) {
+                const std::string msg(ex.what());
+                threw_non_regular_nchw = (msg.find("not a regular file") != std::string::npos);
+            }
+            AI_CHECK_MSG(threw_non_regular_nchw,
+                         "load_nchw on non-regular file must throw std::runtime_error mentioning "
+                         "not a regular file");
         }
     }
 }

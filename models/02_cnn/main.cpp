@@ -8,16 +8,15 @@
 #include "ai/serialization.hpp"
 #include "ai/spatial.hpp"
 #include "ai/transforms.hpp"
+#include "seed_utils.hpp"
 
 #include <algorithm>
-#include <array>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -29,70 +28,6 @@
 #include <vector>
 
 namespace {
-
-std::uint32_t read_be_u32(const std::array<unsigned char, 4>& bytes) noexcept {
-    return (static_cast<std::uint32_t>(bytes[0]) << 24U) |
-           (static_cast<std::uint32_t>(bytes[1]) << 16U) |
-           (static_cast<std::uint32_t>(bytes[2]) << 8U) | static_cast<std::uint32_t>(bytes[3]);
-}
-
-std::pair<std::size_t, std::size_t> read_idx3_spatial_shape(const std::filesystem::path& path) {
-    if (!std::filesystem::is_regular_file(path)) {
-        throw std::runtime_error("IDX image path is not a regular file: '" + path.string() + "'");
-    }
-    std::ifstream in(path, std::ios::binary);
-    if (!in.is_open()) {
-        throw std::runtime_error("Failed to open IDX image file: '" + path.string() + "'");
-    }
-    std::array<unsigned char, 16> header{};
-    in.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()));
-    if (!in || in.gcount() != static_cast<std::streamsize>(header.size())) {
-        throw std::runtime_error("Failed to read 16-byte IDX3 header from '" + path.string() + "'");
-    }
-    const std::uint32_t magic = read_be_u32({header[0], header[1], header[2], header[3]});
-    if (magic != 0x00000803U) {
-        throw std::runtime_error("Invalid IDX3 magic header in '" + path.string() + "'");
-    }
-    const std::uint32_t rows = read_be_u32({header[8], header[9], header[10], header[11]});
-    const std::uint32_t cols = read_be_u32({header[12], header[13], header[14], header[15]});
-    if (rows == 0U || cols == 0U) {
-        throw std::runtime_error("IDX3 image dimensions must be positive in '" + path.string() +
-                                 "'");
-    }
-    const std::size_t max_sz = std::numeric_limits<std::size_t>::max();
-    if (static_cast<std::size_t>(rows) > max_sz / static_cast<std::size_t>(cols)) {
-        throw std::runtime_error("IDX3 image dimensions overflow size_t in '" + path.string() +
-                                 "'");
-    }
-    return {static_cast<std::size_t>(rows), static_cast<std::size_t>(cols)};
-}
-
-ai::TensorDataset load_idx_nchw(const std::filesystem::path& images_path,
-                                const std::filesystem::path& labels_path,
-                                std::optional<Eigen::Index> max_samples,
-                                std::size_t& out_rows,
-                                std::size_t& out_cols) {
-    const auto [rows, cols] = read_idx3_spatial_shape(images_path);
-    const ai::TensorDataset flat =
-        ai::MNISTLoader::load(images_path, labels_path, /*normalize=*/true, max_samples);
-    if (static_cast<std::size_t>(flat.feature_dim()) != rows * cols) {
-        throw std::runtime_error("IDX3 feature_dim does not match rows * cols in '" +
-                                 images_path.string() + "'");
-    }
-
-    const std::size_t n = static_cast<std::size_t>(flat.size());
-    const ai::Tensor nchw = flat.inputs().reshape(ai::TensorShape({n, 1U, rows, cols}));
-    out_rows = rows;
-    out_cols = cols;
-    return ai::TensorDataset(nchw, flat.targets().clone());
-}
-
-std::uint32_t derive_aug_seed(std::uint32_t base_seed) noexcept {
-    std::uint32_t z = base_seed ^ 0xA5A5A5A5U;
-    z = (z ^ (z >> 16U)) * 0x85EBCA6BU;
-    z = (z ^ (z >> 13U)) * 0xC2B2AE35U;
-    return z ^ (z >> 16U);
-}
 
 void require_metadata_match(const ai::io::Metadata& loaded,
                             const ai::io::Metadata& expected,
@@ -157,7 +92,7 @@ std::unique_ptr<ai::ImageDataset> build_augmented_train_dataset(const ai::Tensor
     }
 
     return std::make_unique<ai::ImageDataset>(
-        base_train, std::move(transforms), derive_aug_seed(config.train.seed));
+        base_train, std::move(transforms), ai::models::splitmix32(config.train.seed ^ 0xA5A5A5A5U));
 }
 
 float current_optimizer_lr(const ai::Optimizer& optimizer, const ai::LRScheduler* scheduler) {
@@ -188,28 +123,24 @@ int main(int argc, char* argv[]) {
 
         if (config.dataset == ai::cnn::DatasetType::MNIST ||
             config.dataset == ai::cnn::DatasetType::FashionMNIST) {
-            std::size_t train_h = 0;
-            std::size_t train_w = 0;
-            std::size_t test_h = 0;
-            std::size_t test_w = 0;
-
             train_ds = std::make_unique<ai::TensorDataset>(
-                load_idx_nchw(data_dir / "train-images-idx3-ubyte",
-                              data_dir / "train-labels-idx1-ubyte",
-                              config.max_train_samples,
-                              train_h,
-                              train_w));
+                ai::MNISTLoader::load_nchw(data_dir / "train-images-idx3-ubyte",
+                                           data_dir / "train-labels-idx1-ubyte",
+                                           /*normalize=*/true,
+                                           config.max_train_samples));
             test_ds = std::make_unique<ai::TensorDataset>(
-                load_idx_nchw(data_dir / "t10k-images-idx3-ubyte",
-                              data_dir / "t10k-labels-idx1-ubyte",
-                              config.max_test_samples,
-                              test_h,
-                              test_w));
+                ai::MNISTLoader::load_nchw(data_dir / "t10k-images-idx3-ubyte",
+                                           data_dir / "t10k-labels-idx1-ubyte",
+                                           /*normalize=*/true,
+                                           config.max_test_samples));
 
-            if (train_h != test_h || train_w != test_w) {
+            const ai::TensorShape train_sample_shape = train_ds->sample_shape();
+            if (train_sample_shape != test_ds->sample_shape()) {
                 throw std::invalid_argument(
                     "Training and test IDX datasets have mismatched image dimensions");
             }
+            const std::size_t train_h = train_sample_shape[1];
+            const std::size_t train_w = train_sample_shape[2];
 
             const auto [train_min_it, train_max_it] =
                 std::minmax_element(train_ds->targets().data(),
@@ -282,13 +213,23 @@ int main(int argc, char* argv[]) {
                 throw std::invalid_argument("Resumed epoch count + --epochs overflows int");
             }
 
+            if (config.lr_explicit) {
+                std::cerr << "Warning: CLI --lr " << config.optimizer.lr
+                          << " is overridden by the resumed checkpoint state "
+                          << "(restored lr=" << current_optimizer_lr(*optimizer, scheduler.get())
+                          << ").\n";
+            }
+
             if (auto* cosine = dynamic_cast<ai::CosineAnnealingLR*>(scheduler.get())) {
                 const float active_lr = current_optimizer_lr(*optimizer, scheduler.get());
                 if (cosine->step_count() >= cosine->total_steps() && active_lr == 0.0f) {
                     std::cerr << "Warning: Resumed CosineAnnealingLR is already exhausted "
                               << "(step_count=" << cosine->step_count()
                               << ", total_steps=" << cosine->total_steps()
-                              << ", lr=0.0); additional epochs will not update weights.\n";
+                              << ", lr=0.0); trainable weights will not be updated, "
+                              << "but BatchNorm2D statistical buffers (running_*) will continue "
+                              << "updating during train()"
+                              << (model->named_buffers().empty() ? " if present.\n" : ".\n");
                 }
             }
         }

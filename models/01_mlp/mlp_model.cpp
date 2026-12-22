@@ -2,24 +2,13 @@
 
 #include "ai/linear.hpp"
 #include "ai/regularization.hpp"
+#include "seed_utils.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
 namespace ai::mlp {
-
-namespace {
-
-std::uint32_t derive_seed(std::uint32_t base_seed, std::uint32_t index) noexcept {
-    // Weyl sequence + SplitMix32 finalizer guarantees distinct deterministic seeds per layer.
-    std::uint32_t z = base_seed + index * 0x9E3779B9U;
-    z = (z ^ (z >> 16U)) * 0x85EBCA6BU;
-    z = (z ^ (z >> 13U)) * 0xC2B2AE35U;
-    return z ^ (z >> 16U);
-}
-
-}  // namespace
 
 std::unique_ptr<ai::Sequential> build_mlp(const MLPConfig& config) {
     if (config.input_dim <= 0) {
@@ -46,17 +35,24 @@ std::unique_ptr<ai::Sequential> build_mlp(const MLPConfig& config) {
     std::uint32_t seed_index = 0U;
 
     for (const Eigen::Index hidden_dim : config.hidden_dims) {
-        model->add<ai::Linear>(
-            prev_dim, hidden_dim, hidden_init, derive_seed(config.seed, seed_index++), true);
+        model->add<ai::Linear>(prev_dim,
+                               hidden_dim,
+                               hidden_init,
+                               ai::models::derive_seed(config.seed, seed_index++),
+                               true);
         model->add(ai::make_activation(config.activation));
         if (config.dropout > 0.0f) {
-            model->add<ai::Dropout>(config.dropout, derive_seed(config.seed, seed_index++));
+            model->add<ai::Dropout>(config.dropout,
+                                    ai::models::derive_seed(config.seed, seed_index++));
         }
         prev_dim = hidden_dim;
     }
 
-    model->add<ai::Linear>(
-        prev_dim, config.num_classes, ai::InitStrategy::Xavier, derive_seed(config.seed, seed_index), true);
+    model->add<ai::Linear>(prev_dim,
+                           config.num_classes,
+                           ai::InitStrategy::Xavier,
+                           ai::models::derive_seed(config.seed, seed_index),
+                           true);
     return model;
 }
 

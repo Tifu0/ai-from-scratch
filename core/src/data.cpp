@@ -182,13 +182,19 @@ std::vector<std::uint8_t> read_raw_payload(IdxFileHandle& handle,
 Tensor decode_images_payload(IdxFileHandle& handle,
                              const std::filesystem::path& path,
                              bool normalize,
-                             std::optional<Eigen::Index> max_samples) {
+                             std::optional<Eigen::Index> max_samples,
+                             bool as_nchw) {
     Eigen::Index out_count = 0;
     const std::vector<std::uint8_t> raw =
         read_raw_payload(handle, path, max_samples, out_count);
 
-    Tensor images(TensorShape({static_cast<std::size_t>(out_count),
-                               static_cast<std::size_t>(handle.item_bytes)}));
+    const TensorShape shape = as_nchw ? TensorShape({static_cast<std::size_t>(out_count),
+                                                     std::size_t{1},
+                                                     static_cast<std::size_t>(handle.rows),
+                                                     static_cast<std::size_t>(handle.cols)})
+                                      : TensorShape({static_cast<std::size_t>(out_count),
+                                                     static_cast<std::size_t>(handle.item_bytes)});
+    Tensor images(shape);
     using RowMajorMatrixU8 =
         Eigen::Matrix<std::uint8_t, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
     const Eigen::Map<const RowMajorMatrixU8> mapped(
@@ -214,6 +220,27 @@ IntTensor decode_labels_payload(IdxFileHandle& handle,
         raw.data(), out_count);
     labels.as_vector() = mapped.cast<std::int32_t>();
     return labels;
+}
+
+TensorDataset load_dataset_impl(const std::filesystem::path& images_path,
+                                const std::filesystem::path& labels_path,
+                                bool normalize,
+                                std::optional<Eigen::Index> max_samples,
+                                bool as_nchw) {
+    validate_max_samples(max_samples);
+    IdxFileHandle image_handle = open_and_validate_idx(images_path, kIdxImageMagic, true);
+    IdxFileHandle label_handle = open_and_validate_idx(labels_path, kIdxLabelMagic, false);
+
+    if (image_handle.count != label_handle.count) {
+        throw std::runtime_error("MNISTLoader sample count mismatch between images ('" +
+                                 images_path.string() + "') and labels ('" + labels_path.string() +
+                                 "')");
+    }
+
+    Tensor images =
+        decode_images_payload(image_handle, images_path, normalize, max_samples, as_nchw);
+    IntTensor labels = decode_labels_payload(label_handle, labels_path, max_samples);
+    return TensorDataset(std::move(images), std::move(labels));
 }
 
 }  // namespace
@@ -422,7 +449,7 @@ Tensor MNISTLoader::load_images(const std::filesystem::path& images_path,
                                 std::optional<Eigen::Index> max_samples) {
     validate_max_samples(max_samples);
     IdxFileHandle handle = open_and_validate_idx(images_path, kIdxImageMagic, true);
-    return decode_images_payload(handle, images_path, normalize, max_samples);
+    return decode_images_payload(handle, images_path, normalize, max_samples, false);
 }
 
 IntTensor MNISTLoader::load_labels(const std::filesystem::path& labels_path,
@@ -436,21 +463,14 @@ TensorDataset MNISTLoader::load(const std::filesystem::path& images_path,
                                 const std::filesystem::path& labels_path,
                                 bool normalize,
                                 std::optional<Eigen::Index> max_samples) {
-    validate_max_samples(max_samples);
-    IdxFileHandle image_handle = open_and_validate_idx(images_path, kIdxImageMagic, true);
-    IdxFileHandle label_handle = open_and_validate_idx(labels_path, kIdxLabelMagic, false);
+    return load_dataset_impl(images_path, labels_path, normalize, max_samples, false);
+}
 
-    if (image_handle.count != label_handle.count) {
-        throw std::runtime_error(
-            "MNISTLoader sample count mismatch between images ('" + images_path.string() +
-            "') and labels ('" + labels_path.string() + "')");
-    }
-
-    Tensor images =
-        decode_images_payload(image_handle, images_path, normalize, max_samples);
-    IntTensor labels =
-        decode_labels_payload(label_handle, labels_path, max_samples);
-    return TensorDataset(std::move(images), std::move(labels));
+TensorDataset MNISTLoader::load_nchw(const std::filesystem::path& images_path,
+                                     const std::filesystem::path& labels_path,
+                                     bool normalize,
+                                     std::optional<Eigen::Index> max_samples) {
+    return load_dataset_impl(images_path, labels_path, normalize, max_samples, true);
 }
 
 }  // namespace ai

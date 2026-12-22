@@ -40,6 +40,7 @@ struct CLIConfig {
     std::optional<std::filesystem::path> data_dir;  ///< Explicit dataset dir override.
     CNNConfig cnn;                                  ///< Model architecture and seed config.
     OptimizerConfig optimizer;                      ///< Optimizer selection and hyperparameters.
+    bool lr_explicit{false};  ///< True when --lr was explicitly provided on the command line.
     TrainConfig train;                              ///< Batching, epoch count, and shuffle seed.
     SchedulerType scheduler{SchedulerType::None};   ///< Optional per-epoch LR scheduler policy.
     bool augment{false};  ///< Enables training-only ImageDataset augmentation.

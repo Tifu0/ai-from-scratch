@@ -12,7 +12,7 @@ Stage 1 provides a modular static library (`ai_mlp_lib`) and CLI executable (`ai
 - **In scope (`models/01_mlp/`):**
   - Stage 1 MLP configuration (`MLPConfig`) and topology builder (`build_mlp`) composing `ai_core` layers (`ai::Linear`, `ai::make_activation`, `ai::Dropout`), while re-exporting generic activation/optimizer configuration types and factories (`ActivationType`, `OptimizerType`, `OptimizerConfig`, `recommended_init`, `to_string`, `build_optimizer`) from `ai_core` (`core/include/ai/factories.hpp`).
   - Thin Stage 1 wrapper `train_mlp` validating non-empty `ai::Sequential` inputs and delegating supervised training to `ai::fit` (`core/include/ai/trainer.hpp`), re-exporting `TrainConfig`, `EpochMetrics`, `TrainSummary`, and `EpochCallback` into `ai::mlp`.
-  - Strict command-line argument parser and usage formatter for IDX dataset loading, architecture hyperparameters, optimizer selection, and training execution.
+  - Strict command-line argument parser and usage formatter for IDX dataset loading, architecture hyperparameters, optimizer selection, and training execution, reusing shared strict CLI and seed helpers from `models/common/` (`ai_models_common`).
   - Lightweight `main.cpp` entrypoint connecting CLI parsing, `ai::MNISTLoader`, dynamic class-count inference, model/optimizer construction, training progress reporting, and final test evaluation.
 - **Out of scope:**
   - Generic trainer and factory implementations (promoted to `ai_core` in `docs/specs/training.md`), checkpoint serialization, learning-rate schedulers, data augmentation, or CSV dataset loaders.
@@ -70,7 +70,7 @@ Namespace: `ai::mlp`
 
 ## 4. Mathematical Formulation & Numerical Invariants
 - **Initialization:** Hidden layers use `He` (`sqrt(2 / D_in)`) for rectified/unbounded non-linearities (`ReLU`, `LeakyReLU`, `ELU`, `SiLU`, `GELU`) and `Xavier` (`sqrt(2 / (D_in + D_out))`) for saturating activations (`Sigmoid`, `Tanh`) and the output logits projection.
-- **Seed Derivation:** Each `Linear` and `Dropout` module receives a distinct deterministic 32-bit seed derived via a bijective 32-bit mixing function over `(config.seed, module_index)`.
+- **Seed Derivation:** Each `Linear` and `Dropout` module receives a distinct deterministic 32-bit seed derived via `ai::models::derive_seed(config.seed, module_index)` (`models/common/seed_utils.hpp`, SplitMix32 over a Weyl sequence).
 - **Loss & Accuracy Accumulation:** Training epoch loss accumulates `static_cast<double>(batch_loss) * static_cast<double>(batch_samples)` in `double` precision over variable-sized trailing batches and divides by `total_samples` to yield an exact sample-weighted epoch mean.
 - **Evaluation Mode Guarantee:** Validation and test evaluations inside `train_mlp` delegate to `ai::evaluate`, disabling `Dropout` during evaluation and restoring `is_training()` via RAII.
 
