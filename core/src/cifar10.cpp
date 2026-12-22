@@ -18,9 +18,8 @@ namespace {
 constexpr std::uint64_t kChunkRecords = 256u;
 constexpr float kByteScale = 1.0f / 255.0f;
 
-struct BatchFileHandle {
+struct BatchFileMetadata {
     std::filesystem::path path;
-    std::ifstream stream;
     std::uint64_t record_count{0};
 };
 
@@ -30,7 +29,7 @@ void validate_max_samples(std::optional<Eigen::Index> max_samples) {
     }
 }
 
-BatchFileHandle open_and_validate_batch_file(const std::filesystem::path& path) {
+BatchFileMetadata validate_batch_file_metadata(const std::filesystem::path& path) {
     std::error_code ec;
     const std::filesystem::file_status file_stat = std::filesystem::status(path, ec);
     if (ec || !std::filesystem::exists(file_stat)) {
@@ -43,23 +42,16 @@ BatchFileHandle open_and_validate_batch_file(const std::filesystem::path& path) 
             path.string() + "'");
     }
 
-    std::ifstream stream(path, std::ios::binary);
-    if (!stream.is_open()) {
-        throw std::runtime_error("CIFAR10Loader failed to open file '" + path.string() + "'");
-    }
-
-    stream.seekg(0, std::ios::end);
-    const std::streamoff end_pos = stream.tellg();
-    if (end_pos < 0) {
+    const std::uintmax_t raw_file_bytes = std::filesystem::file_size(path, ec);
+    if (ec) {
         throw std::runtime_error("CIFAR10Loader failed to determine size of file '" +
                                  path.string() + "'");
     }
-    const std::uint64_t file_bytes = static_cast<std::uint64_t>(end_pos);
-    stream.seekg(0, std::ios::beg);
-    if (!stream) {
-        throw std::runtime_error("CIFAR10Loader failed to seek to start of file '" + path.string() +
-                                 "'");
+    if (raw_file_bytes > static_cast<std::uintmax_t>(std::numeric_limits<std::uint64_t>::max())) {
+        throw std::runtime_error("CIFAR10Loader batch file size exceeds uint64_t: '" +
+                                 path.string() + "'");
     }
+    const std::uint64_t file_bytes = static_cast<std::uint64_t>(raw_file_bytes);
 
     constexpr std::uint64_t kRecordBytesU64 =
         static_cast<std::uint64_t>(CIFAR10Loader::kRecordBytes);
@@ -71,11 +63,7 @@ BatchFileHandle open_and_validate_batch_file(const std::filesystem::path& path) 
                                  path.string() + "'");
     }
 
-    BatchFileHandle handle;
-    handle.path = path;
-    handle.stream = std::move(stream);
-    handle.record_count = file_bytes / kRecordBytesU64;
-    return handle;
+    return BatchFileMetadata{.path = path, .record_count = file_bytes / kRecordBytesU64};
 }
 
 void validate_output_bounds(std::uint64_t out_count) {
@@ -96,7 +84,7 @@ void validate_output_bounds(std::uint64_t out_count) {
     }
 }
 
-void stream_and_validate_batch(BatchFileHandle& handle,
+void stream_and_validate_batch(const BatchFileMetadata& meta,
                                std::vector<std::uint8_t>& chunk_buffer,
                                float* images_ptr,
                                std::int32_t* labels_ptr,
@@ -106,18 +94,22 @@ void stream_and_validate_batch(BatchFileHandle& handle,
     using VectorU8 = Eigen::Matrix<std::uint8_t, Eigen::Dynamic, 1>;
     using VectorXf = Eigen::Matrix<float, Eigen::Dynamic, 1>;
 
-    std::uint64_t remaining = handle.record_count;
+    std::ifstream stream(meta.path, std::ios::binary);
+    if (!stream.is_open()) {
+        throw std::runtime_error("CIFAR10Loader failed to open file '" + meta.path.string() + "'");
+    }
+
+    std::uint64_t remaining = meta.record_count;
     while (remaining > 0u) {
         const std::size_t records_to_read =
             static_cast<std::size_t>(std::min<std::uint64_t>(remaining, kChunkRecords));
         const std::size_t bytes_to_read = records_to_read * CIFAR10Loader::kRecordBytes;
 
-        handle.stream.read(reinterpret_cast<char*>(chunk_buffer.data()),
-                           static_cast<std::streamsize>(bytes_to_read));
-        if (!handle.stream ||
-            handle.stream.gcount() != static_cast<std::streamsize>(bytes_to_read)) {
+        stream.read(reinterpret_cast<char*>(chunk_buffer.data()),
+                    static_cast<std::streamsize>(bytes_to_read));
+        if (!stream || stream.gcount() != static_cast<std::streamsize>(bytes_to_read)) {
             throw std::runtime_error("CIFAR10Loader failed while reading records from '" +
-                                     handle.path.string() + "'");
+                                     meta.path.string() + "'");
         }
 
         for (std::size_t r = 0; r < records_to_read; ++r) {
@@ -126,7 +118,7 @@ void stream_and_validate_batch(BatchFileHandle& handle,
             if (static_cast<std::size_t>(label) >= CIFAR10Loader::kNumClasses) {
                 throw std::runtime_error("CIFAR10Loader invalid class label " +
                                          std::to_string(static_cast<unsigned int>(label)) +
-                                         " in '" + handle.path.string() + "'");
+                                         " in '" + meta.path.string() + "'");
             }
 
             if (written < out_count) {
@@ -145,6 +137,13 @@ void stream_and_validate_batch(BatchFileHandle& handle,
         }
 
         remaining -= static_cast<std::uint64_t>(records_to_read);
+    }
+
+    char trailing_byte = '\0';
+    stream.read(&trailing_byte, 1);
+    if (stream.gcount() != 0 || !stream.eof()) {
+        throw std::runtime_error("CIFAR10Loader batch file size changed while reading: '" +
+                                 meta.path.string() + "'");
     }
 }
 
@@ -165,16 +164,16 @@ TensorDataset CIFAR10Loader::load_batches(std::span<const std::filesystem::path>
         throw std::invalid_argument("CIFAR10Loader batch_paths must not be empty");
     }
 
-    std::vector<BatchFileHandle> handles;
-    handles.reserve(batch_paths.size());
+    std::vector<BatchFileMetadata> batches;
+    batches.reserve(batch_paths.size());
     std::uint64_t total_records = 0u;
     for (const auto& path : batch_paths) {
-        BatchFileHandle handle = open_and_validate_batch_file(path);
-        if (handle.record_count > (std::numeric_limits<std::uint64_t>::max() - total_records)) {
+        BatchFileMetadata meta = validate_batch_file_metadata(path);
+        if (meta.record_count > (std::numeric_limits<std::uint64_t>::max() - total_records)) {
             throw std::runtime_error("CIFAR10Loader total record count overflows uint64_t");
         }
-        total_records += handle.record_count;
-        handles.push_back(std::move(handle));
+        total_records += meta.record_count;
+        batches.push_back(std::move(meta));
     }
 
     const std::uint64_t out_count_u64 =
@@ -183,8 +182,8 @@ TensorDataset CIFAR10Loader::load_batches(std::span<const std::filesystem::path>
     validate_output_bounds(out_count_u64);
 
     const std::size_t out_count = static_cast<std::size_t>(out_count_u64);
-    Tensor images(TensorShape({out_count, kChannels, kHeight, kWidth}));
-    IntTensor labels(TensorShape({out_count}));
+    Tensor images = Tensor::uninitialized(TensorShape({out_count, kChannels, kHeight, kWidth}));
+    IntTensor labels = IntTensor::uninitialized(TensorShape({out_count}));
 
     const std::size_t max_chunk_records =
         static_cast<std::size_t>(std::min<std::uint64_t>(total_records, kChunkRecords));
@@ -194,9 +193,9 @@ TensorDataset CIFAR10Loader::load_batches(std::span<const std::filesystem::path>
     std::int32_t* labels_ptr = labels.data();
     std::size_t written = 0;
 
-    for (auto& handle : handles) {
+    for (const auto& meta : batches) {
         stream_and_validate_batch(
-            handle, chunk_buffer, images_ptr, labels_ptr, out_count, written, normalize);
+            meta, chunk_buffer, images_ptr, labels_ptr, out_count, written, normalize);
     }
 
     return TensorDataset(std::move(images), std::move(labels));

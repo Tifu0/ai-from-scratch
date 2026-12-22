@@ -148,6 +148,7 @@ private:
     Tensor running_var_;
     Tensor cached_x_hat_;
     std::vector<double> cached_inv_std_;
+    std::vector<double> inv_std_scratch_;
     TensorShape cached_shape_;
     bool last_forward_was_training_{false};
 };

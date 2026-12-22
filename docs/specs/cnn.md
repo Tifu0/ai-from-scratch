@@ -77,7 +77,8 @@ Namespace: `ai`
 - **`class ResidualBlock final : public Module`:**
   - Constructor: `ResidualBlock(Eigen::Index in_channels, Eigen::Index out_channels, std::uint32_t seed, Eigen::Index stride = 1, ActivationType activation = ActivationType::ReLU, float bn_eps = 1e-5f, float bn_momentum = 0.1f)`.
   - Topology: `conv1 (3x3, stride=stride, pad=1, no bias) -> bn1 -> act1 -> conv2 (3x3, stride=1, pad=1, no bias) -> bn2`, summed element-wise with skip branch (identity if `in_channels == out_channels && stride == 1`, otherwise `downsample_conv (1x1, stride=stride, pad=0, no bias) -> downsample_bn`). No final activation is applied after the skip addition.
-  - Weight initialization uses `recommended_init(activation)` for every `Conv2D` child; distinct child seeds are derived deterministically from a local `std::mt19937(seed)`.
+  - Weight initialization uses `recommended_init(activation)` for every `Conv2D` child; distinct child seeds are derived once from a local `std::mt19937(seed)` via a private delegating constructor.
+  - Residual addition accumulates in place onto the uniquely owned `main_out` (`forward`) and `d_main` (`backward`) tensors without allocating separate zero-filled outputs.
   - Exposes deduplicated `parameters()`, `buffers()`, `named_parameters()`, and `named_buffers()` using dotted prefixes: `conv1.*`, `bn1.*`, `conv2.*`, `bn2.*`, and (when projected) `downsample.conv.*` and `downsample.bn.*`.
   - `set_training(bool)` propagates to `Module::set_training` and every owned child module.
   - Const getters (`const noexcept`): `in_channels()`, `out_channels()`, `stride()`, `has_projection()`.
@@ -86,7 +87,7 @@ Namespace: `ai`
 - **`class CIFAR10Loader` (non-instantiable static utility, default constructor deleted):**
   - Constants: `kChannels = 3`, `kHeight = 32`, `kWidth = 32`, `kImageBytes = 3072`, `kRecordBytes = 3073`, `kNumClasses = 10`.
   - `load_batch(batch_path, normalize = true, max_samples = std::nullopt) -> TensorDataset`: reads a single CIFAR-10 binary batch file (`data_batch_*.bin` or `test_batch.bin`).
-  - `load_batches(batch_paths, normalize = true, max_samples = std::nullopt) -> TensorDataset`: validates and loads an ordered non-empty span of binary batch files into one contiguous `TensorDataset`; `max_samples`, when present, caps total returned samples after full integrity verification of every listed file.
+  - `load_batches(batch_paths, normalize = true, max_samples = std::nullopt) -> TensorDataset`: validates metadata and byte sizes sequentially (without keeping all file streams open simultaneously), allocates write-only output buffers via `Tensor::uninitialized` and `IntTensor::uninitialized`, then opens, reads, validates, and closes each batch file one at a time; `max_samples`, when present, caps total returned samples after full integrity verification of every listed file.
   - `load_train(dataset_dir, normalize = true, max_samples = std::nullopt) -> TensorDataset`: loads `data_batch_1.bin` through `data_batch_5.bin` from `dataset_dir`.
   - `load_test(dataset_dir, normalize = true, max_samples = std::nullopt) -> TensorDataset`: loads `test_batch.bin` from `dataset_dir`.
 
@@ -188,7 +189,7 @@ Namespace: `ai`
   - Propagates `Conv2D`/`BatchNorm2D` runtime shape validation (e.g., `B * H * W == 1` in training mode throws `std::invalid_argument`).
 - **CIFAR10Loader:**
   - Throws `std::invalid_argument` if `max_samples <= 0` or `batch_paths` is empty.
-  - Throws `std::runtime_error` (with path and reason) if a file does not exist, is not a regular file (rejecting directories, FIFOs, devices), cannot be opened, is empty, has byte size not divisible by `3073`, overflows allocation bounds, or contains any label byte `>= 10`. Full file integrity is verified even when `max_samples` is smaller than record count.
+  - Throws `std::runtime_error` (with path and reason) if a file does not exist, is not a regular file (rejecting directories, FIFOs, devices), cannot be opened, is empty, has byte size not divisible by `3073`, changes size while reading, overflows allocation bounds, or contains any label byte `>= 10`. Full file integrity is verified even when `max_samples` is smaller than record count.
 - **Transforms & ImageDataset:**
   - `Normalize`: throws `std::invalid_argument` on empty, mismatched lengths, non-finite `mean`, or non-finite / `<= 0` `std`.
   - `RandomHorizontalFlip`: throws `std::invalid_argument` on non-finite `p`, `p < 0`, or `p > 1`.

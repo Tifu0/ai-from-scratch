@@ -3,6 +3,7 @@
 #include "grad_check.hpp"
 #include "test_utils.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -149,6 +150,13 @@ void test_corruption_and_error_handling() {
     ai::test::expect_throws<std::invalid_argument>(
         [&]() { static_cast<void>(ai::CIFAR10Loader::load_batches({})); },
         "empty batch_paths must throw std::invalid_argument");
+
+    const auto valid_batch = tmp.path / "valid.bin";
+    write_binary(valid_batch, make_synthetic_records(2, 1));
+    const std::array<std::filesystem::path, 2> mixed_paths{valid_batch, trailing};
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::CIFAR10Loader::load_batches(mixed_paths)); },
+        "invalid second batch in load_batches must throw std::runtime_error");
 }
 
 }  // namespace

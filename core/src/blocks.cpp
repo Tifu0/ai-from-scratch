@@ -28,13 +28,11 @@ void append_prefixed(std::vector<std::pair<std::string, Ptr*>>& dst,
     }
 }
 
-void add_tensors_into(const Tensor& a, const Tensor& b, Tensor& out) {
-    out.resize_in_place(a.shape());
-    const Eigen::Index n = static_cast<Eigen::Index>(a.numel());
-    const Eigen::Map<const Eigen::ArrayXf> a_arr(a.data(), n);
-    const Eigen::Map<const Eigen::ArrayXf> b_arr(b.data(), n);
-    Eigen::Map<Eigen::ArrayXf> out_arr(out.data(), n);
-    out_arr = a_arr + b_arr;
+void add_tensor_in_place(Tensor& dst, const Tensor& src) {
+    const Eigen::Index n = static_cast<Eigen::Index>(dst.numel());
+    Eigen::Map<Eigen::ArrayXf> dst_arr(dst.data(), n);
+    const Eigen::Map<const Eigen::ArrayXf> src_arr(src.data(), n);
+    dst_arr += src_arr;
 }
 
 }  // namespace
@@ -42,6 +40,21 @@ void add_tensors_into(const Tensor& a, const Tensor& b, Tensor& out) {
 ResidualBlock::ResidualBlock(Eigen::Index in_channels,
                              Eigen::Index out_channels,
                              std::uint32_t seed,
+                             Eigen::Index stride,
+                             ActivationType activation,
+                             float bn_eps,
+                             float bn_momentum)
+    : ResidualBlock(in_channels,
+                    out_channels,
+                    derive_child_seeds(seed),
+                    stride,
+                    activation,
+                    bn_eps,
+                    bn_momentum) {}
+
+ResidualBlock::ResidualBlock(Eigen::Index in_channels,
+                             Eigen::Index out_channels,
+                             std::array<std::uint32_t, 3> seeds,
                              Eigen::Index stride,
                              ActivationType activation,
                              float bn_eps,
@@ -56,7 +69,7 @@ ResidualBlock::ResidualBlock(Eigen::Index in_channels,
              out_channels_,
              Size2D(3),
              recommended_init(activation),
-             derive_child_seeds(seed)[0],
+             seeds[0],
              Conv2DOptions{.stride = Size2D(stride_), .padding = Size2D(1), .use_bias = false}),
       bn1_(out_channels_, bn_eps, bn_momentum),
       act1_(make_activation(activation)),
@@ -64,11 +77,10 @@ ResidualBlock::ResidualBlock(Eigen::Index in_channels,
              out_channels_,
              Size2D(3),
              recommended_init(activation),
-             derive_child_seeds(seed)[1],
+             seeds[1],
              Conv2DOptions{.stride = Size2D(1), .padding = Size2D(1), .use_bias = false}),
       bn2_(out_channels_, bn_eps, bn_momentum) {
     if (has_projection_) {
-        const auto seeds = derive_child_seeds(seed);
         downsample_conv_ = std::make_unique<Conv2D>(
             in_channels_,
             out_channels_,
@@ -87,26 +99,25 @@ Tensor ResidualBlock::forward(const Tensor& input) {
     main_out = conv2_.forward(main_out);
     main_out = bn2_.forward(main_out);
 
-    Tensor output;
     if (has_projection_) {
         Tensor skip_out = downsample_conv_->forward(input);
         skip_out = downsample_bn_->forward(skip_out);
         if (main_out.shape() != skip_out.shape()) {
             throw std::logic_error("ResidualBlock main and skip output shapes differ");
         }
-        add_tensors_into(main_out, skip_out, output);
+        add_tensor_in_place(main_out, skip_out);
     } else {
         const Tensor input_c = input.contiguous();
         if (main_out.shape() != input_c.shape()) {
             throw std::logic_error("ResidualBlock main output shape differs from identity input");
         }
-        add_tensors_into(main_out, input_c, output);
+        add_tensor_in_place(main_out, input_c);
     }
 
     if (is_grad_enabled()) {
-        last_output_shape_ = output.shape();
+        last_output_shape_ = main_out.shape();
     }
-    return output;
+    return main_out;
 }
 
 Tensor ResidualBlock::backward(const Tensor& grad_output) {
@@ -121,15 +132,13 @@ Tensor ResidualBlock::backward(const Tensor& grad_output) {
     if (has_projection_) {
         Tensor d_skip = downsample_bn_->backward(grad_output);
         d_skip = downsample_conv_->backward(d_skip);
-        Tensor d_input;
-        add_tensors_into(d_main, d_skip, d_input);
-        return d_input;
+        add_tensor_in_place(d_main, d_skip);
+        return d_main;
     }
 
     const Tensor dy_c = grad_output.contiguous();
-    Tensor d_input;
-    add_tensors_into(d_main, dy_c, d_input);
-    return d_input;
+    add_tensor_in_place(d_main, dy_c);
+    return d_main;
 }
 
 std::vector<Parameter*> ResidualBlock::parameters() {

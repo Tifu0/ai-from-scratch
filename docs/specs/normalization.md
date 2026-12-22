@@ -47,7 +47,8 @@ Namespace: `ai` | Type: `class BatchNorm2D final : public Module`
 - **Buffers:** `running_mean_` and `running_var_` are 1D `ai::Tensor` instances of shape `(C)`.
 - **Cached backward state:**
   - `cached_x_hat_`: `ai::Tensor` of shape `(B, C, H, W)` reusing storage via `resize_in_place`.
-  - `cached_inv_std_`: `std::vector<double>` of length `C` preserving full `double` precision from forward to backward.
+  - `cached_inv_std_`: `std::vector<double>` of length `C` preserving full `double` precision from forward to backward; populated only when `is_grad_enabled()` is `true`.
+  - Per-call `inv_std` working storage uses a fixed 64-element stack buffer when `C <= 64` and a lazily resized private reusable `std::vector<double> inv_std_scratch_` when `C > 64`, avoiding per-call heap allocations without overwriting `cached_inv_std_` under `NoGradGuard`.
   - `cached_shape_`: `TensorShape` of the last grad-enabled `forward()`.
   - `last_forward_was_training_`: `bool` capturing the mode active during the last grad-enabled `forward()` so toggling `set_training()` between `forward()` and `backward()` still applies the mathematically consistent gradient.
 - **Ownership & lifetime:** `BatchNorm2D` owns all parameters, buffers, and caches by value; pointers returned by `parameters()` and `buffers()` remain valid for the object's lifetime.
@@ -71,6 +72,7 @@ All channel-wise reductions run in IEEE-754 `double` precision.
   - $r_c = 1.0 / \sqrt{\text{running\_var}_c + \epsilon}$.
   - $\hat{X}_{b,c,h,w} = (X_{b,c,h,w} - \text{running\_mean}_c) \cdot r_c$.
   - $Y_{b,c,h,w} = \gamma_c \hat{X}_{b,c,h,w} + \beta_c$.
+  - When `is_grad_enabled()` is `false` (inference), folds the affine transform in `double` as `scale = gamma * inv_std` and `shift = beta - mean * scale` for a single vectorized pass `Y = scale * X + shift` over each `(b, c)` plane.
 - **Backward pass (both modes):**
   - Parameter gradients (accumulated in `double`, then added to existing `grad`):
     - $d\beta_c \mathrel{+}= \sum_{b,h,w} dY_{b,c,h,w}$.
@@ -85,7 +87,7 @@ All channel-wise reductions run in IEEE-754 `double` precision.
   - `eps` must be strictly positive so division by zero cannot occur even for constant channels ($\sigma_c^2 = 0$).
   - When `momentum == 0.0f`, running statistics remain unchanged; when `momentum == 1.0f`, running statistics equal the latest batch mean and unbiased variance.
   - Because `BatchNorm2D` caches `cached_x_hat_` as `float32`, finite-difference checks compare analytical gradients with `double`-evaluated scalar losses at tolerance appropriate for `float32` input/cache rounding (`abs_tol = 1e-3f`, `rel_tol = 2e-3f` with `eps = 1e-3f`).
-- **Eigen 3.4.0 & strict warnings:** channel loops operate with contiguous Row-Major plane pointers and vectorized OpenMP parallelism over independent channels `c` under `AI_ENABLE_OPENMP` (zero shared mutable state across channels).
+- **Eigen 3.4.0 & strict warnings:** channel loops vectorize `double`-precision mean/variance reductions and normalization/affine passes over contiguous Row-Major `(H, W)` planes using `Eigen::Map<const Eigen::ArrayXf>` / `Eigen::Map<Eigen::ArrayXf>` with OpenMP parallelism over independent channels `c` under `AI_ENABLE_OPENMP` (zero shared mutable state across channels).
 
 ## 5. Error Handling & Edge Cases
 - **Constructor:** throws `std::invalid_argument` if `num_features <= 0`, `eps` is non-finite or `<= 0.0f`, or `momentum` is non-finite, `< 0.0f`, or `> 1.0f`.

@@ -339,6 +339,65 @@ void test_no_grad_mode_toggle_and_errors() {
         "negative running_var in eval mode must throw std::logic_error");
 }
 
+void test_large_channels_eval_fold_and_nograd_cache_isolation() {
+    // Exercise the reusable heap inv_std scratch fallback (C > 64).
+    constexpr std::size_t kChannels = 80;
+    ai::BatchNorm2D bn(kChannels, 1e-5f, 0.25f);
+    for (std::size_t c = 0; c < kChannels; ++c) {
+        bn.parameters()[0]->data.data()[c] = 0.5f + 0.02f * static_cast<float>(c);
+        bn.parameters()[1]->data.data()[c] = -0.3f + 0.01f * static_cast<float>(c);
+    }
+
+    const ai::Tensor x_train =
+        make_patterned_nchw(ai::TensorShape({2, kChannels, 2, 3}), 0.4f, 5.0f);
+    const ai::Tensor up = make_patterned_nchw(x_train.shape(), 0.1f, -0.05f);
+    static_cast<void>(bn.forward(x_train));
+
+    // A NoGradGuard forward with a different shape must not overwrite the live backward cache.
+    const ai::Tensor x_other =
+        make_patterned_nchw(ai::TensorShape({3, kChannels, 2, 2}), 0.2f, -1.0f);
+    {
+        ai::NoGradGuard guard;
+        static_cast<void>(bn.forward(x_other));
+    }
+    const ai::Tensor dx = bn.backward(up);
+    AI_CHECK_MSG(dx.shape() == x_train.shape(),
+                 "NoGradGuard forward must preserve cached shape and state for backward");
+
+    // Verify eval() inference (affine-folded fast path) matches the exact double reference.
+    bn.set_training(false);
+    const ai::Tensor x_eval =
+        make_patterned_nchw(ai::TensorShape({2, kChannels, 3, 2}), 0.3f, 2.0f);
+    ai::Tensor y_eval_nograd;
+    {
+        ai::NoGradGuard guard;
+        y_eval_nograd = bn.forward(x_eval);
+    }
+    const ai::Tensor y_eval_grad = bn.forward(x_eval);
+    AI_CHECK_MSG(ai::test::tensors_approx_equal(y_eval_nograd, y_eval_grad, 1e-6f, 1e-6f),
+                 "eval NoGradGuard affine fold must match grad-enabled eval output");
+
+    const std::size_t spatial = 6;
+    for (std::size_t b = 0; b < 2; ++b) {
+        for (std::size_t c = 0; c < kChannels; ++c) {
+            const double mean_d = static_cast<double>(bn.running_mean().data()[c]);
+            const double var_d = static_cast<double>(bn.running_var().data()[c]);
+            const double inv_std_d = 1.0 / std::sqrt(var_d + static_cast<double>(bn.eps()));
+            const double gamma_d = static_cast<double>(bn.gamma().data.data()[c]);
+            const double beta_d = static_cast<double>(bn.beta().data.data()[c]);
+            for (std::size_t i = 0; i < spatial; ++i) {
+                const std::size_t idx = (b * kChannels + c) * spatial + i;
+                const double expected =
+                    ((static_cast<double>(x_eval.data()[idx]) - mean_d) * inv_std_d) * gamma_d +
+                    beta_d;
+                AI_CHECK_MSG(ai::test::approx_equal(
+                                 y_eval_nograd.data()[idx], static_cast<float>(expected), 1e-5f),
+                             "eval affine fold value mismatch against reference");
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -347,6 +406,7 @@ int main() {
     test_finite_difference_train_and_eval();
     test_checkpoint_round_trip();
     test_no_grad_mode_toggle_and_errors();
+    test_large_channels_eval_fold_and_nograd_cache_isolation();
 
     std::cout << "BatchNorm2D tests passed.\n";
     return 0;
