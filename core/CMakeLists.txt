@@ -49,6 +49,16 @@ if(AI_ENABLE_NATIVE_ARCH)
         target_compile_options(ai_core PUBLIC $<$<NOT:$<CONFIG:Debug>>:/arch:AVX2>)
     elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         target_compile_options(ai_core PUBLIC $<$<NOT:$<CONFIG:Debug>>:-march=native>)
+        if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            # Work around GCC Bug 54412: Win64 ABI guarantees 16-byte stack alignment while
+            # MinGW GCC may emit aligned 256-bit vmovdqa spills against %rsp under -march=native.
+            include(CheckCXXCompilerFlag)
+            check_cxx_compiler_flag("-Wa,-muse-unaligned-vector-move" AI_HAS_UNALIGNED_VECTOR_MOVE)
+            if(AI_HAS_UNALIGNED_VECTOR_MOVE)
+                target_compile_options(
+                    ai_core PUBLIC $<$<NOT:$<CONFIG:Debug>>:-Wa,-muse-unaligned-vector-move>)
+            endif()
+        endif()
     endif()
 endif()
 
