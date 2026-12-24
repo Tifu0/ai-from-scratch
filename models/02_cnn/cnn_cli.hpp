@@ -41,8 +41,8 @@ struct CLIConfig {
     CNNConfig cnn;                                  ///< Model architecture and seed config.
     OptimizerConfig optimizer;                      ///< Optimizer selection and hyperparameters.
     bool lr_explicit{false};  ///< True when --lr was explicitly provided on the command line.
-    TrainConfig train;                              ///< Batching, epoch count, and shuffle seed.
-    SchedulerType scheduler{SchedulerType::None};   ///< Optional per-epoch LR scheduler policy.
+    TrainConfig train;        ///< Batching, epoch count, and shuffle seed.
+    SchedulerType scheduler{SchedulerType::None};  ///< Optional per-epoch LR scheduler policy.
     bool augment{false};  ///< Enables training-only ImageDataset augmentation.
     std::optional<std::filesystem::path>
         save_checkpoint_path;  ///< Optional destination AICP v1 checkpoint path.

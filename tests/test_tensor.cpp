@@ -553,9 +553,9 @@ void test_batched_matmul_and_gradients() {
     {
         std::mt19937 rng(4242U);
         std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-        std::vector<float> a_vals(20 * 16 * 24);
-        std::vector<float> b_vals(20 * 24 * 12);
-        std::vector<float> u_vals(20 * 16 * 12);
+        std::vector<float> a_vals(std::size_t{20} * std::size_t{16} * std::size_t{24});
+        std::vector<float> b_vals(std::size_t{20} * std::size_t{24} * std::size_t{12});
+        std::vector<float> u_vals(std::size_t{20} * std::size_t{16} * std::size_t{12});
         for (float& v : a_vals) {
             v = dist(rng);
         }
