@@ -16,7 +16,7 @@ Stage 2 delivers a standalone static library (`ai_cnn_lib`) and CLI executable (
   - Dataset-decoupled `main.cpp` entrypoint supporting big-endian IDX (`mnist`, `fashion_mnist`, loaded directly in NCHW `(N, 1, rows, cols)` via `ai::MNISTLoader::load_nchw` in a single file open per input file without copying targets) and binary CIFAR-10 (`cifar10`, via `ai::CIFAR10Loader`), optional training-only `ai::ImageDataset` augmentation, checkpoint saving and strict resumption, per-epoch logging, and final test evaluation.
 - **Out of scope:**
   - Coupling `ai_core` to `models/`, coupling `models/01_mlp/` and `models/02_cnn/` directly to each other, or building `models/common/` when `-DAI_BUILD_MODELS=OFF`.
-  - Speculative abstractions (no generic architecture registry or factory templates, no extra CLI flags beyond the required Stage 2 surface).
+  - Speculative abstractions (no generic architecture registry or factory templates, no extra CLI flags beyond the required Stage 2 surface). In particular, `ai::Normalize` (`core/include/ai/transforms.hpp`) is implemented and tested as a reusable primitive in `ai_core` and is intentionally not exposed as a CLI flag in `ai_cnn` during Phase 2 (`main.cpp` delegates `[0, 1]` rescaling directly to the dataset loaders via `normalize = true`).
   - Multi-threaded prefetching, mixed precision, ONNX/export formats, or automatic dataset downloading.
 
 ## 2. Public API & Contracts
@@ -114,6 +114,7 @@ Namespace: `ai::cnn`
   - When `augment` is enabled, wraps only `train_dataset` in an `ai::ImageDataset` seeded deterministically from `config.train.seed` (never mutating base data or augmenting test evaluation):
     - `RandomCrop({image_h, image_w}, {pad, pad}, 0.0f)` where `pad` is `4` for `min(H, W) >= 32`, `2` for `min(H, W) >= 16`, and `1` otherwise.
     - `RandomHorizontalFlip(0.5f)` only for `fashion_mnist` and `cifar10`; omitted for `mnist` so digit orientation semantics are preserved.
+    - Per-channel `ai::Normalize` standardization is intentionally not chained or exposed as a CLI flag in `ai_cnn` during Phase 2; it remains available as a tested reusable primitive in `ai_core` for custom C++ pipelines.
   - Runs `train_cnn`, reports per-epoch loss, accuracy, learning rate, and elapsed wall-clock seconds, reports checkpoint saves, and prints final test evaluation loss and accuracy.
   - Catches `std::exception`, prints diagnostic message to `std::cerr`, and returns exit status `1`.
 

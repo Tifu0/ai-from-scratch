@@ -1,6 +1,6 @@
 # Feature: CNN Primitives, Pooling, Residual Blocks, and CIFAR-10 Image Pipeline
 
-- **Status:** `Draft`
+- **Status:** `Implemented`
 - **Target Headers:** `core/include/ai/spatial.hpp`, `core/include/ai/conv2d.hpp`, `core/include/ai/pooling.hpp`, `core/include/ai/blocks.hpp`, `core/include/ai/cifar10.hpp`, `core/include/ai/transforms.hpp`
 - **Target Sources:** `core/src/conv2d.cpp`, `core/src/pooling.cpp`, `core/src/blocks.cpp`, `core/src/cifar10.cpp`, `core/src/transforms.cpp`, `benchmarks/main.cpp`
 - **Target Tests:** `tests/test_conv2d.cpp`, `tests/test_pooling.cpp`, `tests/test_blocks.cpp`, `tests/test_cifar10.cpp`, `tests/test_transforms.cpp`
@@ -15,7 +15,7 @@ This specification defines the reusable, dataset-agnostic convolutional primitiv
   - `ai::ResidualBlock`: `Conv -> BN -> Act -> Conv -> BN + Skip` block with automatic `1x1` projection + `BatchNorm2D` when channel counts differ or `stride != 1`.
   - `ai::CIFAR10Loader`: portable binary loader for CIFAR-10 `3073`-byte records yielding `ai::TensorDataset` with `(N, 3, 32, 32)` `NCHW` inputs.
   - `ai::ImageTransform`, `ai::Normalize`, `ai::RandomHorizontalFlip`, `ai::RandomCrop`, and `ai::ImageDataset`: composable transform pipeline driven by a single explicit `std::mt19937` seed.
-  - `Conv2D` micro-benchmarks in `ai_bench` (`benchmarks/main.cpp`) comparing `1x1` fast-path against `1x1` `im2col` (same FLOPs via `dilation = 2`) and `3x3` `im2col`.
+  - `Conv2D` micro-benchmarks in `ai_bench` (`benchmarks/main.cpp`) comparing `1x1` fast-path against direct `ai::detail::conv2d_forward_im2col` / `conv2d_backward_im2col` (same FLOPs without dilation workarounds) and `3x3` `im2col`.
 - **Out of scope:**
   - Full CNN model architectures and training loops under `models/02_cnn/`.
   - Grouped/depthwise convolution, transposed convolution, dilated pooling, NHWC layout, PNG/JPEG decoding, or multi-threaded dataset prefetching.
@@ -205,6 +205,6 @@ Namespace: `ai`
   - `tests/test_cifar10.cpp`: RAII temp directory with synthetic `3073`-byte binary batch files; verifies planar RGB `NCHW` ordering, `[0, 1]` and `[0, 255]` scaling, `max_samples`, `load_train` (`1..5`), `load_test`, `load_batches`, `DataLoader` composition, and all corrupt/truncated/trailing-byte/invalid-label/non-regular-file errors.
   - `tests/test_transforms.cpp`: `Normalize` exact values and invariance to RNG, `RandomHorizontalFlip` (`p = 0`, `p = 0.5`, `p = 1`), `RandomCrop` (with/without padding, custom `pad_value`, no-op fast-path, `sample_shape()` update in `ImageDataset`), exact reproducibility for identical seeds, divergence across distinct seeds, non-mutation of base `TensorDataset`, and error paths (plus compile-time rvalue `static_assert`).
 - **Benchmark (`benchmarks/main.cpp`):**
-  - Add `Conv2D` forward/backward median timings for `3x3` (`B=32, C=32->64, 16x16, pad=1`), `1x1` fast-path (`B=32, C=64->128, 16x16`), and `1x1` via `ai::detail::conv2d_forward_im2col` / `conv2d_backward_im2col` (`B=32, C=64->128, 16x16`), empirically confirming `1x1` fast-path outperforms `im2col`.
+  - Add `Conv2D` forward/backward median timings for `3x3` (`B=32, C=32->64, 16x16, pad=1`), and `1x1` fast-path vs `ai::detail::conv2d_forward_im2col` / `conv2d_backward_im2col` at both `(B=32, C=64->128, 16x16)` and `(B=16, C=64->16, 56x56)`, empirically confirming `1x1` fast-path outperforms `im2col`.
 - **Quality gate:**
   - Debug strict `-Werror`, Release `-DAI_ENABLE_NATIVE_ARCH=ON`, core-only `-DAI_BUILD_MODELS=OFF`, `doxygen Doxyfile` (0 warnings), `clang-format` on changed lines, and 100% `ctest --output-on-failure`.

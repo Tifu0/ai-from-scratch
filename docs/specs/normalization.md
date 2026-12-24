@@ -1,6 +1,6 @@
 # Feature: BatchNorm2D Spatial Normalization Layer
 
-- **Status:** `Draft`
+- **Status:** `Implemented`
 - **Target Header:** `core/include/ai/normalization.hpp`
 - **Target Source:** `core/src/normalization.cpp`
 - **Target Tests:** `tests/test_normalization.cpp`
