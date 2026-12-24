@@ -1,12 +1,13 @@
 #include "ai/blocks.hpp"
 #include "ai/serialization.hpp"
 #include "grad_check.hpp"
+#include "test_io_helpers.hpp"
 #include "test_utils.hpp"
 
 #include <cstddef>
-#include <filesystem>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 
 namespace {
@@ -17,19 +18,6 @@ static_assert(!std::is_copy_constructible_v<ai::ResidualBlock>,
               "ai::ResidualBlock must not be copy-constructible");
 static_assert(!std::is_move_constructible_v<ai::ResidualBlock>,
               "ai::ResidualBlock must not be move-constructible");
-
-struct TempDir {
-    std::filesystem::path path;
-    TempDir() {
-        path = std::filesystem::temp_directory_path() / "ai_from_scratch_blocks_test";
-        std::filesystem::remove_all(path);
-        std::filesystem::create_directories(path);
-    }
-    ~TempDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(path, ec);
-    }
-};
 
 ai::Tensor make_patterned(const ai::TensorShape& shape, float scale, float offset) {
     ai::Tensor t(shape);
@@ -82,13 +70,29 @@ void run_block_grad_check(Eigen::Index c_in,
 
     // Use smooth SiLU activation so finite differences never cross ReLU kinks.
     ai::ResidualBlock block(c_in, c_out, 314U, stride, ai::ActivationType::SiLU, 1e-3f, 0.1f);
+    auto named = block.named_parameters();
+    const std::size_t expected_params = block.has_projection() ? 9U : 6U;
+    AI_CHECK_MSG(named.size() == expected_params, "unexpected ResidualBlock parameter count");
+
+    // Assign non-trivial affine parameters to every BatchNorm2D child before checking gradients.
+    for (std::size_t idx = 0; idx < named.size(); ++idx) {
+        const auto& [name, param] = named[idx];
+        if (name.ends_with(".gamma")) {
+            param->data =
+                make_patterned(param->shape(), 0.2f, 0.9f + 0.05f * static_cast<float>(idx));
+        } else if (name.ends_with(".beta")) {
+            param->data =
+                make_patterned(param->shape(), 0.15f, -0.1f + 0.03f * static_cast<float>(idx));
+        }
+    }
+
     ai::Tensor x = make_patterned(shape, 0.15f, 0.1f);
     block.zero_grad();
     const ai::Tensor y = block.forward(x);
     const ai::Tensor up = make_patterned(y.shape(), 0.1f, -0.02f);
     const ai::Tensor dx = block.backward(up);
 
-    // Check input gradient and representative parameter gradients (first conv and last bn).
+    // Check input gradient and every trainable parameter gradient (including optional downsample branch).
     ai::test::check_finite_diff(
         x,
         dx,
@@ -98,27 +102,17 @@ void run_block_grad_check(Eigen::Index c_in,
         kRelTol,
         msg);
 
-    auto params = block.parameters();
-    const ai::Tensor d_first_w = params[0]->grad.clone();
-    ai::test::check_finite_diff(
-        params[0]->data,
-        d_first_w,
-        [&]() { return ai::test::weighted_loss(block.forward(x), up); },
-        kEps,
-        kAbsTol,
-        kRelTol,
-        msg);
-    if (block.has_projection()) {
-        // Projection conv weight is index 6 (after conv1, bn1, conv2, bn2).
-        const ai::Tensor d_proj_w = params[6]->grad.clone();
+    for (auto& [name, param] : named) {
+        const ai::Tensor analytic_grad = param->grad.clone();
+        const std::string param_msg = std::string(msg) + " (" + name + ")";
         ai::test::check_finite_diff(
-            params[6]->data,
-            d_proj_w,
+            param->data,
+            analytic_grad,
             [&]() { return ai::test::weighted_loss(block.forward(x), up); },
             kEps,
             kAbsTol,
             kRelTol,
-            msg);
+            param_msg.c_str());
     }
 }
 
@@ -133,8 +127,8 @@ void test_finite_difference_gradients() {
 }
 
 void test_checkpoint_no_grad_and_errors() {
-    TempDir tmp;
-    const auto path = tmp.path / "resblock.aicp";
+    ai::test::TempDirGuard tmp("blocks");
+    const auto path = tmp.path() / "resblock.aicp";
 
     ai::ResidualBlock src(2, 4, 99U, 2, ai::ActivationType::ReLU);
     const ai::Tensor x = make_patterned(ai::TensorShape({2, 2, 4, 4}), 0.2f, 0.3f);

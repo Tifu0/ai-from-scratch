@@ -1,10 +1,11 @@
 #include "ai/normalization.hpp"
 #include "validation.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <stdexcept>
-#include <utility>
 
 namespace ai {
 
@@ -44,6 +45,8 @@ void validate_parameter_invariant(const Parameter& param,
     }
 }
 
+constexpr Eigen::Index kStackChannelLimit = 64;
+
 void write_normalized_channel(Eigen::Index batch,
                               Eigen::Index channels,
                               Eigen::Index channel,
@@ -55,23 +58,32 @@ void write_normalized_channel(Eigen::Index batch,
                               double inv_std_d,
                               double gamma_d,
                               double beta_d) {
+    const double scale_d = gamma_d * inv_std_d;
     for (Eigen::Index b = 0; b < batch; ++b) {
         const Eigen::Index plane_offset = (b * channels + channel) * spatial;
-        const float* src_plane = src_ptr + plane_offset;
-        float* out_plane = out_ptr + plane_offset;
+        const Eigen::Map<const Eigen::ArrayXf> src_arr(src_ptr + plane_offset, spatial);
+        Eigen::Map<Eigen::ArrayXf> out_arr(out_ptr + plane_offset, spatial);
         if (xhat_base != nullptr) {
-            float* xhat_plane = xhat_base + plane_offset;
-            for (Eigen::Index i = 0; i < spatial; ++i) {
-                const double xhat_d = (static_cast<double>(src_plane[i]) - mean_d) * inv_std_d;
-                xhat_plane[i] = static_cast<float>(xhat_d);
-                out_plane[i] = static_cast<float>(gamma_d * xhat_d + beta_d);
-            }
-        } else {
-            for (Eigen::Index i = 0; i < spatial; ++i) {
-                const double xhat_d = (static_cast<double>(src_plane[i]) - mean_d) * inv_std_d;
-                out_plane[i] = static_cast<float>(gamma_d * xhat_d + beta_d);
-            }
+            Eigen::Map<Eigen::ArrayXf> xhat_arr(xhat_base + plane_offset, spatial);
+            xhat_arr = ((src_arr.cast<double>() - mean_d) * inv_std_d).cast<float>();
         }
+        out_arr = ((src_arr.cast<double>() - mean_d) * scale_d + beta_d).cast<float>();
+    }
+}
+
+void write_eval_folded_channel(Eigen::Index batch,
+                               Eigen::Index channels,
+                               Eigen::Index channel,
+                               Eigen::Index spatial,
+                               const float* src_ptr,
+                               float* out_ptr,
+                               double scale_d,
+                               double shift_d) {
+    for (Eigen::Index b = 0; b < batch; ++b) {
+        const Eigen::Index plane_offset = (b * channels + channel) * spatial;
+        const Eigen::Map<const Eigen::ArrayXf> src_arr(src_ptr + plane_offset, spatial);
+        Eigen::Map<Eigen::ArrayXf> out_arr(out_ptr + plane_offset, spatial);
+        out_arr = (src_arr.cast<double>() * scale_d + shift_d).cast<float>();
     }
 }
 
@@ -127,7 +139,16 @@ Tensor BatchNorm2D::forward(const Tensor& input) {
     const double m_d = static_cast<double>(m_u);
     const double eps_d = static_cast<double>(eps_);
 
-    std::vector<double> inv_std(expected_channels);
+    std::array<double, static_cast<std::size_t>(kStackChannelLimit)> stack_inv_std{};
+    double* inv_std_ptr = nullptr;
+    if (channels <= kStackChannelLimit) {
+        inv_std_ptr = stack_inv_std.data();
+    } else {
+        if (inv_std_scratch_.size() != expected_channels) {
+            inv_std_scratch_.resize(expected_channels);
+        }
+        inv_std_ptr = inv_std_scratch_.data();
+    }
     const float* rm_read_ptr = running_mean_.data();
     const float* rv_read_ptr = running_var_.data();
     if (!training) {
@@ -143,7 +164,7 @@ Tensor BatchNorm2D::forward(const Tensor& input) {
                 throw std::logic_error(
                     "BatchNorm2D::forward requires running_var[c] + eps > 0 in eval mode");
             }
-            inv_std[static_cast<std::size_t>(c)] = 1.0 / std::sqrt(denom);
+            inv_std_ptr[c] = 1.0 / std::sqrt(denom);
         }
     }
 
@@ -160,7 +181,6 @@ Tensor BatchNorm2D::forward(const Tensor& input) {
     float* out_ptr = output.data();
     const float* gamma_ptr = gamma_.data.data();
     const float* beta_ptr = beta_.data.data();
-    double* inv_std_ptr = inv_std.data();
 
     if (training) {
         float* rm_ptr = running_mean_.data();
@@ -176,19 +196,16 @@ Tensor BatchNorm2D::forward(const Tensor& input) {
             double sum = 0.0;
             for (Eigen::Index b = 0; b < batch; ++b) {
                 const float* src_plane = src_ptr + (b * channels + c) * spatial;
-                for (Eigen::Index i = 0; i < spatial; ++i) {
-                    sum += static_cast<double>(src_plane[i]);
-                }
+                const Eigen::Map<const Eigen::ArrayXf> plane(src_plane, spatial);
+                sum += plane.cast<double>().sum();
             }
             const double mean_d = sum / m_d;
 
             double sum_sq = 0.0;
             for (Eigen::Index b = 0; b < batch; ++b) {
                 const float* src_plane = src_ptr + (b * channels + c) * spatial;
-                for (Eigen::Index i = 0; i < spatial; ++i) {
-                    const double diff = static_cast<double>(src_plane[i]) - mean_d;
-                    sum_sq += diff * diff;
-                }
+                const Eigen::Map<const Eigen::ArrayXf> plane(src_plane, spatial);
+                sum_sq += (plane.cast<double>() - mean_d).square().sum();
             }
             const double var_biased = sum_sq / m_d;
             const double var_unbiased = sum_sq / unbiased_denom;
@@ -229,22 +246,32 @@ Tensor BatchNorm2D::forward(const Tensor& input) {
             const double inv_std_d = inv_std_ptr[c];
             const double gamma_d = static_cast<double>(gamma_ptr[c]);
             const double beta_d = static_cast<double>(beta_ptr[c]);
-            write_normalized_channel(batch,
-                                     channels,
-                                     c,
-                                     spatial,
-                                     src_ptr,
-                                     out_ptr,
-                                     xhat_base,
-                                     mean_d,
-                                     inv_std_d,
-                                     gamma_d,
-                                     beta_d);
+            if (xhat_base != nullptr) {
+                write_normalized_channel(batch,
+                                         channels,
+                                         c,
+                                         spatial,
+                                         src_ptr,
+                                         out_ptr,
+                                         xhat_base,
+                                         mean_d,
+                                         inv_std_d,
+                                         gamma_d,
+                                         beta_d);
+            } else {
+                const double scale_d = gamma_d * inv_std_d;
+                const double shift_d = beta_d - mean_d * scale_d;
+                write_eval_folded_channel(
+                    batch, channels, c, spatial, src_ptr, out_ptr, scale_d, shift_d);
+            }
         }
     }
 
     if (grad_enabled) {
-        cached_inv_std_ = std::move(inv_std);
+        if (cached_inv_std_.size() != expected_channels) {
+            cached_inv_std_.resize(expected_channels);
+        }
+        std::copy_n(inv_std_ptr, expected_channels, cached_inv_std_.data());
         cached_shape_ = src.shape();
         last_forward_was_training_ = training;
     }

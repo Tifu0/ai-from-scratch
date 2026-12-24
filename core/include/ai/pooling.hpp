@@ -27,7 +27,9 @@ public:
      * @brief Constructs a MaxPool2D layer.
      * @param kernel_size Pooling window extent (h, w); both axes must be > 0.
      * @param stride Step size (h, w); defaults to kernel_size when std::nullopt. Both axes must be > 0.
-     * @param padding Zero-padding width (h, w); each axis must satisfy 0 <= padding <= kernel_size / 2.
+     * @param padding Spatial padding width (h, w); out-of-bounds positions are excluded from the
+     *        maximum (equivalent to `-inf` padding, matching PyTorch). Each axis must satisfy
+     *        `0 <= padding <= kernel_size / 2`.
      * @throws std::invalid_argument If kernel_size <= 0, stride <= 0, padding < 0, or
      *         padding > kernel_size / 2 on either spatial axis.
      */

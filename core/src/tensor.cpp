@@ -7,6 +7,10 @@
 #include <string>
 #include <utility>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 namespace ai {
 
 namespace {
@@ -134,6 +138,17 @@ void validate_batched_matmul_pair(const Tensor& lhs,
     }
 }
 
+#ifdef _OPENMP
+int compute_batch_threads(Eigen::Index batch_count) noexcept {
+    if (batch_count > 1) {
+        const int max_threads = omp_get_max_threads();
+        const Eigen::Index capped = static_cast<Eigen::Index>(max_threads > 0 ? max_threads : 1);
+        return static_cast<int>(std::min<Eigen::Index>(batch_count, capped));
+    }
+    return 1;
+}
+#endif
+
 }  // namespace
 
 TensorShape::TensorShape(std::initializer_list<std::size_t> dims_list) {
@@ -258,6 +273,20 @@ BasicTensor<Scalar>::BasicTensor(const TensorShape& shape, std::vector<Scalar> d
     if (shape_.numel() > 0) {
         storage_ = std::make_shared<StorageVector>(data_vec.begin(), data_vec.end());
     }
+}
+
+template <typename Scalar>
+    requires(std::same_as<Scalar, float> || std::same_as<Scalar, std::int32_t>)
+BasicTensor<Scalar> BasicTensor<Scalar>::uninitialized(const TensorShape& shape) {
+    BasicTensor<Scalar> out;
+    out.shape_ = shape;
+    out.strides_ = shape.row_major_strides();
+    out.offset_ = 0;
+    out.contiguous_ = true;
+    if (shape.numel() > 0) {
+        out.storage_ = std::make_shared<StorageVector>(shape.numel());
+    }
+    return out;
 }
 
 template <typename Scalar>
@@ -726,11 +755,18 @@ Tensor batched_matmul(const Tensor& lhs, const Tensor& rhs) {
     const float* a_ptr = a.data();
     const float* b_ptr = b.data();
     float* out_ptr = out.data();
+    const Eigen::Index batch_count_i = static_cast<Eigen::Index>(batch_count);
 
-    for (std::size_t batch = 0; batch < batch_count; ++batch) {
-        const Eigen::Map<const RowMajorMatrixXf> a_mat(a_ptr + batch * a_step, m, k);
-        const Eigen::Map<const RowMajorMatrixXf> b_mat(b_ptr + batch * b_step, k, n);
-        Eigen::Map<RowMajorMatrixXf> out_mat(out_ptr + batch * out_step, m, n);
+    // Parallelize over batch so Eigen skips nested OpenMP inside small per-slice GEMMs.
+#ifdef _OPENMP
+    const int num_threads = compute_batch_threads(batch_count_i);
+#pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1)
+#endif
+    for (Eigen::Index batch = 0; batch < batch_count_i; ++batch) {
+        const std::size_t batch_u = static_cast<std::size_t>(batch);
+        const Eigen::Map<const RowMajorMatrixXf> a_mat(a_ptr + batch_u * a_step, m, k);
+        const Eigen::Map<const RowMajorMatrixXf> b_mat(b_ptr + batch_u * b_step, k, n);
+        Eigen::Map<RowMajorMatrixXf> out_mat(out_ptr + batch_u * out_step, m, n);
         out_mat.noalias() = a_mat * b_mat;
     }
 
@@ -787,13 +823,20 @@ BatchedMatmulGrads batched_matmul_backward(const Tensor& grad_output,
     const float* b_ptr = b.data();
     float* da_ptr = grads.d_lhs.data();
     float* db_ptr = grads.d_rhs.data();
+    const Eigen::Index batch_count_i = static_cast<Eigen::Index>(batch_count);
 
-    for (std::size_t batch = 0; batch < batch_count; ++batch) {
-        const Eigen::Map<const RowMajorMatrixXf> dy_mat(dy_ptr + batch * dy_step, m, n);
-        const Eigen::Map<const RowMajorMatrixXf> a_mat(a_ptr + batch * a_step, m, k);
-        const Eigen::Map<const RowMajorMatrixXf> b_mat(b_ptr + batch * b_step, k, n);
-        Eigen::Map<RowMajorMatrixXf> da_mat(da_ptr + batch * a_step, m, k);
-        Eigen::Map<RowMajorMatrixXf> db_mat(db_ptr + batch * b_step, k, n);
+    // Parallelize over batch so Eigen skips nested OpenMP inside small per-slice GEMMs.
+#ifdef _OPENMP
+    const int num_threads = compute_batch_threads(batch_count_i);
+#pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1)
+#endif
+    for (Eigen::Index batch = 0; batch < batch_count_i; ++batch) {
+        const std::size_t batch_u = static_cast<std::size_t>(batch);
+        const Eigen::Map<const RowMajorMatrixXf> dy_mat(dy_ptr + batch_u * dy_step, m, n);
+        const Eigen::Map<const RowMajorMatrixXf> a_mat(a_ptr + batch_u * a_step, m, k);
+        const Eigen::Map<const RowMajorMatrixXf> b_mat(b_ptr + batch_u * b_step, k, n);
+        Eigen::Map<RowMajorMatrixXf> da_mat(da_ptr + batch_u * a_step, m, k);
+        Eigen::Map<RowMajorMatrixXf> db_mat(db_ptr + batch_u * b_step, k, n);
 
         da_mat.noalias() = dy_mat * b_mat.transpose();
         db_mat.noalias() = a_mat.transpose() * dy_mat;
@@ -801,5 +844,16 @@ BatchedMatmulGrads batched_matmul_backward(const Tensor& grad_output,
 
     return grads;
 }
+
+#ifdef _OPENMP
+int compute_batch_threads(Eigen::Index batch_count) noexcept {
+    if (batch_count > 1) {
+        const int max_threads = omp_get_max_threads();
+        const Eigen::Index capped = static_cast<Eigen::Index>(max_threads > 0 ? max_threads : 1);
+        return static_cast<int>(std::min<Eigen::Index>(batch_count, capped));
+    }
+    return 1;
+}
+#endif
 
 }  // namespace ai

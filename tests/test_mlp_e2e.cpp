@@ -1,13 +1,12 @@
+#include "test_io_helpers.hpp"
 #include "test_utils.hpp"
 
-#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
-#include <system_error>
 #include <vector>
 
 #ifdef _WIN32
@@ -23,72 +22,12 @@
 
 namespace {
 
-class TempDirGuard {
-public:
-    TempDirGuard() {
-        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        path_ = std::filesystem::temp_directory_path() /
-                ("ai_mlp_e2e_test_" + std::to_string(stamp));
-        std::filesystem::create_directories(path_);
-    }
-
-    ~TempDirGuard() noexcept {
-        std::error_code ec;
-        std::filesystem::remove_all(path_, ec);
-    }
-
-    TempDirGuard(const TempDirGuard&) = delete;
-    TempDirGuard& operator=(const TempDirGuard&) = delete;
-    TempDirGuard(TempDirGuard&&) = delete;
-    TempDirGuard& operator=(TempDirGuard&&) = delete;
-
-    const std::filesystem::path& path() const noexcept {
-        return path_;
-    }
-
-    std::filesystem::path file(const std::string& name) const {
-        return path_ / name;
-    }
-
-private:
-    std::filesystem::path path_;
-};
-
-void write_be_u32(std::ofstream& out, std::uint32_t value) {
-    const unsigned char bytes[4] = {
-        static_cast<unsigned char>((value >> 24) & 0xFFu),
-        static_cast<unsigned char>((value >> 16) & 0xFFu),
-        static_cast<unsigned char>((value >> 8) & 0xFFu),
-        static_cast<unsigned char>(value & 0xFFu),
-    };
-    out.write(reinterpret_cast<const char*>(bytes), 4);
-}
-
-void write_idx_images(const std::filesystem::path& path,
-                      std::uint32_t count,
-                      std::uint32_t rows,
-                      std::uint32_t cols,
-                      const std::vector<std::uint8_t>& pixels) {
-    AI_CHECK_MSG(pixels.size() == static_cast<std::size_t>(count) * rows * cols,
-                 "Synthetic image pixel size mismatch");
-    std::ofstream out(path, std::ios::binary);
-    AI_CHECK_MSG(out.is_open(), "Failed to open synthetic IDX image file");
-    write_be_u32(out, 0x00000803u);
-    write_be_u32(out, count);
-    write_be_u32(out, rows);
-    write_be_u32(out, cols);
-    out.write(reinterpret_cast<const char*>(pixels.data()),
-              static_cast<std::streamsize>(pixels.size()));
-    out.flush();
-    AI_CHECK_MSG(out.good(), "Failed to flush synthetic IDX image file");
-}
-
 void write_idx_labels(const std::filesystem::path& path,
                       const std::vector<std::uint8_t>& labels) {
     std::ofstream out(path, std::ios::binary);
     AI_CHECK_MSG(out.is_open(), "Failed to open synthetic IDX label file");
-    write_be_u32(out, 0x00000801u);
-    write_be_u32(out, static_cast<std::uint32_t>(labels.size()));
+    ai::test::write_be_u32(out, 0x00000801u);
+    ai::test::write_be_u32(out, static_cast<std::uint32_t>(labels.size()));
     out.write(reinterpret_cast<const char*>(labels.data()),
               static_cast<std::streamsize>(labels.size()));
     out.flush();
@@ -246,18 +185,18 @@ void populate_synthetic_dataset(const std::filesystem::path& dir,
         return px;
     };
 
-    write_idx_images(dir / "train-images-idx3-ubyte",
-                     static_cast<std::uint32_t>(train_labels.size()),
-                     2u,
-                     2u,
-                     make_pixels(train_labels));
+    ai::test::write_idx_images(dir / "train-images-idx3-ubyte",
+                               static_cast<std::uint32_t>(train_labels.size()),
+                               2u,
+                               2u,
+                               make_pixels(train_labels));
     write_idx_labels(dir / "train-labels-idx1-ubyte", train_labels);
 
-    write_idx_images(dir / "t10k-images-idx3-ubyte",
-                     static_cast<std::uint32_t>(test_labels.size()),
-                     2u,
-                     2u,
-                     make_pixels(test_labels));
+    ai::test::write_idx_images(dir / "t10k-images-idx3-ubyte",
+                               static_cast<std::uint32_t>(test_labels.size()),
+                               2u,
+                               2u,
+                               make_pixels(test_labels));
     write_idx_labels(dir / "t10k-labels-idx1-ubyte", test_labels);
 }
 
@@ -269,7 +208,7 @@ int main(int argc, char* argv[]) {
     const std::filesystem::path exe_path(argv[1]);
     AI_CHECK_MSG(std::filesystem::exists(exe_path), "ai_mlp executable path must exist");
 
-    TempDirGuard tmp;
+    ai::test::TempDirGuard tmp("mlp_e2e");
 
     // 1. --help exits 0 and prints usage options.
     {

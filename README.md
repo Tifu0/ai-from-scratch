@@ -25,6 +25,27 @@ Phase 1 delivers a standalone, mathematically verified tensor/layer core library
 - **Topology & Wrapper (`mlp_model.hpp`, `mlp_trainer.hpp`):** `MLPConfig` and `build_mlp` composing arbitrary hidden layer widths (including linear baselines with `--hidden none`), activation selection, optional per-layer `Dropout`, and `train_mlp` delegating to `ai::fit`.
 - **CLI Executable (`ai_mlp`):** Strict decimal/integer CLI parser (`mlp_cli.hpp`), automatic inference of `input_dim` from image dimensions and `num_classes` from training labels, pre-Epoch-1 label-range validation, and formatted per-epoch training and final test evaluation summaries.
 
+## What Is Implemented (Phase 1.5)
+
+Phase 1.5 upgrades `ai_core` with training foundations, an N-D Row-Major tensor backend, portable binary checkpointing, expanded CI/tooling, and an optional micro-benchmark suite (`ai_bench`).
+
+- **Training Foundations (`module.hpp`, `optimizers.hpp`, `schedulers.hpp`, `losses.hpp`, `metrics.hpp`, `trainer.hpp`):** Thread-local RAII `NoGradGuard` with cache-skipping forward passes across Stage 1 modules and `evaluate()`, multi-group `ParamGroup` (`lr`/`weight_decay`), `clip_grad_norm` / `clip_grad_value`, LR schedulers (`StepLR`, `LinearWarmup`, `CosineAnnealingLR`, `WarmupCosineLR`), `ignore_index` / `label_smoothing`, gradient accumulation (`grad_accum_steps`), `max_grad_norm`, and `StepCallback` in `ai::fit`.
+- **N-D Row-Major Tensor System (`tensor.hpp`, `sequential.hpp`):** Stack-allocated `TensorShape` (rank `0..8`), 64-byte-aligned `Tensor` / `IntTensor` (including `uninitialized()` write-only allocation), O(1) zero-copy views (`view`, `reshape`, `permute`, `slice`, `Eigen::Map`), `ModuleList` / `Residual` containers, and OpenMP batch-parallelized 3D/4D `batched_matmul` / `batched_matmul_backward`.
+- **Discovery, Checkpoints, Tooling & Benchmarks (`module.hpp`, `serialization.hpp`, `benchmarks/`):** `Module::buffers()`, deduplicated dotted `named_parameters()` / `named_buffers()`, portable little-endian `AICP` v1 binary checkpointing with CRC32 and Strong Exception Guarantee (`ai::io::save_checkpoint` / `load_checkpoint`), `Doxyfile`/`.clang-tidy` coverage across `models/`, CI `format-lint`, and optional `ai_bench`.
+
+## What Is Implemented (Phase 2)
+
+Phase 2 delivers vectorized spatial/CNN primitives in `ai_core` and a standalone Stage 2 CNN library and CLI (`ai_cnn_lib`, `ai_cnn`) alongside shared CLI/seed utilities (`ai_models_common`).
+
+### Core CNN & Image Pipeline (`ai_core`)
+- **Spatial Layers (`spatial.hpp`, `conv2d.hpp`, `pooling.hpp`, `blocks.hpp`):** `Size2D`, `Conv2D` (arbitrary kernel/stride/padding/dilation, reusable `im2col`/`col2im` and per-thread backward gradient workspaces, `1x1` direct-GEMM fast-path, OpenMP sample parallelism), `MaxPool2D`, `AvgPool2D`, `AdaptiveAvgPool2D`, zero-copy `Flatten`, and `ResidualBlock` (in-place skip accumulation with automatic `1x1` projection).
+- **Spatial Normalization (`normalization.hpp`):** `BatchNorm2D` with `double`-precision two-pass reductions, Eigen-vectorized channel normalization, OpenMP channel parallelism, `running_mean`/`running_var` buffers, and eval-mode affine folding under `NoGradGuard`.
+- **Image Loaders & Transforms (`data.hpp`, `cifar10.hpp`, `transforms.hpp`):** Single-open `MNISTLoader::load_nchw`, hardened `CIFAR10Loader` (`3073`-byte records into `(N, 3, 32, 32)` with `Tensor::uninitialized`), `ImageDataset` (deterministic RNG, rvalue protection), `RandomCrop`, `RandomHorizontalFlip`, and `Normalize`. `ai::Normalize` is implemented and tested as a reusable `ai_core` primitive and is intentionally not exposed as a CLI flag in `ai_cnn` during Phase 2.
+
+### Stage 2 CNN (`models/02_cnn/`) & Shared Helpers (`models/common/`)
+- **Architectures & Trainer (`cnn_model.hpp`, `cnn_trainer.hpp`):** `build_cnn` (`lenet`, `convnet`, `mini_resnet`), `build_scheduler` (`CosineAnnealingLR`, `StepLR`), and `train_cnn` delegating to `ai::fit` with best-loss atomic `AICP` v1 checkpointing.
+- **CLI & Shared Utilities (`cnn_cli.hpp`, `models/common/`):** Strict parsing, dataset resolution, `AICP` metadata-checked `--resume` (with warnings on overridden `--lr` and exhausted `CosineAnnealingLR`), and `ai_models_common` sharing CLI parsers and SplitMix32 seed derivation across `ai_mlp` and `ai_cnn`.
+
 ## Repository Structure
 
 ```text
@@ -36,13 +57,17 @@ ai-from-scratch/
 ├── CMakeLists.txt          # Root configuration (C++20, Eigen3, CTest, SIMD/OpenMP options)
 ├── Doxyfile                # Strict public-header Doxygen check (WARN_AS_ERROR = YES)
 ├── README.md
-├── docs/specs/             # Spec-First architectural contracts (13 implemented specs)
+├── docs/specs/             # Spec-First architectural contracts (19 implemented specs)
+├── benchmarks/             # Optional ai_bench micro-benchmark executable (AI_BUILD_BENCHMARKS)
+│   ├── CMakeLists.txt
+│   └── main.cpp
 ├── core/                   # Shared static library (ai::core)
 │   ├── CMakeLists.txt
 │   ├── include/ai/         # Public headers
 │   └── src/                # Implementation
 ├── models/                 # Stage executables and libraries
 │   ├── CMakeLists.txt
+│   ├── common/             # Shared CLI and SplitMix32 seed helpers (ai_models_common)
 │   ├── 01_mlp/             # Stage 1 configurable MLP library and CLI (ai_mlp_lib, ai_mlp)
 │   ├── 02_cnn/             # Stage 2 configurable CNN library and CLI (ai_cnn_lib, ai_cnn)
 │   ├── 03_rnn_attention/
@@ -95,8 +120,9 @@ cmake --build build --parallel
 | :--- | :---: | :--- |
 | `AI_BUILD_TESTS` | `ON` | Build unit, finite-difference gradient, and E2E CTest targets. |
 | `AI_BUILD_MODELS` | `ON` | Build model stage executables under `models/`. |
+| `AI_BUILD_BENCHMARKS` | `OFF` | Build optional `ai_bench` micro-benchmark executable under `benchmarks/`. |
 | `AI_ENABLE_NATIVE_ARCH` | `OFF` | Enable native ISA flags (`-march=native` / `/arch:AVX2`) in non-Debug builds. |
-| `AI_ENABLE_OPENMP` | `OFF` | Link `OpenMP::OpenMP_CXX` to `ai_core` for Eigen multi-threaded GEMM. |
+| `AI_ENABLE_OPENMP` | `OFF` | Link `OpenMP::OpenMP_CXX` to `ai_core` for Eigen multi-threaded GEMM and parallel loops. |
 
 ## Stage 1 MLP User Guide (`ai_mlp`)
 
@@ -201,7 +227,7 @@ Measured locally (`Release` with `-DAI_ENABLE_NATIVE_ARCH=ON`, `hidden=256,128`,
 `ai_cnn` builds three NCHW architectures (`lenet`, `convnet`, `mini_resnet`) directly over `ai_core` spatial layers (`Conv2D`, `AvgPool2D`, `MaxPool2D`, `AdaptiveAvgPool2D`, `BatchNorm2D`, `ResidualBlock`, `Flatten`, `Linear`) without coupling model construction to dataset loaders:
 - **`mnist` / `fashion_mnist`:** Loads raw big-endian IDX binary files from `--data-dir` (default: `data/mnist` or `data/fashion_mnist`), reshapes `(N, rows * cols)` zero-copy to `(N, 1, rows, cols)`, and infers `num_classes` from training labels with upfront validation.
 - **`cifar10`:** Loads binary batch files (`data_batch_1..5.bin`, `test_batch.bin`) from `--data-dir` (default: `data/cifar10`) via `ai::CIFAR10Loader` as `(N, 3, 32, 32)` with 10 classes.
-- **`--augment`:** Wraps only the training split in `ai::ImageDataset` (`RandomCrop`; adds `RandomHorizontalFlip(0.5)` on `fashion_mnist` and `cifar10`, omitted on `mnist` to preserve digit orientation).
+- **`--augment`:** Wraps only the training split in `ai::ImageDataset` (`RandomCrop`; adds `RandomHorizontalFlip(0.5)` on `fashion_mnist` and `cifar10`, omitted on `mnist` to preserve digit orientation). Per-channel `ai::Normalize` standardization is implemented and tested as a reusable primitive in `ai_core` (`transforms.hpp`) and is intentionally not exposed as a CLI flag in `ai_cnn` during Phase 2.
 
 ### 2. Running Examples
 
@@ -255,6 +281,48 @@ Measured locally in `Release` with `-DAI_ENABLE_NATIVE_ARCH=ON` (GNU 14.2.0 MinG
 | **Fashion-MNIST** (`60k / 10k`) | `lenet` | `1e-3` | `0.3250` | `88.22%` | `0.3530` | **`87.16%`** (`8716/10000`) | `9.94–12.34 s` |
 | **Fashion-MNIST** (`10k / 2k`) | `convnet` | `3e-3` | `0.4909` | `82.95%` | `0.4993` | **`82.25%`** (`1645/2000`) | `4.77–6.63 s` |
 | **MNIST** (`10k / 2k`) | `mini_resnet` | `3e-3` | `0.0745` | `98.25%` | `0.1009` | **`96.75%`** (`1935/2000`) | `24.04–26.07 s` |
+
+## Core Micro-Benchmark Baseline (`ai_bench`)
+
+Traceable baseline measured locally on **AMD Ryzen 5 7535HS** (6 cores / 12 logical threads), **MinGW-W64 GNU 14.2.0**, `Release` with `-DAI_ENABLE_NATIVE_ARCH=ON`, **3 independent runs per configuration** (`ai_bench` reports internal median latency per run via `std::chrono::steady_clock`).
+
+```bash
+# Release + Native Arch (single-threaded)
+cmake -B build/bench_native -G Ninja -DCMAKE_BUILD_TYPE=Release -DAI_ENABLE_NATIVE_ARCH=ON -DAI_ENABLE_OPENMP=OFF -DAI_BUILD_TESTS=OFF -DAI_BUILD_MODELS=OFF -DAI_BUILD_BENCHMARKS=ON
+cmake --build build/bench_native --target ai_bench --parallel
+./build/bench_native/benchmarks/ai_bench
+
+# Release + Native Arch + OpenMP (max_threads=12)
+cmake -B build/bench_native_omp -G Ninja -DCMAKE_BUILD_TYPE=Release -DAI_ENABLE_NATIVE_ARCH=ON -DAI_ENABLE_OPENMP=ON -DAI_BUILD_TESTS=OFF -DAI_BUILD_MODELS=OFF -DAI_BUILD_BENCHMARKS=ON
+cmake --build build/bench_native_omp --target ai_bench --parallel
+./build/bench_native_omp/benchmarks/ai_bench
+```
+
+| Benchmark | Native Arch (`openmp: OFF`) Median (Range) | Throughput | Native Arch + OpenMP (`max_threads=12`) Median (Range) | Throughput |
+| :--- | :---: | :---: | :---: | :---: |
+| `Linear fwd (64,784)->(64,256)` | `0.2873 ms` (`0.2852–0.2979`) | `89.49 GFLOPS/s` (`86.28–90.15`) | `0.2028 ms` (`0.2026–0.2732`) | `126.76 GFLOPS/s` (`94.08–126.88`) |
+| `Linear bwd (64,784)->(64,256)` | `0.5641 ms` (`0.5612–0.6064`) | `91.11 GFLOPS/s` (`84.76–91.58`) | `0.4629 ms` (`0.4076–0.4633`) | `111.03 GFLOPS/s` (`110.94–126.10`) |
+| `Linear fwd (64,1024)->(64,1024)` | `1.4680 ms` (`1.4587–1.4930`) | `91.48 GFLOPS/s` (`89.94–92.06`) | `0.8410 ms` (`0.7890–0.8567`) | `159.67 GFLOPS/s` (`156.74–170.19`) |
+| `Linear bwd (64,1024)->(64,1024)` | `2.8680 ms` (`2.8129–2.8923`) | `93.62 GFLOPS/s` (`92.83–95.46`) | `1.3517 ms` (`1.2923–1.3654`) | `198.64 GFLOPS/s` (`196.65–207.76`) |
+| `batched_matmul 3D (16,64,128)x(64)` | `0.1659 ms` (`0.1658–0.2089`) | `101.13 GFLOPS/s` (`80.29–101.19`) | `0.0914 ms` (`0.0893–0.1624`) | `183.56 GFLOPS/s` (`103.28–187.77`) |
+| `batched_matmul 4D (8,8,64,64)` | `0.4767 ms` (`0.4751–0.4969`) | `70.39 GFLOPS/s` (`67.53–70.62`) | `0.2895 ms` (`0.2748–0.2942`) | `115.90 GFLOPS/s` (`114.07–122.10`) |
+| `MLP epoch (N=4096, B=64, AdamW)` | `66.9035 ms` (`65.6076–72.9615`) | `14.95 epochs/s` (`13.71–15.24`) | `70.0692 ms` (`69.8918–72.2913`) | `14.27 epochs/s` (`13.83–14.31`) |
+| `Conv2D 3x3 im2col fwd (32,32->64,16)` | `4.0256 ms` (`3.9838–4.0471`) | `75.15 GFLOPS/s` (`74.75–75.94`) | `1.3992 ms` (`1.3965–1.5021`) | `216.21 GFLOPS/s` (`201.40–216.62`) |
+| `Conv2D 3x3 im2col bwd (32,32->64,16)` | `7.6771 ms` (`7.5659–7.7275`) | `78.74 GFLOPS/s` (`78.23–79.90`) | `2.3858 ms` (`2.2347–2.4430`) | `253.38 GFLOPS/s` (`247.44–270.51`) |
+| `Conv2D 1x1 fast fwd (32,64->128,16)` | `1.8519 ms` (`1.7947–1.8557`) | `73.04 GFLOPS/s` (`72.89–75.37`) | `0.6477 ms` (`0.5829–0.6767`) | `208.84 GFLOPS/s` (`199.89–232.08`) |
+| `Conv2D 1x1 fast bwd (32,64->128,16)` | `2.9440 ms` (`2.9371–2.9716`) | `91.54 GFLOPS/s` (`90.69–91.75`) | `0.8853 ms` (`0.7388–0.9323`) | `304.40 GFLOPS/s` (`289.07–364.76`) |
+| `Conv2D 1x1 im2col fwd (32,64->128,16)` | `2.0064 ms` (`1.9343–2.0558`) | `67.42 GFLOPS/s` (`65.80–69.93`) | `0.6189 ms` (`0.6028–0.6216`) | `218.58 GFLOPS/s` (`217.63–224.42`) |
+| `Conv2D 1x1 im2col bwd (32,64->128,16)` | `3.1833 ms` (`3.1341–3.2321`) | `84.65 GFLOPS/s` (`83.38–85.99`) | `0.9244 ms` (`0.9236–0.9336`) | `291.52 GFLOPS/s` (`288.65–291.76`) |
+| `Conv2D 1x1 fast fwd (16,64->16,56)` | `2.1685 ms` (`2.1475–2.1871`) | `47.76 GFLOPS/s` (`47.35–48.22`) | `1.0905 ms` (`1.0510–1.1210`) | `94.97 GFLOPS/s` (`92.39–98.54`) |
+| `Conv2D 1x1 fast bwd (16,64->16,56)` | `4.8674 ms` (`4.8577–4.8680`) | `42.39 GFLOPS/s` (`42.38–42.47`) | `2.1531 ms` (`2.1268–2.1657`) | `95.83 GFLOPS/s` (`95.27–97.01`) |
+| `Conv2D 1x1 im2col fwd (16,64->16,56)` | `2.1679 ms` (`2.1554–2.2153`) | `47.77 GFLOPS/s` (`46.75–48.05`) | `1.4168 ms` (`1.3971–1.4520`) | `73.10 GFLOPS/s` (`71.32–74.13`) |
+| `Conv2D 1x1 im2col bwd (16,64->16,56)` | `6.3558 ms` (`6.1650–7.7743`) | `32.46 GFLOPS/s` (`26.54–33.47`) | `4.2305 ms` (`4.1240–4.7920`) | `48.77 GFLOPS/s` (`43.06–50.03`) |
+
+- **`Conv2D 1x1` fast-path vs `im2col` speedup (per-run range):**
+  - `(32,64->128,16)`: OpenMP OFF `fwd=1.04x–1.12x`, `bwd=1.05x–1.10x`; OpenMP ON `fwd=0.91x–1.07x`, `bwd=1.00x–1.25x`.
+  - `(16,64->16,56)`: OpenMP OFF `fwd=1.00x–1.01x`, `bwd=1.27x–1.60x`; OpenMP ON `fwd=1.26x–1.38x`, `bwd=1.94x–2.21x`.
+- **Anti-DCE checksum:** `391.444414` (OpenMP OFF, all 3 runs) and `391.444415` (OpenMP ON, all 3 runs).
+- **Observation:** OpenMP significantly accelerates large GEMMs, `batched_matmul`, and `Conv2D`, while small-layer `MLP epoch` is faster single-threaded due to thread-pool synchronization overhead.
 
 ## Testing & Quality Tooling
 

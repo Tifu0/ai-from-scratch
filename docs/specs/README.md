@@ -4,6 +4,30 @@ This directory holds **Spec-First** contracts for each feature in `ai-from-scrat
 
 Per [AGENTS.md](../../AGENTS.md), write one specification file per feature in **English** (for example, `docs/specs/<feature_name>.md`) before writing tests or implementation code.
 
+## Specification Index (19 Implemented Specs)
+
+| Phase | Spec | Scope | Status |
+| :--- | :--- | :--- | :---: |
+| Phase 1 | [parameter.md](parameter.md) | `ai::Parameter` value/grad container | `Implemented` |
+| Phase 1 | [module.md](module.md) | `ai::Module` lifecycle and interface | `Implemented` |
+| Phase 1 | [linear.md](linear.md) | `ai::Linear` and `He`/`Xavier` initialization (`init.hpp`) | `Implemented` |
+| Phase 1 | [activations.md](activations.md) | Core vectorized activation modules | `Implemented` |
+| Phase 1 | [softmax.md](softmax.md) | `ai::Softmax` and `ai::LogSoftmax` | `Implemented` |
+| Phase 1 | [sequential.md](sequential.md) | `ai::ModuleList`, `ai::Sequential`, and `ai::Residual` | `Implemented` |
+| Phase 1 | [losses.md](losses.md) | `ai::NLLLoss`, `ai::CrossEntropyLoss`, and `ai::MSELoss` | `Implemented` |
+| Phase 1 | [optimizers.md](optimizers.md) | `ai::Optimizer`, `ai::SGD`, `ai::Adam`, and `ai::AdamW` | `Implemented` |
+| Phase 1 | [data.md](data.md) | `Batch`, `Dataset`, `TensorDataset`, `DataLoader`, and `MNISTLoader` | `Implemented` |
+| Phase 1 | [metrics_and_regularization.md](metrics_and_regularization.md) | `ai::Dropout` and evaluation metrics (`evaluate`) | `Implemented` |
+| Phase 1 | [training.md](training.md) | Core factories and generic `ai::fit` trainer | `Implemented` |
+| Phase 1 | [01_mlp.md](01_mlp.md) | Stage 1 configurable MLP (`ai_mlp_lib`, `ai_mlp`) | `Implemented` |
+| Phase 1 | [build_and_ci.md](build_and_ci.md) | CMake options, CI matrix, Doxygen, and lint tooling | `Implemented` |
+| Phase 1.5 | [schedulers.md](schedulers.md) | `StepLR`, `LinearWarmup`, `CosineAnnealingLR`, and `WarmupCosineLR` | `Implemented` |
+| Phase 1.5 | [tensor.md](tensor.md) | N-D Row-Major `Tensor`, `IntTensor`, `TensorShape`, and `batched_matmul` | `Implemented` |
+| Phase 1.5 | [serialization.md](serialization.md) | Buffers, hierarchical naming, `AICP` v1 checkpoints, tooling, and `ai_bench` | `Implemented` |
+| Phase 2 | [cnn.md](cnn.md) | `Size2D`, `Conv2D`, pooling, `Flatten`, `ResidualBlock`, `CIFAR10Loader`, and transforms | `Implemented` |
+| Phase 2 | [normalization.md](normalization.md) | `ai::BatchNorm2D` spatial normalization layer | `Implemented` |
+| Phase 2 | [stage2_cnn.md](stage2_cnn.md) | Stage 2 configurable CNN (`ai_cnn_lib`, `ai_cnn`) | `Implemented` |
+
 ## Feature Spec Template
 
 ```markdown

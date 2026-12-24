@@ -363,6 +363,29 @@ public:
         const std::filesystem::path& labels_path,
         bool normalize = true,
         std::optional<Eigen::Index> max_samples = std::nullopt);
+
+    /**
+     * @brief Loads paired idx3-ubyte images and idx1-ubyte labels as an NCHW TensorDataset.
+     *
+     * Opens and validates each file exactly once (using std::error_code filesystem status checks)
+     * and decodes images directly into contiguous Row-Major shape (N_out, 1, rows, cols) without
+     * an intermediate flatten/reshape pass or target copy.
+     *
+     * @param images_path Path to the idx3-ubyte binary image file.
+     * @param labels_path Path to the idx1-ubyte binary label file.
+     * @param normalize If true, scales pixels by 1.0f / 255.0f to [0.0f, 1.0f];
+     *        otherwise preserves [0.0f, 255.0f].
+     * @param max_samples Optional cap limiting loaded samples after validating both files
+     *        and verifying total image count == total label count.
+     * @return TensorDataset owning the loaded (N_out, 1, rows, cols) inputs and (N_out) targets.
+     * @throws std::invalid_argument If max_samples has a value <= 0.
+     * @throws std::runtime_error If either file fails I/O or IDX validation, or if total counts differ.
+     */
+    [[nodiscard]] static TensorDataset load_nchw(
+        const std::filesystem::path& images_path,
+        const std::filesystem::path& labels_path,
+        bool normalize = true,
+        std::optional<Eigen::Index> max_samples = std::nullopt);
 };
 
 }  // namespace ai

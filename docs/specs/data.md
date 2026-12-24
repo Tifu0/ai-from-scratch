@@ -12,7 +12,7 @@
   - `ai::Batch`: lightweight mini-batch container pairing N-D Row-Major `ai::Tensor` inputs `(B, ...sample_shape)` with `ai::IntTensor` targets `(B, ...)` and reusable storage buffers across batches.
   - `ai::Dataset` and `ai::TensorDataset`: abstract dataset contract (supporting in-place buffer reuse via `get_batch_into` and N-D `sample_shape`) and in-memory Row-Major `TensorDataset` copying contiguous sample slices via `std::memcpy`.
   - `ai::DataLoader`: deterministic epoch-based mini-batch iterator supporting zero-allocation reusable-buffer extraction (`next(Batch&)`) and value-returning `next()`.
-  - `ai::MNISTLoader`: portable big-endian IDX binary parser (`idx3-ubyte` and `idx1-ubyte`) outputting Row-Major `Tensor` `(N_out, rows * cols)` and `IntTensor` `(N_out)` without transposition.
+  - `ai::MNISTLoader`: portable big-endian IDX binary parser (`idx3-ubyte` and `idx1-ubyte`) outputting Row-Major `Tensor` `(N_out, rows * cols)` (or `(N_out, 1, rows, cols)` via `load_nchw`) and `IntTensor` `(N_out)` without transposition or double file opens.
 - **Out of scope:**
   - CSV parsing, image decompression (PNG/JPEG), multi-threaded prefetching, data augmentation transforms, or coupling loaders to `Module` / `Optimizer`.
   - Dataset-specific training scripts under `models/` or committing binary datasets under `data/`.
@@ -47,6 +47,7 @@ Namespace: `ai` | Types: `struct Batch`, `class Dataset` (abstract), `class Tens
   - `load_images(images_path, normalize = true, max_samples = std::nullopt) -> Tensor` (shape `(N_out, rows * cols)`)
   - `load_labels(labels_path, max_samples = std::nullopt) -> IntTensor` (shape `(N_out)`)
   - `load(images_path, labels_path, normalize = true, max_samples = std::nullopt) -> TensorDataset`
+  - `load_nchw(images_path, labels_path, normalize = true, max_samples = std::nullopt) -> TensorDataset` (inputs shaped `(N_out, 1, rows, cols)`, single open per file using `std::error_code` status checks)
 
 ## 3. Tensor / Matrix Shapes & Memory Layout
 - Mini-batch inputs (`Batch::inputs`) and `TensorDataset::inputs_` both use contiguous Row-Major `ai::Tensor` (`float`), eliminating Phase 1's Row-Major-to-Column-Major transpose during `get_batch` and allowing single `std::memcpy` calls per sample row/slice.
@@ -54,7 +55,7 @@ Namespace: `ai` | Types: `struct Batch`, `class Dataset` (abstract), `class Tens
 - `TensorDataset` supports arbitrary sample ranks (`rank >= 2`, e.g., `(N, D)` for MLP or `(N, C, H, W)` for CNN) and target ranks (`rank >= 1`, e.g., `(N)` for classification or `(N, T)` for sequence tokens).
 - Each `Batch` yielded by `DataLoader::next` has `inputs` shape `(B_actual, d_1, ..., d_k)` and `targets` shape `(B_actual, ...)`, where `1 <= B_actual <= batch_size`.
 - **IDX binary layout:**
-  - `idx3-ubyte` images decode directly into contiguous Row-Major `Tensor` `(N_out, rows * cols)` with optional `1.0f / 255.0f` scaling.
+  - `idx3-ubyte` images decode directly into contiguous Row-Major `Tensor` `(N_out, rows * cols)` (via `load_images` / `load`) or `(N_out, 1, rows, cols)` (via `load_nchw`) with optional `1.0f / 255.0f` scaling.
   - `idx1-ubyte` labels decode directly into 1D `IntTensor` `(N_out)` preserving `uint8` values `[0, 255]` as `std::int32_t`.
 - **Ownership & lifetime invariants:**
   - `TensorDataset` owns its tensors by value; moving leaves the source empty.
@@ -89,7 +90,7 @@ Namespace: `ai` | Types: `struct Batch`, `class Dataset` (abstract), `class Tens
   - `static_assert` checks confirming `Dataset` is abstract and non-copyable/non-movable, `TensorDataset` inherits from `Dataset` and is movable/non-copyable, `DataLoader` is non-copyable/non-movable, and `DataLoader` is not constructible from rvalue `TensorDataset&&`, `const TensorDataset&&`, `Dataset&&`, or `const Dataset&&` (both 4-argument and 5-argument invocations).
   - `TensorDataset` construction (2D `(N, D)` and 4D `(N, C, H, W)` inputs), `sample_shape()`, `get_batch` / `get_batch_into` buffer-reuse pointer stability check (proving `Batch::inputs.data()` and `Batch::targets.data()` do not reallocate across same-or-smaller batches), move semantics, and error paths.
   - `DataLoader` sequential traversal (`shuffle = false`), `drop_last` false/true, `next(Batch&)` buffer reuse across epochs, complete permutation coverage, reproducibility, and errors.
-  - `MNISTLoader` parsing across multiple resolutions (`28x28`, `4x5`), labels `> 9` (e.g., `0..25`), exact `[0, 1]` and `[0, 255]` pixel preservation via both `load_images` and `load`, `max_samples`, `MNISTLoader::load(...) -> DataLoader` composition, and all I/O/format/dimension/count-mismatch/argument errors (including non-regular file rejection where OS permits and allocation-product overflow guard `total_payload_bytes > SIZE_MAX / sizeof(float)`).
+  - `MNISTLoader` parsing across multiple resolutions (`28x28`, `4x5`), labels `> 9` (e.g., `0..25`), exact `[0, 1]` and `[0, 255]` pixel preservation via `load_images`, `load`, and `load_nchw` (`(N_out, 1, rows, cols)` parity and `sample_shape()`), `max_samples`, `MNISTLoader::load(...) -> DataLoader` composition, and all I/O/format/dimension/count-mismatch/argument errors (including non-regular file rejection where OS permits and allocation-product overflow guard `total_payload_bytes > SIZE_MAX / sizeof(float)`).
 - **End-to-end integration test:**
   - Multi-epoch training loop using `TensorDataset` + `DataLoader` (`shuffle = true`, fixed `seed`) feeding `ai::Sequential` (`Linear -> ReLU -> Linear`), `ai::CrossEntropyLoss`, and `ai::AdamW`, verifying loss decrease and finite outputs/parameters.
 - **Quality gate:**

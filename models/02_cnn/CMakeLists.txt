@@ -12,6 +12,8 @@ target_include_directories(ai_cnn_lib
 target_link_libraries(ai_cnn_lib
     PUBLIC
         ai::core
+    PRIVATE
+        ai_models_common
 )
 
 target_compile_features(ai_cnn_lib PUBLIC cxx_std_20)
@@ -27,6 +29,7 @@ add_executable(ai_cnn main.cpp)
 target_link_libraries(ai_cnn
     PRIVATE
         ai_cnn_lib
+        ai_models_common
 )
 
 if(MSVC)

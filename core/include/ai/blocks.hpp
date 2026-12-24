@@ -12,6 +12,7 @@
 #include "ai/tensor.hpp"
 
 #include <Eigen/Core>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -121,6 +122,14 @@ public:
     [[nodiscard]] bool has_projection() const noexcept;
 
 private:
+    ResidualBlock(Eigen::Index in_channels,
+                  Eigen::Index out_channels,
+                  std::array<std::uint32_t, 3> seeds,
+                  Eigen::Index stride,
+                  ActivationType activation,
+                  float bn_eps,
+                  float bn_momentum);
+
     Eigen::Index in_channels_;
     Eigen::Index out_channels_;
     Eigen::Index stride_;

@@ -382,9 +382,27 @@ void test_buffer_reuse_and_shared_lifetime() {
                      "resize_in_place must allocate new storage when shared view exists");
         owner.fill(0.0f);
     }
-    // saved_view must outlive owner destruction cleanly under ASan
+    // shared view must outlive owner destruction cleanly under ASan
     AI_CHECK_MSG(saved_view.at({2, 1}) == 6.0f && saved_view.at({0, 0}) == 1.0f,
                  "shared view must retain original data after owner resize and destruction");
+
+    // Explicit write-only factory returns empty for empty shape and 64-byte aligned storage otherwise.
+    const ai::Tensor uninit_empty = ai::Tensor::uninitialized(ai::TensorShape({0, 4}));
+    AI_CHECK_MSG(uninit_empty.empty() && uninit_empty.data() == nullptr &&
+                     uninit_empty.shape() == ai::TensorShape({0, 4}),
+                 "uninitialized empty Tensor must have null data() and preserve shape");
+    ai::Tensor uninit_buf = ai::Tensor::uninitialized(ai::TensorShape({4, 8}));
+    AI_CHECK_MSG(uninit_buf.shape() == ai::TensorShape({4, 8}) && uninit_buf.is_contiguous() &&
+                     is_aligned(uninit_buf),
+                 "uninitialized Tensor must be contiguous and 64-byte aligned");
+    uninit_buf.fill(3.25f);
+    for (std::size_t i = 0; i < uninit_buf.numel(); ++i) {
+        AI_CHECK_MSG(uninit_buf.data()[i] == 3.25f,
+                     "uninitialized Tensor must be fully writable after creation");
+    }
+    const ai::IntTensor uninit_ids = ai::IntTensor::uninitialized(ai::TensorShape({5}));
+    AI_CHECK_MSG(uninit_ids.numel() == 5 && uninit_ids.is_contiguous() && is_aligned(uninit_ids),
+                 "uninitialized IntTensor must be contiguous and 64-byte aligned");
 }
 
 void test_batched_matmul_and_gradients() {
@@ -529,6 +547,44 @@ void test_batched_matmul_and_gradients() {
             1e-3f,
             2e-3f,
             "4D large directional d_rhs mismatch");
+    }
+
+    // Parallel-batch determinism check across repeated calls (batch_count > num_threads).
+    {
+        std::mt19937 rng(4242U);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<float> a_vals(std::size_t{20} * std::size_t{16} * std::size_t{24});
+        std::vector<float> b_vals(std::size_t{20} * std::size_t{24} * std::size_t{12});
+        std::vector<float> u_vals(std::size_t{20} * std::size_t{16} * std::size_t{12});
+        for (float& v : a_vals) {
+            v = dist(rng);
+        }
+        for (float& v : b_vals) {
+            v = dist(rng);
+        }
+        for (float& v : u_vals) {
+            v = dist(rng);
+        }
+
+        const ai::Tensor lhs(ai::TensorShape({20, 16, 24}), a_vals);
+        const ai::Tensor rhs(ai::TensorShape({20, 24, 12}), b_vals);
+        const ai::Tensor upstream(ai::TensorShape({20, 16, 12}), u_vals);
+
+        const ai::Tensor out_ref = ai::batched_matmul(lhs, rhs);
+        const ai::BatchedMatmulGrads grads_ref = ai::batched_matmul_backward(upstream, lhs, rhs);
+        for (int run = 0; run < 3; ++run) {
+            const ai::Tensor out_cur = ai::batched_matmul(lhs, rhs);
+            const ai::BatchedMatmulGrads grads_cur =
+                ai::batched_matmul_backward(upstream, lhs, rhs);
+            AI_CHECK_MSG(ai::test::tensors_approx_equal(out_cur, out_ref, 0.0f, 0.0f),
+                         "batched_matmul must be bitwise deterministic across repeated calls");
+            AI_CHECK_MSG(
+                ai::test::tensors_approx_equal(grads_cur.d_lhs, grads_ref.d_lhs, 0.0f, 0.0f),
+                "batched_matmul_backward d_lhs must be bitwise deterministic");
+            AI_CHECK_MSG(
+                ai::test::tensors_approx_equal(grads_cur.d_rhs, grads_ref.d_rhs, 0.0f, 0.0f),
+                "batched_matmul_backward d_rhs must be bitwise deterministic");
+        }
     }
 }
 

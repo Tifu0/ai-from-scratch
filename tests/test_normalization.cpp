@@ -1,11 +1,13 @@
 #include "ai/normalization.hpp"
 #include "ai/serialization.hpp"
 #include "grad_check.hpp"
+#include "test_io_helpers.hpp"
 #include "test_utils.hpp"
 
 #include <cmath>
 #include <cstddef>
-#include <filesystem>
+#include <cstdint>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -20,19 +22,6 @@ static_assert(!std::is_copy_constructible_v<ai::BatchNorm2D>,
               "ai::BatchNorm2D must not be copy-constructible");
 static_assert(!std::is_move_constructible_v<ai::BatchNorm2D>,
               "ai::BatchNorm2D must not be move-constructible");
-
-struct TempDir {
-    std::filesystem::path path;
-    TempDir() {
-        path = std::filesystem::temp_directory_path() / "ai_from_scratch_bn_test";
-        std::filesystem::remove_all(path);
-        std::filesystem::create_directories(path);
-    }
-    ~TempDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(path, ec);
-    }
-};
 
 ai::Tensor make_patterned_nchw(const ai::TensorShape& shape, float scale, float offset) {
     ai::Tensor t(shape);
@@ -250,8 +239,8 @@ void test_finite_difference_train_and_eval() {
 }
 
 void test_checkpoint_round_trip() {
-    TempDir tmp;
-    const auto ckpt_path = tmp.path / "bn.aicp";
+    ai::test::TempDirGuard tmp("bn");
+    const auto ckpt_path = tmp.path() / "bn.aicp";
 
     ai::BatchNorm2D src(4, 1e-5f, 0.3f);
     src.parameters()[0]->data = ai::Tensor(ai::TensorShape({4}), {1.1f, 0.8f, -0.5f, 2.0f});
@@ -339,6 +328,247 @@ void test_no_grad_mode_toggle_and_errors() {
         "negative running_var in eval mode must throw std::logic_error");
 }
 
+void test_large_channels_eval_fold_and_nograd_cache_isolation() {
+    // Exercise the reusable heap inv_std scratch fallback (C > 64).
+    constexpr std::size_t kChannels = 80;
+    ai::BatchNorm2D bn(kChannels, 1e-5f, 0.25f);
+    for (std::size_t c = 0; c < kChannels; ++c) {
+        bn.parameters()[0]->data.data()[c] = 0.5f + 0.02f * static_cast<float>(c);
+        bn.parameters()[1]->data.data()[c] = -0.3f + 0.01f * static_cast<float>(c);
+    }
+
+    const ai::Tensor x_train =
+        make_patterned_nchw(ai::TensorShape({2, kChannels, 2, 3}), 0.4f, 5.0f);
+    const ai::Tensor up = make_patterned_nchw(x_train.shape(), 0.1f, -0.05f);
+    static_cast<void>(bn.forward(x_train));
+
+    // A NoGradGuard forward with a different shape must not overwrite the live backward cache.
+    const ai::Tensor x_other =
+        make_patterned_nchw(ai::TensorShape({3, kChannels, 2, 2}), 0.2f, -1.0f);
+    {
+        ai::NoGradGuard guard;
+        static_cast<void>(bn.forward(x_other));
+    }
+    const ai::Tensor dx = bn.backward(up);
+    AI_CHECK_MSG(dx.shape() == x_train.shape(),
+                 "NoGradGuard forward must preserve cached shape and state for backward");
+
+    // Verify eval() inference (affine-folded fast path) matches the exact double reference.
+    bn.set_training(false);
+    const ai::Tensor x_eval =
+        make_patterned_nchw(ai::TensorShape({2, kChannels, 3, 2}), 0.3f, 2.0f);
+    ai::Tensor y_eval_nograd;
+    {
+        ai::NoGradGuard guard;
+        y_eval_nograd = bn.forward(x_eval);
+    }
+    const ai::Tensor y_eval_grad = bn.forward(x_eval);
+    AI_CHECK_MSG(ai::test::tensors_approx_equal(y_eval_nograd, y_eval_grad, 1e-6f, 1e-6f),
+                 "eval NoGradGuard affine fold must match grad-enabled eval output");
+
+    const std::size_t spatial = 6;
+    for (std::size_t b = 0; b < 2; ++b) {
+        for (std::size_t c = 0; c < kChannels; ++c) {
+            const double mean_d = static_cast<double>(bn.running_mean().data()[c]);
+            const double var_d = static_cast<double>(bn.running_var().data()[c]);
+            const double inv_std_d = 1.0 / std::sqrt(var_d + static_cast<double>(bn.eps()));
+            const double gamma_d = static_cast<double>(bn.gamma().data.data()[c]);
+            const double beta_d = static_cast<double>(bn.beta().data.data()[c]);
+            for (std::size_t i = 0; i < spatial; ++i) {
+                const std::size_t idx = (b * kChannels + c) * spatial + i;
+                const double expected =
+                    ((static_cast<double>(x_eval.data()[idx]) - mean_d) * inv_std_d) * gamma_d +
+                    beta_d;
+                AI_CHECK_MSG(ai::test::approx_equal(
+                                 y_eval_nograd.data()[idx], static_cast<float>(expected), 1e-5f),
+                             "eval affine fold value mismatch against reference");
+            }
+        }
+    }
+}
+
+void test_accumulation_non_contiguous_and_atomic_failures() {
+    // 1. Repeated backward() accumulation without intermediate zero_grad(), then zero_grad().
+    {
+        ai::BatchNorm2D bn(3, 1e-4f, 0.2f);
+        bn.parameters()[0]->data = ai::Tensor(ai::TensorShape({3}), {1.25f, -0.8f, 0.6f});
+        bn.parameters()[1]->data = ai::Tensor(ai::TensorShape({3}), {0.1f, -0.35f, 0.25f});
+        const ai::Tensor x = make_patterned_nchw(ai::TensorShape({2, 3, 2, 3}), 0.3f, 0.1f);
+        const ai::Tensor up = make_patterned_nchw(x.shape(), 0.15f, -0.05f);
+
+        static_cast<void>(bn.forward(x));
+        const ai::Tensor dx1 = bn.backward(up);
+        const ai::Tensor dg1 = bn.gamma().grad.clone();
+        const ai::Tensor db1 = bn.beta().grad.clone();
+
+        const ai::Tensor dx2 = bn.backward(up);
+        AI_CHECK_MSG(ai::test::tensors_approx_equal(dx2, dx1, 0.0f, 0.0f),
+                     "repeated BatchNorm2D backward dX must match bitwise");
+
+        ai::Tensor dg_expected = dg1.clone();
+        ai::Tensor db_expected = db1.clone();
+        for (std::size_t i = 0; i < dg_expected.numel(); ++i) {
+            dg_expected.data()[i] *= 2.0f;
+            db_expected.data()[i] *= 2.0f;
+        }
+        AI_CHECK_MSG(ai::test::tensors_approx_equal(bn.gamma().grad, dg_expected, 1e-5f, 1e-5f),
+                     "repeated BatchNorm2D backward must accumulate gamma grad");
+        AI_CHECK_MSG(ai::test::tensors_approx_equal(bn.beta().grad, db_expected, 1e-5f, 1e-5f),
+                     "repeated BatchNorm2D backward must accumulate beta grad");
+
+        bn.zero_grad();
+        AI_CHECK_MSG(ai::test::tensors_approx_equal(
+                         bn.gamma().grad, ai::Tensor(bn.gamma().shape(), 0.0f), 0.0f, 0.0f),
+                     "BatchNorm2D zero_grad must clear gamma grad");
+        AI_CHECK_MSG(ai::test::tensors_approx_equal(
+                         bn.beta().grad, ai::Tensor(bn.beta().shape(), 0.0f), 0.0f, 0.0f),
+                     "BatchNorm2D zero_grad must clear beta grad");
+    }
+
+    // 2. Non-contiguous permuted inputs and grad_output in both train and eval modes.
+    for (bool training_mode : {true, false}) {
+        ai::BatchNorm2D bn_nc(2, 1e-4f, 0.25f);
+        ai::BatchNorm2D bn_c(2, 1e-4f, 0.25f);
+        const ai::Tensor g_vals(ai::TensorShape({2}), {1.4f, -0.7f});
+        const ai::Tensor b_vals(ai::TensorShape({2}), {-0.2f, 0.5f});
+        const ai::Tensor rm_vals(ai::TensorShape({2}), {0.3f, -0.4f});
+        const ai::Tensor rv_vals(ai::TensorShape({2}), {1.5f, 0.8f});
+        bn_nc.parameters()[0]->data = g_vals.clone();
+        bn_nc.parameters()[1]->data = b_vals.clone();
+        bn_nc.buffers()[0]->copy_from(rm_vals);
+        bn_nc.buffers()[1]->copy_from(rv_vals);
+        bn_c.parameters()[0]->data = g_vals.clone();
+        bn_c.parameters()[1]->data = b_vals.clone();
+        bn_c.buffers()[0]->copy_from(rm_vals);
+        bn_c.buffers()[1]->copy_from(rv_vals);
+        bn_nc.set_training(training_mode);
+        bn_c.set_training(training_mode);
+
+        const ai::Tensor x_nc =
+            make_patterned_nchw(ai::TensorShape({2, 3, 2, 4}), 0.3f, 0.2f).permute({0, 2, 1, 3});
+        const ai::Tensor up_nc =
+            make_patterned_nchw(ai::TensorShape({2, 3, 2, 4}), 0.2f, -0.1f).permute({0, 2, 1, 3});
+        AI_CHECK_MSG(!x_nc.is_contiguous() && !up_nc.is_contiguous(),
+                     "permuted BatchNorm2D tensors must be non-contiguous");
+
+        const ai::Tensor y_nc = bn_nc.forward(x_nc);
+        const ai::Tensor dx_nc = bn_nc.backward(up_nc);
+        const ai::Tensor y_c = bn_c.forward(x_nc.contiguous());
+        const ai::Tensor dx_c = bn_c.backward(up_nc.contiguous());
+
+        AI_CHECK_MSG(ai::test::tensors_approx_equal(y_nc, y_c, 0.0f, 0.0f),
+                     "non-contiguous BatchNorm2D forward must match contiguous");
+        AI_CHECK_MSG(ai::test::tensors_approx_equal(dx_nc, dx_c, 0.0f, 0.0f),
+                     "non-contiguous BatchNorm2D backward dX must match contiguous");
+        AI_CHECK_MSG(
+            ai::test::tensors_approx_equal(bn_nc.gamma().grad, bn_c.gamma().grad, 0.0f, 0.0f),
+            "non-contiguous BatchNorm2D dgamma must match contiguous");
+        AI_CHECK_MSG(
+            ai::test::tensors_approx_equal(bn_nc.beta().grad, bn_c.beta().grad, 0.0f, 0.0f),
+            "non-contiguous BatchNorm2D dbeta must match contiguous");
+        AI_CHECK_MSG(
+            ai::test::tensors_approx_equal(bn_nc.running_mean(), bn_c.running_mean(), 0.0f, 0.0f),
+            "non-contiguous BatchNorm2D running_mean must match contiguous");
+        AI_CHECK_MSG(
+            ai::test::tensors_approx_equal(bn_nc.running_var(), bn_c.running_var(), 0.0f, 0.0f),
+            "non-contiguous BatchNorm2D running_var must match contiguous");
+    }
+
+    // 3a. Atomic backward failure on corrupted gamma_/beta_ grad shapes.
+    {
+        ai::BatchNorm2D bn(3, 1e-4f, 0.1f);
+        const ai::Tensor x = make_patterned_nchw(ai::TensorShape({2, 3, 2, 2}), 0.3f, 0.1f);
+        const ai::Tensor up = make_patterned_nchw(x.shape(), 0.2f, -0.05f);
+        static_cast<void>(bn.forward(x));
+        static_cast<void>(bn.backward(up));
+        const ai::Tensor saved_dg = bn.gamma().grad.clone();
+        const ai::Tensor saved_db = bn.beta().grad.clone();
+
+        bn.parameters()[1]->grad = ai::Tensor(ai::TensorShape({1, 1}), 0.0f);
+        ai::test::expect_throws<std::logic_error>(
+            [&]() { static_cast<void>(bn.backward(up)); },
+            "corrupted beta_.grad shape must throw std::logic_error");
+        AI_CHECK_MSG(ai::test::tensors_approx_equal(bn.gamma().grad, saved_dg, 0.0f, 0.0f),
+                     "gamma_.grad must stay intact when beta_.grad invariant fails");
+
+        bn.parameters()[1]->grad = saved_db.clone();
+        bn.parameters()[0]->grad = ai::Tensor(ai::TensorShape({1, 1}), 0.0f);
+        ai::test::expect_throws<std::logic_error>(
+            [&]() { static_cast<void>(bn.backward(up)); },
+            "corrupted gamma_.grad shape must throw std::logic_error");
+        AI_CHECK_MSG(ai::test::tensors_approx_equal(bn.beta().grad, saved_db, 0.0f, 0.0f),
+                     "beta_.grad must stay intact when gamma_.grad invariant fails");
+    }
+
+    // 3b. Atomic checkpoint load failure leaves gamma, beta, running_mean, running_var intact.
+    {
+        ai::test::TempDirGuard tmp("bn_atomic");
+        const auto valid_path = tmp.file("valid.aicp");
+        const auto corrupt_path = tmp.file("corrupt.aicp");
+        const auto mismatch_path = tmp.file("mismatch.aicp");
+
+        ai::BatchNorm2D src(4, 1e-5f, 0.3f);
+        src.parameters()[0]->data = ai::Tensor(ai::TensorShape({4}), {1.1f, 0.8f, -0.5f, 2.0f});
+        src.parameters()[1]->data = ai::Tensor(ai::TensorShape({4}), {0.2f, -0.1f, 0.4f, -0.3f});
+        static_cast<void>(
+            src.forward(make_patterned_nchw(ai::TensorShape({3, 4, 2, 2}), 0.3f, 1.0f)));
+        ai::io::save_checkpoint(valid_path, src);
+
+        ai::BatchNorm2D wrong_ch(3, 1e-5f, 0.3f);
+        ai::io::save_checkpoint(mismatch_path, wrong_ch);
+
+        // Read valid checkpoint and flip a byte inside the payload to break CRC32/data integrity.
+        std::vector<std::uint8_t> bytes;
+        {
+            std::ifstream in(valid_path, std::ios::binary | std::ios::ate);
+            AI_CHECK_MSG(in.is_open(), "failed to open valid BatchNorm2D checkpoint");
+            const std::streamsize sz = in.tellg();
+            AI_CHECK_MSG(sz > 32, "unexpectedly small BatchNorm2D checkpoint");
+            in.seekg(0, std::ios::beg);
+            bytes.resize(static_cast<std::size_t>(sz));
+            in.read(reinterpret_cast<char*>(bytes.data()), sz);
+            AI_CHECK_MSG(in.good(), "failed to read valid BatchNorm2D checkpoint");
+        }
+        bytes[bytes.size() / 2U] ^= 0x5AU;
+        {
+            std::ofstream out(corrupt_path, std::ios::binary | std::ios::trunc);
+            AI_CHECK_MSG(out.is_open(), "failed to create corrupt BatchNorm2D checkpoint");
+            out.write(reinterpret_cast<const char*>(bytes.data()),
+                      static_cast<std::streamsize>(bytes.size()));
+            AI_CHECK_MSG(out.good(), "failed to write corrupt BatchNorm2D checkpoint");
+        }
+
+        ai::BatchNorm2D dst(4, 1e-5f, 0.3f);
+        dst.parameters()[0]->data = ai::Tensor(ai::TensorShape({4}), {3.0f, 4.0f, 5.0f, 6.0f});
+        dst.parameters()[1]->data = ai::Tensor(ai::TensorShape({4}), {-1.0f, -2.0f, -3.0f, -4.0f});
+        dst.buffers()[0]->copy_from(ai::Tensor(ai::TensorShape({4}), {0.5f, 1.5f, 2.5f, 3.5f}));
+        dst.buffers()[1]->copy_from(ai::Tensor(ai::TensorShape({4}), {2.0f, 3.0f, 4.0f, 5.0f}));
+
+        const ai::Tensor saved_gamma = dst.gamma().data.clone();
+        const ai::Tensor saved_beta = dst.beta().data.clone();
+        const ai::Tensor saved_rm = dst.running_mean().clone();
+        const ai::Tensor saved_rv = dst.running_var().clone();
+
+        ai::test::expect_throws<std::runtime_error>(
+            [&]() { ai::io::load_checkpoint(corrupt_path, dst); },
+            "corrupted BatchNorm2D checkpoint must throw std::runtime_error");
+        AI_CHECK_MSG(ai::test::tensors_approx_equal(dst.gamma().data, saved_gamma, 0.0f, 0.0f) &&
+                         ai::test::tensors_approx_equal(dst.beta().data, saved_beta, 0.0f, 0.0f) &&
+                         ai::test::tensors_approx_equal(dst.running_mean(), saved_rm, 0.0f, 0.0f) &&
+                         ai::test::tensors_approx_equal(dst.running_var(), saved_rv, 0.0f, 0.0f),
+                     "corrupt checkpoint failure must leave params and running_* untouched");
+
+        ai::test::expect_throws<std::invalid_argument>(
+            [&]() { ai::io::load_checkpoint(mismatch_path, dst); },
+            "shape-mismatched BatchNorm2D checkpoint must throw std::invalid_argument");
+        AI_CHECK_MSG(ai::test::tensors_approx_equal(dst.gamma().data, saved_gamma, 0.0f, 0.0f) &&
+                         ai::test::tensors_approx_equal(dst.beta().data, saved_beta, 0.0f, 0.0f) &&
+                         ai::test::tensors_approx_equal(dst.running_mean(), saved_rm, 0.0f, 0.0f) &&
+                         ai::test::tensors_approx_equal(dst.running_var(), saved_rv, 0.0f, 0.0f),
+                     "mismatched checkpoint failure must leave params and running_* untouched");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -347,6 +577,8 @@ int main() {
     test_finite_difference_train_and_eval();
     test_checkpoint_round_trip();
     test_no_grad_mode_toggle_and_errors();
+    test_large_channels_eval_fold_and_nograd_cache_isolation();
+    test_accumulation_non_contiguous_and_atomic_failures();
 
     std::cout << "BatchNorm2D tests passed.\n";
     return 0;

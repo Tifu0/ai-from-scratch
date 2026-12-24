@@ -1,13 +1,12 @@
+#include "test_io_helpers.hpp"
 #include "test_utils.hpp"
 
-#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
-#include <system_error>
 #include <vector>
 
 #ifdef _WIN32
@@ -23,71 +22,11 @@
 
 namespace {
 
-class TempDirGuard {
-public:
-    TempDirGuard() {
-        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        path_ =
-            std::filesystem::temp_directory_path() / ("ai_cnn_e2e_test_" + std::to_string(stamp));
-        std::filesystem::create_directories(path_);
-    }
-
-    ~TempDirGuard() noexcept {
-        std::error_code ec;
-        std::filesystem::remove_all(path_, ec);
-    }
-
-    TempDirGuard(const TempDirGuard&) = delete;
-    TempDirGuard& operator=(const TempDirGuard&) = delete;
-    TempDirGuard(TempDirGuard&&) = delete;
-    TempDirGuard& operator=(TempDirGuard&&) = delete;
-
-    const std::filesystem::path& path() const noexcept {
-        return path_;
-    }
-
-    std::filesystem::path file(const std::string& name) const {
-        return path_ / name;
-    }
-
-private:
-    std::filesystem::path path_;
-};
-
-void write_be_u32(std::ofstream& out, std::uint32_t value) {
-    const unsigned char bytes[4] = {
-        static_cast<unsigned char>((value >> 24U) & 0xFFU),
-        static_cast<unsigned char>((value >> 16U) & 0xFFU),
-        static_cast<unsigned char>((value >> 8U) & 0xFFU),
-        static_cast<unsigned char>(value & 0xFFU),
-    };
-    out.write(reinterpret_cast<const char*>(bytes), 4);
-}
-
-void write_idx_images(const std::filesystem::path& path,
-                      std::uint32_t count,
-                      std::uint32_t rows,
-                      std::uint32_t cols,
-                      const std::vector<std::uint8_t>& pixels) {
-    AI_CHECK_MSG(pixels.size() == static_cast<std::size_t>(count) * rows * cols,
-                 "Synthetic IDX image pixel size mismatch");
-    std::ofstream out(path, std::ios::binary);
-    AI_CHECK_MSG(out.is_open(), "Failed to open synthetic IDX image file");
-    write_be_u32(out, 0x00000803U);
-    write_be_u32(out, count);
-    write_be_u32(out, rows);
-    write_be_u32(out, cols);
-    out.write(reinterpret_cast<const char*>(pixels.data()),
-              static_cast<std::streamsize>(pixels.size()));
-    out.flush();
-    AI_CHECK_MSG(out.good(), "Failed to flush synthetic IDX image file");
-}
-
 void write_idx_labels(const std::filesystem::path& path, const std::vector<std::uint8_t>& labels) {
     std::ofstream out(path, std::ios::binary);
     AI_CHECK_MSG(out.is_open(), "Failed to open synthetic IDX label file");
-    write_be_u32(out, 0x00000801U);
-    write_be_u32(out, static_cast<std::uint32_t>(labels.size()));
+    ai::test::write_be_u32(out, 0x00000801U);
+    ai::test::write_be_u32(out, static_cast<std::uint32_t>(labels.size()));
     out.write(reinterpret_cast<const char*>(labels.data()),
               static_cast<std::streamsize>(labels.size()));
     out.flush();
@@ -114,18 +53,18 @@ void populate_synthetic_idx_dataset(const std::filesystem::path& dir,
         return px;
     };
 
-    write_idx_images(dir / "train-images-idx3-ubyte",
-                     static_cast<std::uint32_t>(train_labels.size()),
-                     static_cast<std::uint32_t>(kH),
-                     static_cast<std::uint32_t>(kW),
-                     make_pixels(train_labels));
+    ai::test::write_idx_images(dir / "train-images-idx3-ubyte",
+                               static_cast<std::uint32_t>(train_labels.size()),
+                               static_cast<std::uint32_t>(kH),
+                               static_cast<std::uint32_t>(kW),
+                               make_pixels(train_labels));
     write_idx_labels(dir / "train-labels-idx1-ubyte", train_labels);
 
-    write_idx_images(dir / "t10k-images-idx3-ubyte",
-                     static_cast<std::uint32_t>(test_labels.size()),
-                     static_cast<std::uint32_t>(kH),
-                     static_cast<std::uint32_t>(kW),
-                     make_pixels(test_labels));
+    ai::test::write_idx_images(dir / "t10k-images-idx3-ubyte",
+                               static_cast<std::uint32_t>(test_labels.size()),
+                               static_cast<std::uint32_t>(kH),
+                               static_cast<std::uint32_t>(kW),
+                               make_pixels(test_labels));
     write_idx_labels(dir / "t10k-labels-idx1-ubyte", test_labels);
 }
 
@@ -311,17 +250,35 @@ int main(int argc, char* argv[]) {
     const std::filesystem::path exe_path(argv[1]);
     AI_CHECK_MSG(std::filesystem::exists(exe_path), "ai_cnn executable path must exist");
 
-    TempDirGuard tmp;
+    ai::test::TempDirGuard tmp("cnn_e2e");
 
-    // 1. --help exits 0 and prints CLI options.
+    // 1. --help exits 0 and prints all 17 CLI options.
     {
         const ProcessResult res = run_process(exe_path, {"--help"}, tmp.path());
         AI_CHECK_MSG(res.exit_code == 0, "ai_cnn --help must exit 0");
-        AI_CHECK(res.stdout_text.find("--dataset") != std::string::npos);
-        AI_CHECK(res.stdout_text.find("--arch") != std::string::npos);
-        AI_CHECK(res.stdout_text.find("--scheduler") != std::string::npos);
-        AI_CHECK(res.stdout_text.find("--save-checkpoint") != std::string::npos);
-        AI_CHECK(res.stdout_text.find("--resume") != std::string::npos);
+        const std::vector<std::string> expected_flags = {
+            "--dataset",
+            "--data-dir",
+            "--max-train",
+            "--max-test",
+            "--augment",
+            "--arch",
+            "--activation",
+            "--optimizer",
+            "--lr",
+            "--scheduler",
+            "--weight-decay",
+            "--batch-size",
+            "--epochs",
+            "--save-checkpoint",
+            "--resume",
+            "--seed",
+            "-h, --help",
+        };
+        for (const std::string& flag : expected_flags) {
+            AI_CHECK_MSG(res.stdout_text.find(flag) != std::string::npos,
+                         "ai_cnn --help must list all 17 flags");
+        }
     }
 
     // 2. IDX 2-epoch train -> save-checkpoint -> resume (2 additional epochs) with loss drop.
@@ -355,8 +312,6 @@ int main(int argc, char* argv[]) {
                                                 "convnet",
                                                 "--optimizer",
                                                 "adamw",
-                                                "--lr",
-                                                "0.02",
                                                 "--scheduler",
                                                 "step",
                                                 "--batch-size",
@@ -371,6 +326,8 @@ int main(int argc, char* argv[]) {
                                                 ckpt_path.string()},
                                                tmp.path());
         AI_CHECK_MSG(run2.exit_code == 0, "IDX resume run2 must exit 0");
+        AI_CHECK_MSG(run2.stderr_text.find("--lr") == std::string::npos,
+                     "Omitting --lr on --resume must not emit an --lr override warning");
         AI_CHECK(run2.stdout_text.find("Epoch  3/4") != std::string::npos ||
                  run2.stdout_text.find("Epoch 3/4") != std::string::npos);
         AI_CHECK(run2.stdout_text.find("Final Test Evaluation") != std::string::npos);
@@ -463,7 +420,7 @@ int main(int argc, char* argv[]) {
         AI_CHECK(run2.stdout_text.find("Final Test Evaluation") != std::string::npos);
     }
 
-    // 4. Exhausted CosineAnnealingLR on --resume must emit warning on stderr.
+    // 4. Exhausted CosineAnnealingLR + explicit --lr on --resume must emit both warnings.
     {
         const auto data_dir = tmp.file("idx_cosine");
         const auto ckpt_path = tmp.file("idx_cos.aicp");
@@ -476,7 +433,7 @@ int main(int argc, char* argv[]) {
                                                 "--data-dir",
                                                 data_dir.string(),
                                                 "--arch",
-                                                "lenet",
+                                                "mini_resnet",
                                                 "--scheduler",
                                                 "cosine",
                                                 "--lr",
@@ -498,7 +455,7 @@ int main(int argc, char* argv[]) {
                                                 "--data-dir",
                                                 data_dir.string(),
                                                 "--arch",
-                                                "lenet",
+                                                "mini_resnet",
                                                 "--scheduler",
                                                 "cosine",
                                                 "--lr",
@@ -513,9 +470,17 @@ int main(int argc, char* argv[]) {
                                                 ckpt_path.string()},
                                                tmp.path());
         AI_CHECK_MSG(run2.exit_code == 0, "Exhausted cosine resume must still exit 0");
-        AI_CHECK_MSG(run2.stderr_text.find("Warning:") != std::string::npos &&
-                         run2.stderr_text.find("CosineAnnealingLR") != std::string::npos,
-                     "Resuming an exhausted CosineAnnealingLR must warn on stderr");
+        AI_CHECK_MSG(
+            run2.stderr_text.find("Warning:") != std::string::npos &&
+                run2.stderr_text.find("CosineAnnealingLR") != std::string::npos &&
+                run2.stderr_text.find("BatchNorm2D") != std::string::npos &&
+                run2.stderr_text.find("running_") != std::string::npos &&
+                run2.stderr_text.find("train()") != std::string::npos,
+            "Resuming an exhausted CosineAnnealingLR must clarify BatchNorm2D running_* updates");
+        AI_CHECK_MSG(run2.stderr_text.find("--lr") != std::string::npos &&
+                         run2.stderr_text.find("overridden") != std::string::npos &&
+                         run2.stderr_text.find("checkpoint") != std::string::npos,
+                     "Passing explicit --lr with --resume must warn that CLI --lr is overridden");
     }
 
     // 5. Unseen class in IDX test set must fail before Epoch 1.

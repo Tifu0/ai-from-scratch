@@ -7,16 +7,16 @@
 - **Target Tests:** `tests/test_cnn.cpp`, `tests/test_cnn_e2e.cpp` (registered only when `TARGET ai_cnn_lib` / `TARGET ai_cnn` exists; skipped cleanly under `-DAI_BUILD_MODELS=OFF`)
 
 ## 1. Overview & Scope
-Stage 2 delivers a standalone static library (`ai_cnn_lib`) and CLI executable (`ai_cnn`) under namespace `ai::cnn` that compose existing `ai_core` convolutional, normalization, pooling, residual, scheduling, augmentation, and checkpointing primitives without modifying `core/` or `models/01_mlp/`.
+Stage 2 delivers a standalone static library (`ai_cnn_lib`) and CLI executable (`ai_cnn`) under namespace `ai::cnn` that compose existing `ai_core` convolutional, normalization, pooling, residual, scheduling, augmentation, and checkpointing primitives while sharing light CLI/seed helpers with `models/01_mlp/` via `models/common/` (`ai_models_common`). Neither `ai_mlp_lib` nor `ai_cnn_lib` depends on the other, and `ai_core` never depends on `models/`.
 
 - **In scope (`models/02_cnn/`):**
   - Model configuration (`CNNArch`, `CNNConfig`) and single deep builder (`build_cnn`) producing `ai::Sequential` networks for `lenet`, `convnet`, and `mini_resnet` parameterized by `(in_channels, image_h, image_w, num_classes, activation, seed)`.
   - Stage 2 training wrapper (`SchedulerType`, `CNNTrainOptions`, `CNNTrainResult`, `train_cnn`, `build_scheduler`) delegating supervised training to `ai::fit`, attaching optional `ai::CosineAnnealingLR` or `ai::StepLR` schedulers, and saving the best-loss `AICP` v1 checkpoint (`ai::io::save_checkpoint`) with validated deterministic metadata.
   - Strict command-line parser, dataset path resolver, and usage formatter (`DatasetType`, `CLIConfig`, `resolve_dataset_dir`, `parse_args`, `usage_text`) matching `ai_mlp` parsing discipline.
-  - Dataset-decoupled `main.cpp` entrypoint supporting big-endian IDX (`mnist`, `fashion_mnist`, reshaped to NCHW `(N, 1, rows, cols)` after reading the IDX3 header and delegating payload verification to `ai::MNISTLoader::load`) and binary CIFAR-10 (`cifar10`, via `ai::CIFAR10Loader`), optional training-only `ai::ImageDataset` augmentation, checkpoint saving and strict resumption, per-epoch logging, and final test evaluation.
+  - Dataset-decoupled `main.cpp` entrypoint supporting big-endian IDX (`mnist`, `fashion_mnist`, loaded directly in NCHW `(N, 1, rows, cols)` via `ai::MNISTLoader::load_nchw` in a single file open per input file without copying targets) and binary CIFAR-10 (`cifar10`, via `ai::CIFAR10Loader`), optional training-only `ai::ImageDataset` augmentation, checkpoint saving and strict resumption, per-epoch logging, and final test evaluation.
 - **Out of scope:**
-  - Any modification to `core/` public headers or implementations, or refactoring `models/01_mlp/`.
-  - Speculative abstractions (no shared `models/common/` extraction for one extra caller, no generic architecture registry or factory templates, no extra CLI flags beyond the required Stage 2 surface).
+  - Coupling `ai_core` to `models/`, coupling `models/01_mlp/` and `models/02_cnn/` directly to each other, or building `models/common/` when `-DAI_BUILD_MODELS=OFF`.
+  - Speculative abstractions (no generic architecture registry or factory templates, no extra CLI flags beyond the required Stage 2 surface). In particular, `ai::Normalize` (`core/include/ai/transforms.hpp`) is implemented and tested as a reusable primitive in `ai_core` and is intentionally not exposed as a CLI flag in `ai_cnn` during Phase 2 (`main.cpp` delegates `[0, 1]` rescaling directly to the dataset loaders via `normalize = true`).
   - Multi-threaded prefetching, mixed precision, ONNX/export formats, or automatic dataset downloading.
 
 ## 2. Public API & Contracts
@@ -39,7 +39,7 @@ Namespace: `ai::cnn`
   - `seed` (`std::uint32_t`, default `42U`).
 - **`std::unique_ptr<ai::Sequential> build_cnn(const CNNConfig& config)`:**
   - Validates `in_channels > 0`, `image_h > 0`, `image_w > 0`, `num_classes >= 1`, valid `arch`, valid `activation`, and architecture-specific minimum spatial extents before allocating layers.
-  - Derives deterministic distinct 32-bit child seeds from `(config.seed, index)` using a Weyl-sequence plus SplitMix32 bijective mixer.
+  - Derives deterministic distinct 32-bit child seeds from `(config.seed, index)` via `ai::models::derive_seed` (Weyl-sequence plus SplitMix32 bijective mixer in `models/common/seed_utils.hpp`).
   - Produces raw logits of shape `(B, num_classes)` without trailing `Softmax` or `LogSoftmax`, directly compatible with `ai::CrossEntropyLoss`.
   - **`lenet` topology:** `Conv2D(in_channels -> 6, 5x5, stride=1, pad=2, bias=true)` -> `Act` -> `AvgPool2D(2x2, stride=2)` -> `Conv2D(6 -> 16, 5x5, stride=1, pad=0, bias=true)` -> `Act` -> `AvgPool2D(2x2, stride=2)` -> `Flatten` -> `Linear(16 * h2 * w2 -> 120, bias=true)` -> `Act` -> `Linear(120 -> 84, bias=true)` -> `Act` -> `Linear(84 -> num_classes, Xavier, bias=true)`. Spatial extents `h2` and `w2` are derived strictly from `(image_h, image_w)` (requiring `image_h >= 12` and `image_w >= 12`).
   - **`convnet` topology:** three `Conv-BN-Act` stages with `bias=false` before `BatchNorm2D`: `Conv2D(in_channels -> 16, 3x3, pad=1)` -> `BN(16)` -> `Act` -> `MaxPool2D(2x2, stride=2)` -> `Conv2D(16 -> 32, 3x3, pad=1)` -> `BN(32)` -> `Act` -> `MaxPool2D(2x2, stride=2)` -> `Conv2D(32 -> 64, 3x3, pad=1)` -> `BN(64)` -> `Act` -> `AdaptiveAvgPool2D({1, 1})` -> `Flatten` -> `Linear(64 -> num_classes, Xavier, bias=true)` (requiring `image_h >= 4` and `image_w >= 4`).
@@ -85,6 +85,7 @@ Namespace: `ai::cnn`
   - `data_dir` (`std::optional<std::filesystem::path>`, resolved to `data/<dataset>` when omitted).
   - `cnn` (`CNNConfig`, default `CNNArch::ConvNet`).
   - `optimizer` (`OptimizerConfig`, default `OptimizerType::AdamW`, `lr = 1e-3f`; becomes `0.05f` when `--optimizer sgd` is set without explicit `--lr`).
+  - `lr_explicit` (`bool`, default `false`; set to `true` when `--lr` is explicitly supplied on the command line).
   - `train` (`TrainConfig`, default `batch_size = 64`, `epochs = 10`, `seed = 42`).
   - `scheduler` (`SchedulerType`, default `SchedulerType::None`).
   - `augment` (`bool`, default `false`).
@@ -97,7 +98,7 @@ Namespace: `ai::cnn`
   - Returns `*config.data_dir` if explicitly specified, or `std::filesystem::path("data") / to_string(config.dataset)`.
 - **`CLIConfig parse_args(int argc, char* argv[])`:**
   - Parses `--dataset`, `--data-dir`, `--arch`, `--activation`, `--optimizer`, `--lr`, `--scheduler`, `--weight-decay`, `--batch-size`, `--epochs`, `--augment`, `--save-checkpoint`, `--resume`, `--seed`, `--max-train`, `--max-test`, and `-h`/`--help`.
-  - Uses strict `std::from_chars` decimal/scientific parsing (rejecting empty tokens, leading whitespace, hex floats, trailing characters, non-finite values, overflow, and underflow-to-zero, while permitting finite float32 subnormals).
+  - Uses shared strict CLI helpers (`models/common/cli_utils.hpp`: `require_value`, `parse_float`, `parse_non_negative_float`, `parse_integer`, `parse_positive_index`, `parse_activation`, `parse_optimizer`) enforcing `std::from_chars` decimal/scientific parsing (rejecting empty tokens, leading whitespace, hex floats, trailing characters, non-finite values, overflow, and underflow-to-zero, while permitting finite float32 subnormals).
   - Rejects empty path values on `--data-dir`, `--save-checkpoint`, and `--resume`.
   - Applies optimizer-aware learning rate default (`0.05f` for `sgd`, `1e-3f` otherwise) regardless of flag order when `--lr` is omitted.
   - Propagates `--seed` to both `cnn.seed` and `train.seed`.
@@ -106,19 +107,20 @@ Namespace: `ai::cnn`
 - **`main.cpp`:**
   - Parses CLI arguments and exits `0` after printing usage when `show_help` is true.
   - Loads train and test datasets according to `config.dataset` without coupling `CNNConfig`/`build_cnn` to loaders:
-    - For `mnist` and `fashion_mnist`: validates the 16-byte big-endian IDX3 header (`0x00000803`, positive `rows` and `cols`) for both train and test files, checks matching `(rows, cols)`, loads normalized pixels via `ai::MNISTLoader::load`, reshapes inputs O(1) to `(N, 1, rows, cols)`, and infers `num_classes` strictly from `train_dataset` labels (validating both train and test labels in `[0, num_classes - 1]` before Epoch 1).
+    - For `mnist` and `fashion_mnist`: loads normalized pixels and labels directly as NCHW `(N, 1, rows, cols)` via `ai::MNISTLoader::load_nchw` (single open per file with `std::error_code` validation, zero target cloning), checks matching `sample_shape()` between train and test datasets, and infers `num_classes` strictly from `train_dataset` labels (validating both train and test labels in `[0, num_classes - 1]` before Epoch 1).
     - For `cifar10`: loads via `ai::CIFAR10Loader::load_train` and `load_test`, setting `(in_channels, image_h, image_w, num_classes)` to `(3, 32, 32, 10)`.
   - Builds the model (`build_cnn`), optimizer (`build_optimizer`), and optional scheduler (`build_scheduler`).
-  - When `resume_path` is provided, calls `ai::io::load_checkpoint` into the pre-constructed model, optimizer, and scheduler before Epoch 1, validates required metadata compatibility (`arch`, `activation`, `dataset`, `in_channels`, `image_h`, `image_w`, `num_classes`, `optimizer`, `scheduler`), restores `start_epoch` from checkpoint metadata `"epoch"` and `initial_best_loss` from `"best_loss"` (so a worse resumed epoch never overwrites a prior better checkpoint), and emits a clear warning to `std::cerr` if a resumed `ai::CosineAnnealingLR` is already exhausted (`step_count() >= total_steps()` and active LR is `0.0f`).
+  - When `resume_path` is provided, calls `ai::io::load_checkpoint` into the pre-constructed model, optimizer, and scheduler before Epoch 1, validates required metadata compatibility (`arch`, `activation`, `dataset`, `in_channels`, `image_h`, `image_w`, `num_classes`, `optimizer`, `scheduler`), restores `start_epoch` from checkpoint metadata `"epoch"` and `initial_best_loss` from `"best_loss"` (so a worse resumed epoch never overwrites a prior better checkpoint), emits a warning to `std::cerr` if `--lr` was explicitly passed on the CLI (`config.lr_explicit`) noting that it is overridden by the checkpoint state, and emits a warning to `std::cerr` if a resumed `ai::CosineAnnealingLR` is already exhausted (`step_count() >= total_steps()` and active LR is `0.0f`) clarifying that trainable weights will not be updated while `BatchNorm2D` `running_*` statistical buffers continue updating during `train()` (when present).
   - When `augment` is enabled, wraps only `train_dataset` in an `ai::ImageDataset` seeded deterministically from `config.train.seed` (never mutating base data or augmenting test evaluation):
     - `RandomCrop({image_h, image_w}, {pad, pad}, 0.0f)` where `pad` is `4` for `min(H, W) >= 32`, `2` for `min(H, W) >= 16`, and `1` otherwise.
     - `RandomHorizontalFlip(0.5f)` only for `fashion_mnist` and `cifar10`; omitted for `mnist` so digit orientation semantics are preserved.
+    - Per-channel `ai::Normalize` standardization is intentionally not chained or exposed as a CLI flag in `ai_cnn` during Phase 2; it remains available as a tested reusable primitive in `ai_core` for custom C++ pipelines.
   - Runs `train_cnn`, reports per-epoch loss, accuracy, learning rate, and elapsed wall-clock seconds, reports checkpoint saves, and prints final test evaluation loss and accuracy.
   - Catches `std::exception`, prints diagnostic message to `std::cerr`, and returns exit status `1`.
 
 ## 3. Tensor / Matrix Shapes & Memory Layout
 - All spatial inputs and intermediate activations use contiguous Row-Major `NCHW` tensors of shape `(B, C, H, W)`.
-- **IDX reshaping:** `(N, rows * cols)` loaded by `ai::MNISTLoader` is viewed as `(N, 1, rows, cols)` without copying pixel buffers.
+- **IDX NCHW loading:** `ai::MNISTLoader::load_nchw` decodes directly into contiguous Row-Major `(N, 1, rows, cols)` without extra reshapes or target copies.
 - **CIFAR-10:** `(N, 3, 32, 32)` returned natively by `ai::CIFAR10Loader`.
 - **`lenet`:** `(B, C_in, H, W)` -> `conv1` `(B, 6, H, W)` -> `pool1` `(B, 6, floor(H/2), floor(W/2))` -> `conv2` `(B, 16, h1 - 4, w1 - 4)` -> `pool2` `(B, 16, h2, w2)` -> `Flatten` `(B, 16 * h2 * w2)` -> `(B, 120)` -> `(B, 84)` -> `(B, num_classes)`.
   - For `28x28`: `h2 = 5, w2 = 5` (flatten dim `400`).
@@ -132,7 +134,7 @@ Namespace: `ai::cnn`
 - **Initialization:** All hidden `Conv2D`, `ResidualBlock`, and hidden `Linear` layers use `ai::recommended_init(config.activation)` (`He` for rectified/unbounded activations, `Xavier` for `Sigmoid`/`Tanh`); the final classification `Linear` head uses `ai::InitStrategy::Xavier`.
 - **Bias policy:** `Conv2D` layers immediately preceding `BatchNorm2D` disable bias (`use_bias = false`); standalone `Conv2D` layers in `lenet` and all `Linear` layers enable bias.
 - **Loss & precision:** Training and evaluation delegate strictly to `ai::fit` / `ai::evaluate` using `ai::CrossEntropyLoss(Reduction::Mean)` (`LogSoftmax` + `NLLLoss` with `double`-precision sample-weighted accumulation). `BatchNorm2D` maintains `double`-precision running statistics updates and exact eval-mode freezing via `evaluate()`.
-- **Determinism:** Explicit seeds control weight initialization, `DataLoader` shuffling, and `ImageDataset` augmentation. Derived module seeds are deterministic bijective mixes of `(config.seed, module_index)`. Augmentation seed is derived deterministically from `config.train.seed` so it never duplicates the `DataLoader` shuffle stream.
+- **Determinism:** Explicit seeds control weight initialization, `DataLoader` shuffling, and `ImageDataset` augmentation. Derived module seeds use `ai::models::derive_seed(config.seed, module_index)`. Augmentation seed uses `ai::models::splitmix32(config.train.seed ^ 0xA5A5A5A5U)` so it never duplicates the `DataLoader` shuffle stream.
 - **Resume & scheduler semantics:** `save_checkpoint` writes atomically via sibling temp file and rename with CRC32 integrity (so `--resume` and `--save-checkpoint` may target the same path safely). Resuming restores model weights, gradients are cleared on epoch steps, `BatchNorm2D` running statistics, optimizer moments/step count, and scheduler state (`base_lrs`, `step_count`, hyperparameters). Resuming a completed `CosineAnnealingLR` checkpoint preserves its saturated floor LR without silently mutating schedule length.
 - **Eigen 3.4.0 & strict warnings:** All code compiles cleanly with `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wdouble-promotion -Wold-style-cast -Werror` (GCC/Clang) and `/W4 /permissive-` (MSVC) with zero Eigen 3.5-only APIs.
 
@@ -150,7 +152,7 @@ Namespace: `ai::cnn`
   - `cnn_trainer`: `build_scheduler` (`None`, `Cosine`, `Step`, error cases), `train_cnn` with `CosineAnnealingLR` and `StepLR`, best-checkpoint saving (verifying lower-loss epoch wins and non-finite loss guard), checkpoint load + `evaluate()` bit-exact reproducibility, metadata persistence, `set_training()` restoration, and convergence on a structured synthetic 4D dataset.
 - **End-to-End Tests (`tests/test_cnn_e2e.cpp`, registered as `cnn_e2e` when `TARGET ai_cnn` exists):**
   - Uses an RAII temp directory with synthetic big-endian IDX3/IDX1 files (`28x28`, 3 classes) and synthetic CIFAR-10 binary batch files (`data_batch_1..5.bin` + `test_batch.bin`, `3x32x32`).
-  - Verifies `--help` (exit `0`), IDX 2-epoch training -> `--save-checkpoint` -> `--resume` (exit `0`, decreasing loss, epoch counter advancing, reproducible evaluation), CIFAR-10 2-epoch training -> `--save-checkpoint` -> `--resume` with `--augment` and `--scheduler step` (exit `0`), and pre-Epoch-1 failure (exit `1`) on mismatched resume architecture/dataset metadata or unseen test class under inferred `num_classes`.
+  - Verifies `--help` (exit `0`, all 17 flags present), IDX 2-epoch training -> `--save-checkpoint` -> `--resume` (exit `0`, decreasing loss, epoch counter advancing, reproducible evaluation, no `--lr` override warning when `--lr` is omitted), CIFAR-10 2-epoch training -> `--save-checkpoint` -> `--resume` with `--augment` and `--scheduler step` (exit `0`), exhausted `CosineAnnealingLR` + explicit `--lr` warnings on `stderr` (clarifying `BatchNorm2D` `running_*` buffer updates on `mini_resnet` and `--lr` override by checkpoint), and pre-Epoch-1 failure (exit `1`) on mismatched resume architecture/dataset metadata or unseen test class under inferred `num_classes`.
 - **Real Convergence Verification:**
   - Measure `Release` + `-DAI_ENABLE_NATIVE_ARCH=ON` loss, accuracy, and epoch time on local `data/mnist` and `data/fashion_mnist` (plus CIFAR-10 if present, otherwise report structured synthetic benchmark explicitly) and record exact results in `README.md`.
 - **Quality Gate:**

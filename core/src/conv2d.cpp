@@ -253,13 +253,14 @@ int current_thread_id() noexcept {
 #endif
 }
 
-std::size_t align_to_cache_line_floats(std::size_t count) {
-    constexpr std::size_t kFloatsPerLine = kTensorAlignment / sizeof(float);
-    const std::size_t rem = count % kFloatsPerLine;
+template <typename T>
+std::size_t align_to_cache_line(std::size_t count) {
+    constexpr std::size_t kElemsPerLine = kTensorAlignment / sizeof(T);
+    const std::size_t rem = count % kElemsPerLine;
     if (rem == 0) {
         return count;
     }
-    const std::size_t pad = kFloatsPerLine - rem;
+    const std::size_t pad = kElemsPerLine - rem;
     if (count > std::numeric_limits<std::size_t>::max() - pad) {
         throw std::invalid_argument("Conv2D workspace size overflow");
     }
@@ -271,6 +272,47 @@ void ensure_workspace_capacity(Tensor& workspace, std::size_t needed) {
         workspace.numel() < needed) {
         workspace.resize_in_place(TensorShape({needed}));
     }
+}
+
+struct PreparedGradBuffers {
+    float* dw_base{nullptr};
+    std::size_t dw_stride{0};
+    double* db_base{nullptr};
+    std::size_t db_stride{0};
+};
+
+PreparedGradBuffers prepare_backward_grad_workspace(detail::Conv2DBackwardWorkspace& grad_ws,
+                                                    int num_threads,
+                                                    Eigen::Index out_c,
+                                                    Eigen::Index k_dim,
+                                                    bool has_bias_grad) {
+    const std::size_t threads_u = static_cast<std::size_t>(num_threads);
+    const std::size_t out_c_u = static_cast<std::size_t>(out_c);
+    PreparedGradBuffers bufs;
+
+    if (num_threads > 1) {
+        const std::size_t dw_plane =
+            checked_mul_size(out_c_u, static_cast<std::size_t>(k_dim), "Conv2D dW size overflow");
+        bufs.dw_stride = align_to_cache_line<float>(dw_plane);
+        const std::size_t total_dw =
+            checked_mul_size(threads_u, bufs.dw_stride, "Conv2D dW workspace size overflow");
+        ensure_workspace_capacity(grad_ws.dw_scratch, total_dw);
+        bufs.dw_base = grad_ws.dw_scratch.data();
+        std::fill_n(bufs.dw_base, total_dw, 0.0f);
+    }
+
+    if (has_bias_grad) {
+        bufs.db_stride = (num_threads > 1) ? align_to_cache_line<double>(out_c_u) : out_c_u;
+        const std::size_t total_db =
+            checked_mul_size(threads_u, bufs.db_stride, "Conv2D db workspace size overflow");
+        if (grad_ws.db_scratch.size() < total_db) {
+            grad_ws.db_scratch.resize(total_db);
+        }
+        bufs.db_base = grad_ws.db_scratch.data();
+        std::fill_n(bufs.db_base, total_db, 0.0);
+    }
+
+    return bufs;
 }
 
 void im2col_sample(const float* x_sample,
@@ -385,15 +427,16 @@ void col2im_sample(const float* col_in,
 void reduce_thread_grads(int num_threads,
                          Eigen::Index out_c,
                          Eigen::Index k_dim,
-                         const std::vector<Tensor>& thread_dw,
+                         const PreparedGradBuffers& grad_bufs,
                          Tensor& weight_grad,
-                         const std::vector<std::vector<double>>& thread_db,
                          Tensor* bias_grad) {
     if (num_threads > 1) {
         Eigen::Map<RowMajorMatrixXf> dw_total(weight_grad.data(), out_c, k_dim);
         for (int t = 0; t < num_threads; ++t) {
             const Eigen::Map<const RowMajorMatrixXf> dw_part(
-                thread_dw[static_cast<std::size_t>(t)].data(), out_c, k_dim);
+                grad_bufs.dw_base + static_cast<std::size_t>(t) * grad_bufs.dw_stride,
+                out_c,
+                k_dim);
             dw_total.noalias() += dw_part;
         }
     }
@@ -403,7 +446,7 @@ void reduce_thread_grads(int num_threads,
         for (std::size_t c = 0; c < out_c_u; ++c) {
             double total = 0.0;
             for (int t = 0; t < num_threads; ++t) {
-                total += thread_db[static_cast<std::size_t>(t)][c];
+                total += grad_bufs.db_base[static_cast<std::size_t>(t) * grad_bufs.db_stride + c];
             }
             db_out[c] += static_cast<float>(total);
         }
@@ -419,7 +462,8 @@ Tensor conv2d_forward_1x1(const Tensor& input,
     const Tensor b_c = (bias != nullptr) ? bias->contiguous() : Tensor{};
     const float* b_ptr = (bias != nullptr) ? b_c.data() : nullptr;
 
-    Tensor output(make_output_shape(g));
+    // Eigen's .noalias() GEMM overwrites the entire output slice before reading.
+    Tensor output = Tensor::uninitialized(make_output_shape(g));
     const Eigen::Map<const RowMajorMatrixXf> w_mat(w_c.data(), g.out_c, g.in_c);
 
 #ifdef _OPENMP
@@ -433,9 +477,8 @@ Tensor conv2d_forward_1x1(const Tensor& input,
             output.data() + static_cast<std::size_t>(b) * g.out_sample_size, g.out_c, g.s_out);
         out_mat.noalias() = w_mat * x_mat;
         if (b_ptr != nullptr) {
-            for (Eigen::Index c = 0; c < g.out_c; ++c) {
-                out_mat.row(c).array() += b_ptr[c];
-            }
+            const Eigen::Map<const Eigen::VectorXf> b_vec(b_ptr, g.out_c);
+            out_mat.colwise() += b_vec;
         }
     }
     return output;
@@ -446,30 +489,18 @@ Tensor conv2d_backward_1x1(const Tensor& grad_output,
                            const Tensor& weight,
                            Tensor& weight_grad,
                            Tensor* bias_grad,
-                           const Conv2DGeometry& g) {
+                           const Conv2DGeometry& g,
+                           detail::Conv2DBackwardWorkspace& grad_workspace) {
     const Tensor dy_c = grad_output.contiguous();
     const Tensor x_c = input.contiguous();
     const Tensor w_c = weight.contiguous();
 
-    Tensor grad_input(x_c.shape());
+    // Eigen's .noalias() GEMM overwrites the entire grad_input slice before reading.
+    Tensor grad_input = Tensor::uninitialized(x_c.shape());
     const Eigen::Map<const RowMajorMatrixXf> w_mat(w_c.data(), g.out_c, g.in_c);
     const int num_threads = compute_num_threads(g.batch);
-    const std::size_t threads_u = static_cast<std::size_t>(num_threads);
-
-    std::vector<Tensor> thread_dw;
-    if (num_threads > 1) {
-        const TensorShape dw_shape(
-            {static_cast<std::size_t>(g.out_c), static_cast<std::size_t>(g.in_c)});
-        thread_dw.reserve(threads_u);
-        for (int t = 0; t < num_threads; ++t) {
-            thread_dw.emplace_back(dw_shape, 0.0f);
-        }
-    }
-
-    std::vector<std::vector<double>> thread_db;
-    if (bias_grad != nullptr) {
-        thread_db.assign(threads_u, std::vector<double>(static_cast<std::size_t>(g.out_c), 0.0));
-    }
+    const PreparedGradBuffers grad_bufs = prepare_backward_grad_workspace(
+        grad_workspace, num_threads, g.out_c, g.in_c, bias_grad != nullptr);
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1)
@@ -483,12 +514,13 @@ Tensor conv2d_backward_1x1(const Tensor& grad_output,
         Eigen::Map<RowMajorMatrixXf> dx_mat(
             grad_input.data() + static_cast<std::size_t>(b) * g.in_sample_size, g.in_c, g.s_in);
 
-        float* dw_ptr = (num_threads == 1) ? weight_grad.data() : thread_dw[tid_u].data();
+        float* dw_ptr = (num_threads == 1) ? weight_grad.data()
+                                           : (grad_bufs.dw_base + tid_u * grad_bufs.dw_stride);
         Eigen::Map<RowMajorMatrixXf> dw_mat(dw_ptr, g.out_c, g.in_c);
         dw_mat.noalias() += dy_mat * x_mat.transpose();
 
         if (bias_grad != nullptr) {
-            double* db_ptr = thread_db[tid_u].data();
+            double* db_ptr = grad_bufs.db_base + tid_u * grad_bufs.db_stride;
             for (Eigen::Index c = 0; c < g.out_c; ++c) {
                 db_ptr[static_cast<std::size_t>(c)] += dy_mat.row(c).cast<double>().sum();
             }
@@ -497,7 +529,7 @@ Tensor conv2d_backward_1x1(const Tensor& grad_output,
         dx_mat.noalias() = w_mat.transpose() * dy_mat;
     }
 
-    reduce_thread_grads(num_threads, g.out_c, g.in_c, thread_dw, weight_grad, thread_db, bias_grad);
+    reduce_thread_grads(num_threads, g.out_c, g.in_c, grad_bufs, weight_grad, bias_grad);
     return grad_input;
 }
 
@@ -519,7 +551,7 @@ Tensor conv2d_forward_im2col(const Tensor& input,
 
     const int num_threads = compute_num_threads(g.batch);
     const std::size_t ws_stride =
-        (num_threads > 1) ? align_to_cache_line_floats(g.col_plane_size) : g.col_plane_size;
+        (num_threads > 1) ? align_to_cache_line<float>(g.col_plane_size) : g.col_plane_size;
     const std::size_t total_ws = checked_mul_size(
         static_cast<std::size_t>(num_threads), ws_stride, "Conv2D workspace size overflow");
 
@@ -528,7 +560,8 @@ Tensor conv2d_forward_im2col(const Tensor& input,
     const Tensor b_c = (bias != nullptr) ? bias->contiguous() : Tensor{};
     const float* b_ptr = (bias != nullptr) ? b_c.data() : nullptr;
 
-    Tensor output(make_output_shape(g));
+    // Eigen's .noalias() GEMM overwrites the entire output slice before reading.
+    Tensor output = Tensor::uninitialized(make_output_shape(g));
     ensure_workspace_capacity(workspace, total_ws);
 
     const Eigen::Map<const RowMajorMatrixXf> w_mat(w_c.data(), g.out_c, g.k_dim);
@@ -549,9 +582,8 @@ Tensor conv2d_forward_im2col(const Tensor& input,
         Eigen::Map<RowMajorMatrixXf> out_mat(out_b, g.out_c, g.s_out);
         out_mat.noalias() = w_mat * col_mat;
         if (b_ptr != nullptr) {
-            for (Eigen::Index c = 0; c < g.out_c; ++c) {
-                out_mat.row(c).array() += b_ptr[c];
-            }
+            const Eigen::Map<const Eigen::VectorXf> b_vec(b_ptr, g.out_c);
+            out_mat.colwise() += b_vec;
         }
     }
 
@@ -566,7 +598,8 @@ Tensor conv2d_backward_im2col(const Tensor& grad_output,
                               Size2D stride,
                               Size2D padding,
                               Size2D dilation,
-                              Tensor& workspace) {
+                              Tensor& workspace,
+                              Conv2DBackwardWorkspace* grad_workspace) {
     constexpr const char* kCaller = "conv2d_backward_im2col";
     const Conv2DGeometry g = compute_geometry_from_shapes(
         input.shape(), weight.shape(), stride, padding, dilation, kCaller);
@@ -591,7 +624,7 @@ Tensor conv2d_backward_im2col(const Tensor& grad_output,
     const int num_threads = compute_num_threads(g.batch);
     const std::size_t threads_u = static_cast<std::size_t>(num_threads);
     const std::size_t ws_stride =
-        (num_threads > 1) ? align_to_cache_line_floats(g.col_plane_size) : g.col_plane_size;
+        (num_threads > 1) ? align_to_cache_line<float>(g.col_plane_size) : g.col_plane_size;
     const std::size_t total_ws =
         checked_mul_size(threads_u, ws_stride, "Conv2D workspace size overflow");
 
@@ -599,21 +632,13 @@ Tensor conv2d_backward_im2col(const Tensor& grad_output,
     const Tensor x_c = input.contiguous();
     const Tensor w_c = weight.contiguous();
 
+    // Must remain zero-initialized because col2im_sample accumulates via +=.
     Tensor grad_input(x_c.shape());
-    std::vector<Tensor> thread_dw;
-    if (num_threads > 1) {
-        const TensorShape dw_shape(
-            {static_cast<std::size_t>(g.out_c), static_cast<std::size_t>(g.k_dim)});
-        thread_dw.reserve(threads_u);
-        for (int t = 0; t < num_threads; ++t) {
-            thread_dw.emplace_back(dw_shape, 0.0f);
-        }
-    }
-
-    std::vector<std::vector<double>> thread_db;
-    if (bias_grad != nullptr) {
-        thread_db.assign(threads_u, std::vector<double>(static_cast<std::size_t>(g.out_c), 0.0));
-    }
+    Conv2DBackwardWorkspace local_grad_ws;
+    Conv2DBackwardWorkspace& active_grad_ws =
+        (grad_workspace != nullptr) ? *grad_workspace : local_grad_ws;
+    const PreparedGradBuffers grad_bufs = prepare_backward_grad_workspace(
+        active_grad_ws, num_threads, g.out_c, g.k_dim, bias_grad != nullptr);
 
     ensure_workspace_capacity(workspace, total_ws);
 
@@ -635,12 +660,13 @@ Tensor conv2d_backward_im2col(const Tensor& grad_output,
         Eigen::Map<RowMajorMatrixXf> col_mat(col_ptr, g.k_dim, g.s_out);
         const Eigen::Map<const RowMajorMatrixXf> dy_mat(dy_b, g.out_c, g.s_out);
 
-        float* dw_ptr = (num_threads == 1) ? weight_grad.data() : thread_dw[tid_u].data();
+        float* dw_ptr = (num_threads == 1) ? weight_grad.data()
+                                           : (grad_bufs.dw_base + tid_u * grad_bufs.dw_stride);
         Eigen::Map<RowMajorMatrixXf> dw_mat(dw_ptr, g.out_c, g.k_dim);
         dw_mat.noalias() += dy_mat * col_mat.transpose();
 
         if (bias_grad != nullptr) {
-            double* db_ptr = thread_db[tid_u].data();
+            double* db_ptr = grad_bufs.db_base + tid_u * grad_bufs.db_stride;
             for (Eigen::Index c = 0; c < g.out_c; ++c) {
                 db_ptr[static_cast<std::size_t>(c)] += dy_mat.row(c).cast<double>().sum();
             }
@@ -650,8 +676,7 @@ Tensor conv2d_backward_im2col(const Tensor& grad_output,
         col2im_sample(col_ptr, g, stride, padding, dilation, dx_b);
     }
 
-    reduce_thread_grads(
-        num_threads, g.out_c, g.k_dim, thread_dw, weight_grad, thread_db, bias_grad);
+    reduce_thread_grads(num_threads, g.out_c, g.k_dim, grad_bufs, weight_grad, bias_grad);
     return grad_input;
 }
 
@@ -775,7 +800,8 @@ Tensor Conv2D::backward(const Tensor& grad_output) {
                                    weight_.data,
                                    weight_.grad,
                                    use_bias_ ? &bias_.grad : nullptr,
-                                   geom);
+                                   geom,
+                                   grad_workspace_);
     }
 
     return detail::conv2d_backward_im2col(grad_output,
@@ -786,7 +812,8 @@ Tensor Conv2D::backward(const Tensor& grad_output) {
                                           stride_,
                                           padding_,
                                           dilation_,
-                                          col_workspace_);
+                                          col_workspace_,
+                                          &grad_workspace_);
 }
 
 std::vector<Parameter*> Conv2D::parameters() {
