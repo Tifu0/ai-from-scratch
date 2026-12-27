@@ -4,6 +4,7 @@
 #include "test_io_helpers.hpp"
 #include "test_utils.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -218,6 +219,158 @@ void test_lstm_hidden_size_overflow() {
         "LSTM max/4+1 hidden_size must throw overflow invalid_argument");
 }
 
+std::array<std::uint32_t, 2> derive_expected_seed_pair(std::uint32_t seed) {
+    std::mt19937 seed_rng(seed);
+    const std::uint32_t fwd_seed = static_cast<std::uint32_t>(seed_rng());
+    std::uint32_t bwd_seed = static_cast<std::uint32_t>(seed_rng());
+    if (bwd_seed == fwd_seed) {
+        bwd_seed ^= 0x9E3779B9U;
+    }
+    return {fwd_seed, bwd_seed};
+}
+
+void check_bi_lstm_finite_diff(ai::Bidirectional<ai::LSTM>& bi_lstm,
+                               ai::Tensor& x,
+                               ai::Tensor& h0,
+                               ai::Tensor& c0,
+                               const ai::Tensor& wo,
+                               const ai::LSTMState& ws,
+                               const char* label) {
+    bi_lstm.zero_grad();
+    static_cast<void>(bi_lstm.forward_seq(x, ai::LSTMState{h0, c0}));
+    const ai::LSTMBackward grads = bi_lstm.backward_seq(wo, ws);
+    auto params = bi_lstm.parameters();
+    AI_CHECK(params.size() == 8U);
+    std::vector<ai::Tensor> pgrads;
+    pgrads.reserve(params.size());
+    for (ai::Parameter* p : params) {
+        pgrads.push_back(p->grad.clone());
+    }
+    auto eval_bi = [&] {
+        ai::NoGradGuard g;
+        const ai::LSTMOutput o = bi_lstm.forward_seq(x, ai::LSTMState{h0, c0});
+        return ai::test::weighted_loss(o.output, wo) + ai::test::weighted_loss(o.state.h, ws.h) +
+               ai::test::weighted_loss(o.state.c, ws.c);
+    };
+    ai::test::check_finite_diff(x, grads.grad_input, eval_bi, 1e-3f, 3e-3f, 4e-3f, label);
+    ai::test::check_finite_diff(h0, grads.grad_state0.h, eval_bi, 1e-3f, 3e-3f, 4e-3f, label);
+    ai::test::check_finite_diff(c0, grads.grad_state0.c, eval_bi, 1e-3f, 3e-3f, 4e-3f, label);
+    for (std::size_t i = 0; i < params.size(); ++i) {
+        ai::test::check_finite_diff(
+            params[i]->data, pgrads[i], eval_bi, 1e-3f, 3e-3f, 4e-3f, label);
+    }
+}
+
+template <typename LayerT>
+void check_bi_rnn_or_gru_alignment_seeds_and_grads(std::uint32_t seed,
+                                                   bool return_sequences,
+                                                   const char* label) {
+    const Eigen::Index B = 2;
+    const Eigen::Index T = 4;
+    const Eigen::Index D = 3;
+    const Eigen::Index H = 3;
+    const std::size_t b_sz = static_cast<std::size_t>(B);
+    const std::size_t t_sz = static_cast<std::size_t>(T);
+    const std::size_t h_sz = static_cast<std::size_t>(H);
+
+    // Distinct deterministic child seeds matching Bidirectional's seed-pair derivation
+    const std::array<std::uint32_t, 2> expected_seeds = derive_expected_seed_pair(seed);
+    const LayerT expected_fwd(D, H, expected_seeds[0], return_sequences, true);
+    const LayerT expected_bwd(D, H, expected_seeds[1], return_sequences, true);
+
+    ai::Bidirectional<LayerT> bi(D, H, seed, return_sequences, true);
+    AI_CHECK(ai::test::tensors_approx_equal(
+        bi.forward_layer().weight_ih().data, expected_fwd.weight_ih().data, 0.0f, 0.0f));
+    AI_CHECK(ai::test::tensors_approx_equal(
+        bi.forward_layer().weight_hh().data, expected_fwd.weight_hh().data, 0.0f, 0.0f));
+    AI_CHECK(ai::test::tensors_approx_equal(
+        bi.backward_layer().weight_ih().data, expected_bwd.weight_ih().data, 0.0f, 0.0f));
+    AI_CHECK(ai::test::tensors_approx_equal(
+        bi.backward_layer().weight_hh().data, expected_bwd.weight_hh().data, 0.0f, 0.0f));
+    AI_CHECK(!ai::test::tensors_approx_equal(
+        bi.forward_layer().weight_ih().data, bi.backward_layer().weight_ih().data, 1e-6f, 0.0f));
+    AI_CHECK(bi.named_parameters()[0].first.rfind("fwd.", 0) == 0);
+
+    ai::Tensor x = make_random_tensor(ai::TensorShape({B, T, D}), seed + 1U);
+    ai::Tensor h0 = make_random_tensor(ai::TensorShape({B, 2 * H}), seed + 2U);
+    const ai::RNNOutput bi_out = bi.forward_seq(x, h0);
+    const ai::TensorShape oshape =
+        return_sequences ? ai::TensorShape({B, T, 2 * H}) : ai::TensorShape({B, 2 * H});
+    AI_CHECK(bi_out.output.shape() == oshape);
+    AI_CHECK(bi_out.h_n.shape() == ai::TensorShape({B, 2 * H}));
+
+    // Verify exact directional alignment and time-reversal against independent fwd/bwd passes
+    LayerT fwd_ref(D, H, 1U, return_sequences, true);
+    LayerT bwd_ref(D, H, 2U, return_sequences, true);
+    fwd_ref.parameters()[0]->data.copy_from(bi.forward_layer().weight_ih().data);
+    fwd_ref.parameters()[1]->data.copy_from(bi.forward_layer().weight_hh().data);
+    fwd_ref.parameters()[2]->data.copy_from(bi.forward_layer().bias_ih().data);
+    fwd_ref.parameters()[3]->data.copy_from(bi.forward_layer().bias_hh().data);
+    bwd_ref.parameters()[0]->data.copy_from(bi.backward_layer().weight_ih().data);
+    bwd_ref.parameters()[1]->data.copy_from(bi.backward_layer().weight_hh().data);
+    bwd_ref.parameters()[2]->data.copy_from(bi.backward_layer().bias_ih().data);
+    bwd_ref.parameters()[3]->data.copy_from(bi.backward_layer().bias_hh().data);
+
+    ai::Tensor h0_f(ai::TensorShape({B, H}));
+    ai::Tensor h0_b(ai::TensorShape({B, H}));
+    for (std::size_t b = 0; b < b_sz; ++b) {
+        for (std::size_t h = 0; h < h_sz; ++h) {
+            h0_f.at({b, h}) = h0.at({b, h});
+            h0_b.at({b, h}) = h0.at({b, h + h_sz});
+        }
+    }
+    const ai::RNNOutput o_f = fwd_ref.forward_seq(x, h0_f);
+    const ai::RNNOutput o_b = bwd_ref.forward_seq(reverse_time(x), h0_b);
+    for (std::size_t b = 0; b < b_sz; ++b) {
+        if (return_sequences) {
+            for (std::size_t t = 0; t < t_sz; ++t) {
+                for (std::size_t h = 0; h < h_sz; ++h) {
+                    AI_CHECK(ai::test::approx_equal(
+                        bi_out.output.at({b, t, h}), o_f.output.at({b, t, h}), 1e-5f, 1e-5f));
+                    AI_CHECK(ai::test::approx_equal(bi_out.output.at({b, t, h + h_sz}),
+                                                    o_b.output.at({b, t_sz - 1 - t, h}),
+                                                    1e-5f,
+                                                    1e-5f));
+                }
+            }
+        }
+        for (std::size_t h = 0; h < h_sz; ++h) {
+            AI_CHECK(ai::test::approx_equal(bi_out.h_n.at({b, h}), o_f.h_n.at({b, h}), 1e-5f));
+            AI_CHECK(
+                ai::test::approx_equal(bi_out.h_n.at({b, h + h_sz}), o_b.h_n.at({b, h}), 1e-5f));
+        }
+    }
+    if (!return_sequences) {
+        AI_CHECK(bi_out.output.data() != bi_out.h_n.data());
+        AI_CHECK(ai::test::tensors_approx_equal(bi_out.output, bi_out.h_n, 0.0f, 0.0f));
+    }
+
+    // Central finite-difference check over dX, dh0, and all trainable parameters
+    const ai::Tensor wo = make_random_tensor(oshape, seed + 3U, 0.6f);
+    const ai::Tensor w_hn = make_random_tensor(ai::TensorShape({B, 2 * H}), seed + 4U, 0.6f);
+    bi.zero_grad();
+    static_cast<void>(bi.forward_seq(x, h0));
+    const ai::RNNBackward grads = bi.backward_seq(wo, w_hn);
+    auto params = bi.parameters();
+    AI_CHECK(params.size() == 8U);
+    std::vector<ai::Tensor> pgrads;
+    pgrads.reserve(params.size());
+    for (ai::Parameter* p : params) {
+        pgrads.push_back(p->grad.clone());
+    }
+    auto eval_bi = [&] {
+        ai::NoGradGuard g;
+        const ai::RNNOutput o = bi.forward_seq(x, h0);
+        return ai::test::weighted_loss(o.output, wo) + ai::test::weighted_loss(o.h_n, w_hn);
+    };
+    ai::test::check_finite_diff(x, grads.grad_input, eval_bi, 1e-3f, 3e-3f, 4e-3f, label);
+    ai::test::check_finite_diff(h0, grads.grad_h0, eval_bi, 1e-3f, 3e-3f, 4e-3f, label);
+    for (std::size_t i = 0; i < params.size(); ++i) {
+        ai::test::check_finite_diff(
+            params[i]->data, pgrads[i], eval_bi, 1e-3f, 3e-3f, 4e-3f, label);
+    }
+}
+
 void test_bidirectional_alignment_seeds_and_grads() {
     const Eigen::Index B = 2;
     const Eigen::Index T = 4;
@@ -225,14 +378,9 @@ void test_bidirectional_alignment_seeds_and_grads() {
     const Eigen::Index H = 3;
 
     // Distinct deterministic seeds between fwd and bwd matching derive_two_seeds(123U)
-    std::mt19937 seed_rng(123U);
-    const std::uint32_t expected_fwd_seed = static_cast<std::uint32_t>(seed_rng());
-    std::uint32_t expected_bwd_seed = static_cast<std::uint32_t>(seed_rng());
-    if (expected_bwd_seed == expected_fwd_seed) {
-        expected_bwd_seed ^= 0x9E3779B9U;
-    }
-    const ai::LSTM expected_fwd(D, H, expected_fwd_seed, true, true);
-    const ai::LSTM expected_bwd(D, H, expected_bwd_seed, true, true);
+    const std::array<std::uint32_t, 2> expected_seeds = derive_expected_seed_pair(123U);
+    const ai::LSTM expected_fwd(D, H, expected_seeds[0], true, true);
+    const ai::LSTM expected_bwd(D, H, expected_seeds[1], true, true);
 
     ai::Bidirectional<ai::LSTM> bi_lstm(D, H, 123U, true, true);
     AI_CHECK(ai::test::tensors_approx_equal(
@@ -313,65 +461,20 @@ void test_bidirectional_alignment_seeds_and_grads() {
     AI_CHECK(ai::test::tensors_approx_equal(bl_out.state.h, bi_out.state.h, 1e-5f, 1e-5f));
     AI_CHECK(ai::test::tensors_approx_equal(bl_out.state.c, bi_out.state.c, 1e-5f, 1e-5f));
 
-    // Finite-diff for Bidirectional<LSTM> (ret_seq=true)
+    // Finite-diff for Bidirectional<LSTM> (ret_seq=true and ret_seq=false)
     const ai::Tensor wo = make_random_tensor(ai::TensorShape({B, T, 2 * H}), 94U, 0.6f);
     const ai::LSTMState ws{make_random_tensor(ai::TensorShape({B, 2 * H}), 95U, 0.6f),
                            make_random_tensor(ai::TensorShape({B, 2 * H}), 96U, 0.6f)};
     ai::Tensor x_fd = x.clone();
-    bi_lstm.zero_grad();
-    static_cast<void>(bi_lstm.forward_seq(x_fd, ai::LSTMState{h0, c0}));
-    const ai::LSTMBackward grads = bi_lstm.backward_seq(wo, ws);
-    std::vector<ai::Tensor> pgrads;
-    for (ai::Parameter* p : bi_lstm.parameters()) {
-        pgrads.push_back(p->grad.clone());
-    }
-    auto eval_bi = [&] {
-        ai::NoGradGuard g;
-        const ai::LSTMOutput o = bi_lstm.forward_seq(x_fd, ai::LSTMState{h0, c0});
-        return ai::test::weighted_loss(o.output, wo) + ai::test::weighted_loss(o.state.h, ws.h) +
-               ai::test::weighted_loss(o.state.c, ws.c);
-    };
-    ai::test::check_finite_diff(x_fd, grads.grad_input, eval_bi, 1e-3f, 3e-3f, 4e-3f, "BiLSTM dX");
-    ai::test::check_finite_diff(
-        h0, grads.grad_state0.h, eval_bi, 1e-3f, 3e-3f, 4e-3f, "BiLSTM dh0");
-    ai::test::check_finite_diff(
-        c0, grads.grad_state0.c, eval_bi, 1e-3f, 3e-3f, 4e-3f, "BiLSTM dc0");
-    for (std::size_t i = 0; i < bi_lstm.parameters().size(); ++i) {
-        ai::test::check_finite_diff(
-            bi_lstm.parameters()[i]->data, pgrads[i], eval_bi, 1e-3f, 3e-3f, 4e-3f, "BiLSTM param");
-    }
+    check_bi_lstm_finite_diff(bi_lstm, x_fd, h0, c0, wo, ws, "BiLSTM (ret_seq=true)");
+    const ai::Tensor wo_last = make_random_tensor(ai::TensorShape({B, 2 * H}), 97U, 0.6f);
+    check_bi_lstm_finite_diff(bi_last, x_fd, h0, c0, wo_last, ws, "BiLSTM (ret_seq=false)");
 
-    // Finite-diff for Bidirectional<GRU> and Bidirectional<RNN>
-    ai::Bidirectional<ai::GRU> bi_gru(D, H, 130U, true, true);
-    ai::Tensor xg = make_random_tensor(ai::TensorShape({B, T, D}), 131U);
-    ai::Tensor hg0 = make_random_tensor(ai::TensorShape({B, 2 * H}), 132U);
-    bi_gru.zero_grad();
-    static_cast<void>(bi_gru.forward_seq(xg, hg0));
-    const ai::RNNBackward gg = bi_gru.backward_seq(wo, ws.h);
-    ai::test::check_finite_diff(
-        xg,
-        gg.grad_input,
-        [&] {
-            ai::NoGradGuard g;
-            const auto o = bi_gru.forward_seq(xg, hg0);
-            return ai::test::weighted_loss(o.output, wo) + ai::test::weighted_loss(o.h_n, ws.h);
-        },
-        1e-3f,
-        3e-3f,
-        4e-3f,
-        "BiGRU dX");
-    ai::test::check_finite_diff(
-        hg0,
-        gg.grad_h0,
-        [&] {
-            ai::NoGradGuard g;
-            const auto o = bi_gru.forward_seq(xg, hg0);
-            return ai::test::weighted_loss(o.output, wo) + ai::test::weighted_loss(o.h_n, ws.h);
-        },
-        1e-3f,
-        3e-3f,
-        4e-3f,
-        "BiGRU dh0");
+    // Alignment, seed determinism, and finite-diff for Bidirectional<GRU> and Bidirectional<RNN>
+    check_bi_rnn_or_gru_alignment_seeds_and_grads<ai::GRU>(130U, true, "BiGRU (ret_seq=true)");
+    check_bi_rnn_or_gru_alignment_seeds_and_grads<ai::GRU>(135U, false, "BiGRU (ret_seq=false)");
+    check_bi_rnn_or_gru_alignment_seeds_and_grads<ai::RNN>(140U, true, "BiRNN (ret_seq=true)");
+    check_bi_rnn_or_gru_alignment_seeds_and_grads<ai::RNN>(145U, false, "BiRNN (ret_seq=false)");
 
     // Checkpoint round-trip + set_training propagation
     bi_lstm.set_training(false);
@@ -391,7 +494,8 @@ void test_bidirectional_alignment_seeds_and_grads() {
                                             0.0f));
 
     // NoGradGuard & backward-before-forward
-    ai::Bidirectional<ai::RNN> bi_rnn(D, H, 140U, true, true);
+    ai::Bidirectional<ai::RNN> bi_rnn(D, H, 150U, true, true);
+    const ai::Tensor xg = make_random_tensor(ai::TensorShape({B, T, D}), 151U);
     ai::test::expect_throws<std::logic_error>([&] { static_cast<void>(bi_rnn.backward(wo)); },
                                               "BiRNN backward before forward");
     {
