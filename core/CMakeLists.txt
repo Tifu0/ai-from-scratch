@@ -1,13 +1,16 @@
 add_library(ai_core STATIC
     src/activations.cpp
+    src/attention.cpp
     src/blocks.cpp
     src/cifar10.cpp
     src/conv2d.cpp
     src/core.cpp
     src/data.cpp
+    src/embedding.cpp
     src/factories.cpp
     src/linear.cpp
     src/losses.cpp
+    src/lstm.cpp
     src/metrics.cpp
     src/module.cpp
     src/normalization.cpp
@@ -15,11 +18,14 @@ add_library(ai_core STATIC
     src/parameter.cpp
     src/pooling.cpp
     src/regularization.cpp
+    src/rnn.cpp
     src/schedulers.cpp
+    src/sequence_data.cpp
     src/sequential.cpp
     src/serialization.cpp
     src/softmax.cpp
     src/tensor.cpp
+    src/tokenizer.cpp
     src/trainer.cpp
     src/transforms.cpp
 )
