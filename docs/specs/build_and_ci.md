@@ -24,7 +24,7 @@ This specification defines the build-system performance options, Eigen `3.4.0` c
   - `AI_ENABLE_OPENMP` (`BOOL`, default `OFF`): when `ON`, requires `find_package(OpenMP REQUIRED)` at configure time and links `OpenMP::OpenMP_CXX` publicly to `ai_core`.
 - **Target Propagation (`core/CMakeLists.txt`):**
   - All `AI_ENABLE_NATIVE_ARCH` compile flags and `OpenMP::OpenMP_CXX` dependencies attach to `ai_core` via `target_compile_options(ai_core PUBLIC ...)` and `target_link_libraries(ai_core PUBLIC ...)` rather than mutating global `CMAKE_CXX_FLAGS`.
-  - `PUBLIC` propagation ensures `ai_core`, `ai_mlp_lib`, `ai_mlp`, and all CTest executables compile Eigen expressions with identical ABI, alignment, and vectorization flags.
+  - `PUBLIC` propagation ensures `ai_core`, `ai_models_common`, `ai_mlp_lib`, `ai_mlp`, `ai_cnn_lib`, `ai_cnn`, `ai_rnn_lib`, `ai_rnn`, optional `ai_bench` (when `AI_BUILD_BENCHMARKS=ON`), and all CTest executables linked against `ai::core` compile Eigen expressions with identical ABI, alignment, and vectorization flags.
 - **Eigen Discovery & System Include Contract (`CMakeLists.txt`):**
   - When `Eigen3::Eigen` is absent locally (or disabled via `-DCMAKE_DISABLE_FIND_PACKAGE_Eigen3=ON`) and fetched at tag `3.4.0` via `FetchContent`, its `INTERFACE_INCLUDE_DIRECTORIES` must be propagated to `INTERFACE_SYSTEM_INCLUDE_DIRECTORIES` on the `eigen` target.
   - Treating third-party Eigen headers as system includes guarantees strict warning flags (`-Wconversion`, `-Wsign-conversion`, `-Wold-style-cast`, `-Werror`) evaluate project code without failing on Eigen `3.4.0` internal headers.
@@ -34,7 +34,7 @@ The CI workflow runs on pushes to `main` and all pull requests targeting `main`,
 - **Debug + Strict Warnings:** `CMAKE_BUILD_TYPE=Debug` with `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wdouble-promotion -Wold-style-cast -Werror`, full build, and full `ctest --output-on-failure`.
 - **Release + Native Arch:** `CMAKE_BUILD_TYPE=Release` with `-DAI_ENABLE_NATIVE_ARCH=ON`, full build, and full `ctest --output-on-failure`.
 - **OpenMP Build Verification:** `CMAKE_BUILD_TYPE=Release` with `-DAI_ENABLE_OPENMP=ON`, full build, and full `ctest --output-on-failure`.
-- **Core-Only Build (`AI_BUILD_MODELS=OFF`):** `CMAKE_BUILD_TYPE=Release -DAI_BUILD_MODELS=OFF`, full build, and `ctest --output-on-failure` (12 core test suites).
+- **Core-Only Build (`AI_BUILD_MODELS=OFF`):** `CMAKE_BUILD_TYPE=Release -DAI_BUILD_MODELS=OFF`, full build, and `ctest --output-on-failure` (28 core test suites).
 - **Eigen `3.4.0` Parity:** Explicit `FetchContent` verification passing `-DCMAKE_DISABLE_FIND_PACKAGE_Eigen3=ON` in both strict-warning `Debug` (`-Werror`) and `Release` (`-DAI_ENABLE_NATIVE_ARCH=ON`) modes with full `ctest`.
 - **ASan + UBSan:** Linux sanitizer build using `-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all` and strict runtime fail-fast environment options (`ASAN_OPTIONS`, `UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`) executing full `ctest`.
 - **Doxygen Gate:** Executes `doxygen Doxyfile` with `WARN_AS_ERROR = YES`, failing if any header warning occurs.
