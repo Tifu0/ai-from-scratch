@@ -8,41 +8,13 @@ namespace ai {
 
 namespace {
 
-class TrainingModeGuard {
-public:
-    explicit TrainingModeGuard(Module& model)
-        : model_(model),
-          prev_training_(model.is_training()) {
-        model_.set_training(false);
-    }
-
-    ~TrainingModeGuard() noexcept {
-        try {
-            model_.set_training(prev_training_);
-        } catch (...) {
-            // Destructor is noexcept: swallow any exception from set_training() during
-            // stack unwinding so std::terminate is never invoked.
-            return;
-        }
-    }
-
-    TrainingModeGuard(const TrainingModeGuard&) = delete;
-    TrainingModeGuard& operator=(const TrainingModeGuard&) = delete;
-    TrainingModeGuard(TrainingModeGuard&&) = delete;
-    TrainingModeGuard& operator=(TrainingModeGuard&&) = delete;
-
-private:
-    Module& model_;
-    bool prev_training_;
-};
-
 template <typename LossFn>
 EvaluationResult evaluate_impl(Module& model, DataLoader& loader, LossFn& loss_fn) {
     if (loader.num_batches() <= 0) {
         throw std::invalid_argument("evaluate requires loader.num_batches() > 0");
     }
 
-    TrainingModeGuard mode_guard(model);
+    TrainingModeGuard mode_guard(model, false);
     NoGradGuard no_grad_guard;
     return detail::run_classification_epoch(
         model, loader, loss_fn, /*reset_loader=*/true, "evaluate", nullptr);

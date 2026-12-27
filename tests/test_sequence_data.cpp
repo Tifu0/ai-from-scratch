@@ -138,6 +138,32 @@ void test_sequence_dataset_and_errors() {
     const std::vector<std::size_t> bad_idxs{0, 5};
     ai::test::expect_throws<std::out_of_range>(
         [&] { static_cast<void>(moved.get_batch(bad_idxs)); }, "get_batch oob must throw");
+    const std::vector<std::size_t> repeated_idxs{1, 1, 2};
+    const ai::PaddedBatch rep_batch = moved.get_batch(repeated_idxs, ai::kPadTokenId, -100);
+    AI_CHECK(rep_batch.inputs.shape() == ai::TensorShape({3, 3}));
+    AI_CHECK((rep_batch.input_lengths == std::vector<std::size_t>{3, 3, 1}));
+    AI_CHECK((rep_batch.target_lengths == std::vector<std::size_t>{2, 2, 1}));
+    for (std::size_t b = 0; b < 2; ++b) {
+        AI_CHECK(rep_batch.inputs.at({b, 0}) == 4 && rep_batch.inputs.at({b, 1}) == 5 &&
+                 rep_batch.inputs.at({b, 2}) == 6);
+        AI_CHECK(rep_batch.targets.at({b, 0}) == 7 && rep_batch.targets.at({b, 1}) == 8);
+    }
+    AI_CHECK(rep_batch.inputs.at({2, 0}) == 9 && rep_batch.inputs.at({2, 1}) == ai::kPadTokenId);
+    AI_CHECK(rep_batch.targets.at({2, 1}) == -100 && rep_batch.target_padding_mask.at({2, 1}) == 1);
+    ai::test::expect_throws<std::invalid_argument>(
+        [&] { static_cast<void>(moved.get_batch(repeated_idxs, -1, 0)); },
+        "get_batch negative pad_id must throw");
+
+    // Verify get_batch preserves T_max == 0 protection without copying empty samples.
+    const ai::SequenceDataset empty_ds({{{}, {}}, {{}, {}}});
+    const std::vector<std::size_t> empty_idxs{1, 0, 1};
+    const ai::PaddedBatch empty_batch = empty_ds.get_batch(empty_idxs);
+    AI_CHECK(empty_batch.inputs.shape() == ai::TensorShape({3, 0}));
+    AI_CHECK(empty_batch.padding_mask.shape() == ai::TensorShape({3, 0}));
+    AI_CHECK(empty_batch.targets.shape() == ai::TensorShape({3, 0}));
+    AI_CHECK(empty_batch.target_padding_mask.shape() == ai::TensorShape({3, 0}));
+    AI_CHECK(empty_batch.inputs.empty() && empty_batch.inputs.data() == nullptr);
+    AI_CHECK(empty_batch.targets.empty() && empty_batch.targets.data() == nullptr);
 }
 
 }  // namespace

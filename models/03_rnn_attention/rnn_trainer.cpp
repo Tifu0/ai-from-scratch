@@ -6,6 +6,7 @@
 #include "ai/sequence_data.hpp"
 #include "ai/serialization.hpp"
 #include "ai/tokenizer.hpp"
+#include "checkpoint_utils.hpp"
 #include "rnn_data.hpp"
 #include "seed_utils.hpp"
 
@@ -13,11 +14,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
-#include <iomanip>
 #include <limits>
 #include <numeric>
 #include <random>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -25,25 +24,6 @@
 namespace ai::rnn {
 
 namespace {
-
-class TrainingModeGuard final {
-public:
-    explicit TrainingModeGuard(ai::Module& model, bool target_training) noexcept
-        : model_(model), prev_training_(model.is_training()) {
-        model_.set_training(target_training);
-    }
-
-    ~TrainingModeGuard() noexcept {
-        model_.set_training(prev_training_);
-    }
-
-    TrainingModeGuard(const TrainingModeGuard&) = delete;
-    TrainingModeGuard& operator=(const TrainingModeGuard&) = delete;
-
-private:
-    ai::Module& model_;
-    bool prev_training_;
-};
 
 void validate_common_options(const ai::SequenceDataset& train_dataset,
                              const RNNTrainOptions& options,
@@ -129,12 +109,6 @@ std::size_t count_non_ignored_tokens(const ai::IntTensor& labels, std::int32_t i
     return count;
 }
 
-std::string format_float_roundtrip(float value) {
-    std::ostringstream oss;
-    oss << std::setprecision(std::numeric_limits<float>::max_digits10) << value;
-    return oss.str();
-}
-
 void maybe_save_best(ai::Module& model,
                      const ai::Optimizer& optimizer,
                      const RNNTrainOptions& options,
@@ -153,9 +127,9 @@ void maybe_save_best(ai::Module& model,
     }
     ai::io::Metadata meta = options.checkpoint_metadata;
     meta["epoch"] = std::to_string(metrics.epoch);
-    meta["best_loss"] = format_float_roundtrip(best_loss);
+    meta["best_loss"] = ai::models::format_float_roundtrip(best_loss);
     if (metrics.val_metric.has_value()) {
-        meta["best_metric"] = format_float_roundtrip(*metrics.val_metric);
+        meta["best_metric"] = ai::models::format_float_roundtrip(*metrics.val_metric);
     }
     ai::io::save_checkpoint(*options.save_checkpoint_path, model, &optimizer, nullptr, meta);
     saved_checkpoint = true;
@@ -187,7 +161,7 @@ RNNEvalResult evaluate_classifier(SequenceClassifier& model,
         throw std::invalid_argument("evaluate_classifier batch_size must be positive");
     }
 
-    TrainingModeGuard mode_guard(model, false);
+    ai::TrainingModeGuard mode_guard(model, false);
     ai::NoGradGuard no_grad;
     ai::CrossEntropyLoss loss_fn(ai::Reduction::Sum);
 
@@ -226,7 +200,7 @@ RNNEvalResult evaluate_seq2seq(Seq2Seq& model,
         throw std::invalid_argument("evaluate_seq2seq batch_size must be positive");
     }
 
-    TrainingModeGuard mode_guard(model, false);
+    ai::TrainingModeGuard mode_guard(model, false);
     ai::NoGradGuard no_grad;
     ai::CrossEntropyLoss loss_fn(ai::Reduction::Sum, ai::kPadTokenId);
 

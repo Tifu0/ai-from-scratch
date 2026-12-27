@@ -1,28 +1,14 @@
 #include "cnn_trainer.hpp"
 
+#include "checkpoint_utils.hpp"
+
 #include <algorithm>
-#include <array>
-#include <charconv>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <string>
 
 namespace ai::cnn {
-
-namespace {
-
-std::string format_float_roundtrip(float value) {
-    std::array<char, 64> buf{};
-    const auto [ptr, ec] =
-        std::to_chars(buf.data(), buf.data() + buf.size(), value, std::chars_format::general);
-    if (ec != std::errc{}) {
-        throw std::runtime_error("Failed to format best_loss metadata value");
-    }
-    return std::string(buf.data(), static_cast<std::size_t>(ptr - buf.data()));
-}
-
-}  // namespace
 
 std::string_view to_string(SchedulerType scheduler) noexcept {
     switch (scheduler) {
@@ -102,7 +88,7 @@ CNNTrainResult train_cnn(ai::Sequential& model,
             if (options.save_checkpoint_path.has_value()) {
                 ai::io::Metadata meta = options.checkpoint_metadata;
                 meta["epoch"] = std::to_string(cumulative_epoch);
-                meta["best_loss"] = format_float_roundtrip(result.best_loss);
+                meta["best_loss"] = ai::models::format_float_roundtrip(result.best_loss);
                 meta["best_metric"] = best_metric_name;
                 ai::io::save_checkpoint(
                     *options.save_checkpoint_path, model, &optimizer, scheduler, meta);

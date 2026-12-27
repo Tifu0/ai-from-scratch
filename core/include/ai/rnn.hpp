@@ -11,6 +11,7 @@
 #include "ai/tensor.hpp"
 
 #include <Eigen/Core>
+#include <array>
 #include <concepts>
 #include <cstdint>
 #include <optional>
@@ -208,7 +209,8 @@ public:
      * @param hidden_size Hidden state width H (must be > 0).
      * @param seed Explicit RNG seed passed to std::mt19937.
      * @param use_bias Whether to allocate and apply zero-initialized bias_ih and bias_hh.
-     * @throws std::invalid_argument If input_size <= 0 or hidden_size <= 0.
+     * @throws std::invalid_argument If input_size <= 0, hidden_size <= 0, or 3 * hidden_size
+     *         overflows Eigen::Index.
      */
     GRUCell(Eigen::Index input_size,
             Eigen::Index hidden_size,
@@ -327,7 +329,8 @@ public:
      * @param hidden_size Hidden state width H (must be > 0).
      * @param seed Explicit RNG seed passed to std::mt19937.
      * @param use_bias Whether to allocate and apply bias_ih (forget slice 1.0f) and bias_hh.
-     * @throws std::invalid_argument If input_size <= 0 or hidden_size <= 0.
+     * @throws std::invalid_argument If input_size <= 0, hidden_size <= 0, or 4 * hidden_size
+     *         overflows Eigen::Index.
      */
     LSTMCell(Eigen::Index input_size,
              Eigen::Index hidden_size,
@@ -601,7 +604,8 @@ public:
      * @param seed Explicit RNG seed passed to std::mt19937.
      * @param return_sequences True to emit (B, T, H); false to emit final step (B, H).
      * @param use_bias Whether to allocate and apply zero-initialized bias_ih and bias_hh.
-     * @throws std::invalid_argument If input_size <= 0 or hidden_size <= 0.
+     * @throws std::invalid_argument If input_size <= 0, hidden_size <= 0, or 3 * hidden_size
+     *         overflows Eigen::Index.
      */
     GRU(Eigen::Index input_size,
         Eigen::Index hidden_size,
@@ -748,7 +752,8 @@ public:
      * @param seed Explicit RNG seed passed to std::mt19937.
      * @param return_sequences True to emit (B, T, H); false to emit final step (B, H).
      * @param use_bias Whether to allocate and apply bias_ih (forget slice 1.0f) and bias_hh.
-     * @throws std::invalid_argument If input_size <= 0 or hidden_size <= 0.
+     * @throws std::invalid_argument If input_size <= 0, hidden_size <= 0, or 4 * hidden_size
+     *         overflows Eigen::Index.
      */
     LSTM(Eigen::Index input_size,
          Eigen::Index hidden_size,
@@ -902,7 +907,8 @@ public:
      * @param seed Explicit RNG seed used to derive distinct deterministic child seeds.
      * @param return_sequences True to emit (B, T, 2 * H); false to emit [h_fwd[T-1], h_bwd[0]].
      * @param use_bias Whether both directions allocate trainable bias vectors.
-     * @throws std::invalid_argument If input_size <= 0 or hidden_size <= 0.
+     * @throws std::invalid_argument If input_size <= 0, hidden_size <= 0, or gate_multiplier *
+     *         hidden_size overflows Eigen::Index.
      */
     Bidirectional(Eigen::Index input_size,
                   Eigen::Index hidden_size,
@@ -1007,8 +1013,7 @@ public:
 private:
     Bidirectional(Eigen::Index input_size,
                   Eigen::Index hidden_size,
-                  std::uint32_t fwd_seed,
-                  std::uint32_t bwd_seed,
+                  const std::array<std::uint32_t, 2>& seeds,
                   bool return_sequences,
                   bool use_bias);
 

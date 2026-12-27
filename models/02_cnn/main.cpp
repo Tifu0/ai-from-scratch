@@ -8,10 +8,10 @@
 #include "ai/serialization.hpp"
 #include "ai/spatial.hpp"
 #include "ai/transforms.hpp"
+#include "checkpoint_utils.hpp"
 #include "seed_utils.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -28,55 +28,6 @@
 #include <vector>
 
 namespace {
-
-void require_metadata_match(const ai::io::Metadata& loaded,
-                            const ai::io::Metadata& expected,
-                            const std::string& key) {
-    const auto it = loaded.find(key);
-    if (it == loaded.end()) {
-        throw std::invalid_argument("Resume checkpoint is missing required metadata key '" + key +
-                                    "'");
-    }
-    const std::string& want = expected.at(key);
-    if (it->second != want) {
-        throw std::invalid_argument("Resume checkpoint metadata mismatch for '" + key +
-                                    "' (checkpoint='" + it->second + "', cli='" + want + "')");
-    }
-}
-
-int parse_metadata_epoch(const ai::io::Metadata& loaded) {
-    const auto it = loaded.find("epoch");
-    if (it == loaded.end()) {
-        throw std::invalid_argument("Resume checkpoint is missing required metadata key 'epoch'");
-    }
-    int epoch = 0;
-    const std::string_view sv(it->second);
-    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), epoch);
-    if (ec != std::errc{} || ptr != sv.data() + sv.size() || epoch < 0) {
-        throw std::invalid_argument("Resume checkpoint contains invalid 'epoch' metadata: '" +
-                                    it->second + "'");
-    }
-    return epoch;
-}
-
-float parse_metadata_best_loss(const ai::io::Metadata& loaded) {
-    const auto it = loaded.find("best_loss");
-    if (it == loaded.end()) {
-        return std::numeric_limits<float>::infinity();
-    }
-    float value = std::numeric_limits<float>::infinity();
-    const std::string_view sv(it->second);
-    const auto [ptr, ec] =
-        std::from_chars(sv.data(), sv.data() + sv.size(), value, std::chars_format::general);
-    const bool valid_subnormal =
-        (ec == std::errc::result_out_of_range && value != 0.0f && std::isfinite(value));
-    if ((ec != std::errc{} && !valid_subnormal) || ptr != sv.data() + sv.size() ||
-        std::isnan(value) || value == -std::numeric_limits<float>::infinity()) {
-        throw std::invalid_argument("Resume checkpoint contains invalid 'best_loss' metadata: '" +
-                                    it->second + "'");
-    }
-    return value;
-}
 
 std::unique_ptr<ai::ImageDataset> build_augmented_train_dataset(const ai::TensorDataset& base_train,
                                                                 const ai::cnn::CLIConfig& config) {
@@ -204,10 +155,10 @@ int main(int argc, char* argv[]) {
 
             for (const auto& [key, val] : expected_meta) {
                 static_cast<void>(val);
-                require_metadata_match(loaded_meta, expected_meta, key);
+                ai::models::require_metadata_match(loaded_meta, expected_meta, key);
             }
-            train_opts.start_epoch = parse_metadata_epoch(loaded_meta);
-            train_opts.initial_best_loss = parse_metadata_best_loss(loaded_meta);
+            train_opts.start_epoch = ai::models::parse_metadata_epoch(loaded_meta);
+            train_opts.initial_best_loss = ai::models::parse_metadata_best_loss(loaded_meta);
 
             if (train_opts.start_epoch > std::numeric_limits<int>::max() - config.train.epochs) {
                 throw std::invalid_argument("Resumed epoch count + --epochs overflows int");

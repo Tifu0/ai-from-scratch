@@ -23,17 +23,22 @@ using ConstRowVecMap = Eigen::Map<const Eigen::RowVectorXf>;
 TensorShape weight_ih_shape(Eigen::Index gate_multiplier,
                             Eigen::Index hidden_size,
                             Eigen::Index input_size) {
-    return TensorShape({static_cast<std::size_t>(gate_multiplier * hidden_size),
-                        static_cast<std::size_t>(input_size)});
+    const Eigen::Index gate_rows =
+        detail::checked_mul_index(gate_multiplier, hidden_size, "recurrent weight_ih rows");
+    return TensorShape({static_cast<std::size_t>(gate_rows), static_cast<std::size_t>(input_size)});
 }
 
 TensorShape weight_hh_shape(Eigen::Index gate_multiplier, Eigen::Index hidden_size) {
-    return TensorShape({static_cast<std::size_t>(gate_multiplier * hidden_size),
-                        static_cast<std::size_t>(hidden_size)});
+    const Eigen::Index gate_rows =
+        detail::checked_mul_index(gate_multiplier, hidden_size, "recurrent weight_hh rows");
+    return TensorShape(
+        {static_cast<std::size_t>(gate_rows), static_cast<std::size_t>(hidden_size)});
 }
 
 TensorShape bias_shape(Eigen::Index gate_multiplier, Eigen::Index hidden_size) {
-    return TensorShape({static_cast<std::size_t>(gate_multiplier * hidden_size)});
+    const Eigen::Index gate_rows =
+        detail::checked_mul_index(gate_multiplier, hidden_size, "recurrent bias rows");
+    return TensorShape({static_cast<std::size_t>(gate_rows)});
 }
 
 std::vector<Parameter*> collect_params(Parameter& weight_ih,
@@ -540,42 +545,77 @@ RNNOutput RNN::forward_seq(const Tensor& input, const std::optional<Tensor>& h0)
         x_proj_flat.rowwise() += b_ih_row;
     }
 
-    Tensor h_prev_tm = Tensor::uninitialized(TensorShape({T, B, H}));
-    if (h0.has_value()) {
-        const Tensor h0_c = h0->contiguous();
-        std::memcpy(h_prev_tm.data(), h0_c.data(), bh_bytes);
-    } else {
-        std::memset(h_prev_tm.data(), 0, bh_bytes);
+    const bool save_grad = is_grad_enabled();
+    Tensor h_n = Tensor::uninitialized(TensorShape({B, H}));
+    Tensor h_all_tm;
+    if (save_grad || return_sequences_) {
+        h_all_tm = Tensor::uninitialized(TensorShape({T, B, H}));
     }
-
-    Tensor h_all_tm = Tensor::uninitialized(TensorShape({T, B, H}));
     const float* b_hh_ptr = use_bias_ ? bias_hh_.data.data() : nullptr;
 
-    for (std::size_t step = 0; step < T; ++step) {
-        const ConstRowMajorMap h_prev_t(h_prev_tm.data() + step * bh, b_idx, hidden_size_);
-        const ConstRowMajorMap x_proj_t(x_proj_tm.data() + step * bh, b_idx, hidden_size_);
-        RowMajorMap h_t(h_all_tm.data() + step * bh, b_idx, hidden_size_);
-
-        h_t.noalias() = h_prev_t * w_hh.transpose();
-        if (use_bias_) {
-            const ConstRowVecMap b_hh_row(b_hh_ptr, hidden_size_);
-            h_t.rowwise() += b_hh_row;
+    Tensor output;
+    if (save_grad) {
+        Tensor h_prev_tm = Tensor::uninitialized(TensorShape({T, B, H}));
+        if (h0.has_value()) {
+            const Tensor h0_c = h0->contiguous();
+            std::memcpy(h_prev_tm.data(), h0_c.data(), bh_bytes);
+        } else {
+            std::memset(h_prev_tm.data(), 0, bh_bytes);
         }
-        h_t.array() = (x_proj_t.array() + h_t.array()).tanh();
 
-        if (step + 1 < T) {
-            std::memcpy(h_prev_tm.data() + (step + 1) * bh, h_t.data(), bh_bytes);
+        for (std::size_t step = 0; step < T; ++step) {
+            const ConstRowMajorMap h_prev_t(h_prev_tm.data() + step * bh, b_idx, hidden_size_);
+            const ConstRowMajorMap x_proj_t(x_proj_tm.data() + step * bh, b_idx, hidden_size_);
+            RowMajorMap h_t(h_all_tm.data() + step * bh, b_idx, hidden_size_);
+
+            h_t.noalias() = h_prev_t * w_hh.transpose();
+            if (use_bias_) {
+                const ConstRowVecMap b_hh_row(b_hh_ptr, hidden_size_);
+                h_t.rowwise() += b_hh_row;
+            }
+            h_t.array() = (x_proj_t.array() + h_t.array()).tanh();
+
+            if (step + 1 < T) {
+                std::memcpy(h_prev_tm.data() + (step + 1) * bh, h_t.data(), bh_bytes);
+            }
         }
-    }
 
-    Tensor h_n = Tensor::uninitialized(TensorShape({B, H}));
-    std::memcpy(h_n.data(), h_all_tm.data() + (T - 1) * bh, bh_bytes);
-    Tensor output = return_sequences_ ? detail::transpose_tbd_to_btd(h_all_tm) : h_n.clone();
+        std::memcpy(h_n.data(), h_all_tm.data() + (T - 1) * bh, bh_bytes);
+        output = return_sequences_ ? detail::transpose_tbd_to_btd(h_all_tm) : h_n.clone();
 
-    if (is_grad_enabled()) {
         cached_x_tm_ = std::move(x_tm);
         cached_h_prev_tm_ = std::move(h_prev_tm);
         cached_h_all_tm_ = std::move(h_all_tm);
+    } else {
+        Tensor h_prev_step = Tensor::uninitialized(TensorShape({B, H}));
+        if (h0.has_value()) {
+            const Tensor h0_c = h0->contiguous();
+            std::memcpy(h_prev_step.data(), h0_c.data(), bh_bytes);
+        } else {
+            std::memset(h_prev_step.data(), 0, bh_bytes);
+        }
+
+        const ConstRowMajorMap h_prev_t(h_prev_step.data(), b_idx, hidden_size_);
+        RowMajorMap h_next_t(h_n.data(), b_idx, hidden_size_);
+
+        for (std::size_t step = 0; step < T; ++step) {
+            const ConstRowMajorMap x_proj_t(x_proj_tm.data() + step * bh, b_idx, hidden_size_);
+            h_next_t.noalias() = h_prev_t * w_hh.transpose();
+            if (use_bias_) {
+                const ConstRowVecMap b_hh_row(b_hh_ptr, hidden_size_);
+                h_next_t.rowwise() += b_hh_row;
+            }
+            h_next_t.array() = (x_proj_t.array() + h_next_t.array()).tanh();
+
+            if (return_sequences_) {
+                std::memcpy(h_all_tm.data() + step * bh, h_n.data(), bh_bytes);
+            }
+            if (step + 1 < T) {
+                std::memcpy(h_prev_step.data(), h_n.data(), bh_bytes);
+            }
+        }
+
+        output = return_sequences_ ? detail::transpose_tbd_to_btd(h_all_tm) : h_n.clone();
     }
 
     return RNNOutput{std::move(output), std::move(h_n)};
@@ -786,66 +826,104 @@ RNNOutput GRU::forward_seq(const Tensor& input, const std::optional<Tensor>& h0)
         x_proj_flat.rowwise() += b_ih_row;
     }
 
-    Tensor h_prev_tm = Tensor::uninitialized(TensorShape({T, B, H}));
-    if (h0.has_value()) {
-        const Tensor h0_c = h0->contiguous();
-        std::memcpy(h_prev_tm.data(), h0_c.data(), bh_bytes);
-    } else {
-        std::memset(h_prev_tm.data(), 0, bh_bytes);
-    }
-
-    Tensor gh_tm = Tensor::uninitialized(TensorShape({T, B, g_dim}));
-    Tensor gates_tm = Tensor::uninitialized(TensorShape({T, B, g_dim}));
+    const bool save_grad = is_grad_enabled();
+    Tensor h_n = Tensor::uninitialized(TensorShape({B, H}));
     Tensor h_all_tm;
-    Tensor h_n;
     if (return_sequences_) {
         h_all_tm = Tensor::uninitialized(TensorShape({T, B, H}));
-    } else {
-        h_n = Tensor::uninitialized(TensorShape({B, H}));
     }
-
     const float* b_hh_ptr = use_bias_ ? bias_hh_.data.data() : nullptr;
 
-    for (std::size_t step = 0; step < T; ++step) {
-        const float* h_prev_ptr = h_prev_tm.data() + step * bh;
-        const float* gx_ptr = x_proj_tm.data() + step * bgh;
-        float* gh_ptr = gh_tm.data() + step * bgh;
-        float* gates_ptr = gates_tm.data() + step * bgh;
-
-        const ConstRowMajorMap h_prev_t(h_prev_ptr, b_idx, hidden_size_);
-        RowMajorMap gh_t(gh_ptr, b_idx, g_cols);
-        gh_t.noalias() = h_prev_t * w_hh.transpose();
-        if (use_bias_) {
-            const ConstRowVecMap b_hh_row(b_hh_ptr, g_cols);
-            gh_t.rowwise() += b_hh_row;
-        }
-
-        float* h_next_ptr =
-            return_sequences_
-                ? (h_all_tm.data() + step * bh)
-                : ((step + 1 < T) ? (h_prev_tm.data() + (step + 1) * bh) : h_n.data());
-        apply_gru_step_forward(
-            gx_ptr, gh_ptr, h_prev_ptr, gates_ptr, h_next_ptr, b_idx, hidden_size_);
-
-        if (return_sequences_ && step + 1 < T) {
-            std::memcpy(h_prev_tm.data() + (step + 1) * bh, h_next_ptr, bh_bytes);
-        }
-    }
-
     Tensor output;
-    if (return_sequences_) {
-        h_n = Tensor::uninitialized(TensorShape({B, H}));
-        std::memcpy(h_n.data(), h_all_tm.data() + (T - 1) * bh, bh_bytes);
-        output = detail::transpose_tbd_to_btd(h_all_tm);
-    } else {
-        output = h_n.clone();
-    }
+    if (save_grad) {
+        Tensor h_prev_tm = Tensor::uninitialized(TensorShape({T, B, H}));
+        if (h0.has_value()) {
+            const Tensor h0_c = h0->contiguous();
+            std::memcpy(h_prev_tm.data(), h0_c.data(), bh_bytes);
+        } else {
+            std::memset(h_prev_tm.data(), 0, bh_bytes);
+        }
 
-    if (is_grad_enabled()) {
+        Tensor gh_tm = Tensor::uninitialized(TensorShape({T, B, g_dim}));
+        Tensor gates_tm = Tensor::uninitialized(TensorShape({T, B, g_dim}));
+
+        for (std::size_t step = 0; step < T; ++step) {
+            const float* h_prev_ptr = h_prev_tm.data() + step * bh;
+            const float* gx_ptr = x_proj_tm.data() + step * bgh;
+            float* gh_ptr = gh_tm.data() + step * bgh;
+            float* gates_ptr = gates_tm.data() + step * bgh;
+
+            const ConstRowMajorMap h_prev_t(h_prev_ptr, b_idx, hidden_size_);
+            RowMajorMap gh_t(gh_ptr, b_idx, g_cols);
+            gh_t.noalias() = h_prev_t * w_hh.transpose();
+            if (use_bias_) {
+                const ConstRowVecMap b_hh_row(b_hh_ptr, g_cols);
+                gh_t.rowwise() += b_hh_row;
+            }
+
+            float* h_next_ptr =
+                return_sequences_
+                    ? (h_all_tm.data() + step * bh)
+                    : ((step + 1 < T) ? (h_prev_tm.data() + (step + 1) * bh) : h_n.data());
+            apply_gru_step_forward(
+                gx_ptr, gh_ptr, h_prev_ptr, gates_ptr, h_next_ptr, b_idx, hidden_size_);
+
+            if (return_sequences_ && step + 1 < T) {
+                std::memcpy(h_prev_tm.data() + (step + 1) * bh, h_next_ptr, bh_bytes);
+            }
+        }
+
+        if (return_sequences_) {
+            std::memcpy(h_n.data(), h_all_tm.data() + (T - 1) * bh, bh_bytes);
+            output = detail::transpose_tbd_to_btd(h_all_tm);
+        } else {
+            output = h_n.clone();
+        }
+
         cached_x_tm_ = std::move(x_tm);
         cached_h_prev_tm_ = std::move(h_prev_tm);
         cached_gh_tm_ = std::move(gh_tm);
         cached_gates_tm_ = std::move(gates_tm);
+    } else {
+        Tensor h_prev_step = Tensor::uninitialized(TensorShape({B, H}));
+        if (h0.has_value()) {
+            const Tensor h0_c = h0->contiguous();
+            std::memcpy(h_prev_step.data(), h0_c.data(), bh_bytes);
+        } else {
+            std::memset(h_prev_step.data(), 0, bh_bytes);
+        }
+
+        Tensor gh_step = Tensor::uninitialized(TensorShape({B, g_dim}));
+        Tensor gates_step = Tensor::uninitialized(TensorShape({B, g_dim}));
+
+        const ConstRowMajorMap h_prev_t(h_prev_step.data(), b_idx, hidden_size_);
+        RowMajorMap gh_t(gh_step.data(), b_idx, g_cols);
+
+        for (std::size_t step = 0; step < T; ++step) {
+            const float* gx_ptr = x_proj_tm.data() + step * bgh;
+            gh_t.noalias() = h_prev_t * w_hh.transpose();
+            if (use_bias_) {
+                const ConstRowVecMap b_hh_row(b_hh_ptr, g_cols);
+                gh_t.rowwise() += b_hh_row;
+            }
+
+            apply_gru_step_forward(gx_ptr,
+                                   gh_step.data(),
+                                   h_prev_step.data(),
+                                   gates_step.data(),
+                                   h_n.data(),
+                                   b_idx,
+                                   hidden_size_);
+
+            if (return_sequences_) {
+                std::memcpy(h_all_tm.data() + step * bh, h_n.data(), bh_bytes);
+            }
+            if (step + 1 < T) {
+                std::memcpy(h_prev_step.data(), h_n.data(), bh_bytes);
+            }
+        }
+
+        output = return_sequences_ ? detail::transpose_tbd_to_btd(h_all_tm) : h_n.clone();
     }
 
     return RNNOutput{std::move(output), std::move(h_n)};

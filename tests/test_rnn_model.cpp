@@ -539,6 +539,12 @@ void test_sequence_classifier() {
             AI_CHECK(logits.shape() == ai::TensorShape({2, 3}));
             model.zero_grad();
             const ai::Tensor grad = make_random_weights(logits.shape(), 11U);
+            ai::test::expect_throws<std::logic_error>(
+                [&]() {
+                    ai::NoGradGuard guard;
+                    model.backward_tokens(grad);
+                },
+                "backward_tokens must throw under NoGradGuard");
             model.backward_tokens(grad);
             AI_CHECK(has_nonzero_finite_grad(find_param(model, "embedding.weight")));
             AI_CHECK(has_nonzero_finite_grad(find_param(model, "head.weight")));

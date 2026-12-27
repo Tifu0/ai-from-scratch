@@ -57,7 +57,7 @@ Standalone, non-copyable, non-movable class.
 - **Parameters (Row-Major `Parameter`):**
   - `BahdanauAttention`: `w_q_` `(A, D_q)`, `w_k_` `(A, D_k)`, `v_` `(A)`.
   - `LuongAttention::General`: `w_a_` `(D_q, D_k)`.
-- **Cache & `NoGradGuard`:** Non-contiguous inputs are materialized via `.contiguous()`. Member caches are updated only when `is_grad_enabled()` is `true`; under `NoGradGuard`, local scratch storage is used and a subsequent `backward()` throws `std::logic_error`.
+- **Cache, scratch reuse & `NoGradGuard`:** Non-contiguous inputs are materialized via `.contiguous()`. Member caches are updated only when `is_grad_enabled()` is `true`; under `NoGradGuard`, member caches are untouched and a subsequent `backward()` throws `std::logic_error`. Reusable internal scratch buffers (growing monotonically when `T_src` increases and fixed-width `attn_dim` scratch in `BahdanauAttention`) avoid per-call heap allocations for softmax/backward temporaries and follow the single-threaded per-instance convention of `ai_core` (non-`const` `forward()`/`backward()` as in `Conv2D`/`BatchNorm2D`).
 
 ## 4. Mathematical Formulation & Numerical Invariants
 All softmax denominators and weighted reductions avoid `NaN` propagation across masked entries.

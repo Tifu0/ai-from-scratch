@@ -8,7 +8,7 @@
 ## 1. Overview & Scope
 `ai::Module` is the polymorphic base abstraction for all neural network layers, activation functions, and composite blocks in `ai_core`. It standardizes N-D `ai::Tensor` forward/backward computation, trainable parameter discovery (including deterministic deduplication for weight tying), gradient reset, and training/evaluation mode state.
 
-- **In scope (`core/`):** Abstract `forward` / `backward` interface over `ai::Tensor`, default empty `parameters()` discovery, `collect_unique_parameters` deterministic deduplication helper, checked base `zero_grad()` orchestration, `training` mode state (`true` by default), non-copyable polymorphic lifecycle semantics, and thread-local RAII gradient-disabling guard (`ai::NoGradGuard` and `ai::is_grad_enabled()`).
+- **In scope (`core/`):** Abstract `forward` / `backward` interface over `ai::Tensor`, default empty `parameters()` discovery, `collect_unique_parameters` deterministic deduplication helper, checked base `zero_grad()` orchestration, `training` mode state (`true` by default), non-copyable polymorphic lifecycle semantics, RAII training-mode guard (`ai::TrainingModeGuard`), and thread-local RAII gradient-disabling guard (`ai::NoGradGuard` and `ai::is_grad_enabled()`).
 - **Out of scope:** Concrete layer math, weight initialization, optimizer state or parameter updates (handled externally by `Optimizer`), automatic recursive child management (handled by composite containers such as `Sequential`, `ModuleList`, and `Residual`), and a full autograd tape/graph.
 
 ## 2. Public API & Contracts
@@ -30,6 +30,7 @@ Namespace: `ai` | Type: `class Module` (abstract base class) | Free helper: `col
 - **Training / evaluation mode:**
   - `set_training(bool training)` (virtual): updates the internal training flag; declared virtual so composite modules can override it to propagate mode changes to child modules while updating base state.
   - `is_training() const noexcept -> bool`: returns the current training mode flag (`true` upon construction).
+  - `class TrainingModeGuard final`: non-copyable, non-movable, `[[nodiscard]]` RAII scope guard that records `model.is_training()`, calls `model.set_training(target_training)`, and restores the previous mode in its `noexcept` destructor (swallowing any exception thrown during restoration so unwinding never triggers `std::terminate`).
 - **Thread-local gradient mode (`ai::is_grad_enabled` and `ai::NoGradGuard`):**
   - `is_grad_enabled() noexcept -> bool`: returns `true` by default on every thread unless one or more `NoGradGuard` scopes are active on the current thread.
   - `class NoGradGuard final`: non-copyable, non-movable, `[[nodiscard]]` RAII scope guard that increments a `thread_local` nesting depth on construction (`is_grad_enabled()` becomes `false`) and decrements it in its `noexcept` destructor, guaranteeing exact restoration across nested scopes and exception unwinding.
@@ -57,5 +58,6 @@ Namespace: `ai` | Type: `class Module` (abstract base class) | Free helper: `col
   - Type-trait assertions verifying `ai::Module` is abstract, has a virtual destructor, and is neither copyable nor movable.
   - Stateless and parameterized N-D test subclasses verifying `forward`/`backward` over 2D and 3D `Tensor` inputs via `std::unique_ptr<Module>`.
   - `collect_unique_parameters` tests verifying deterministic first-appearance ordering, duplicate removal (including weight-tied modules passing into `Optimizer`), and `std::logic_error` on `nullptr`.
+  - `TrainingModeGuard` tests verifying non-copyable/non-movable traits, restoration of both `true` and `false` prior states, exception-unwind restoration, and `noexcept` destructor safety when `set_training()` throws.
   - `NoGradGuard` tests verifying default `is_grad_enabled() == true`, nested scopes, exception-unwind restoration, thread isolation, and cache preservation across all core modules.
 - **Quality gate:** Zero compiler warnings (`/W4 /permissive-` or `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wdouble-promotion -Wold-style-cast -Werror`) and 100% `ctest --test-dir build --output-on-failure` pass rate.

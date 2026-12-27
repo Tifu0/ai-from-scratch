@@ -161,6 +161,38 @@ private:
     std::span<const NamedBuffer> buffers);
 
 /**
+ * @brief RAII scope guard that temporarily switches a Module's training/evaluation mode.
+ *
+ * Captures `model.is_training()` on construction, invokes `model.set_training(target_training)`,
+ * and restores the captured mode on scope exit or stack unwinding. The destructor swallows any
+ * exception thrown by `set_training()` to remain `noexcept` and avoid `std::terminate()`.
+ * Copying and moving are disabled to enforce lexical scope ownership.
+ */
+class [[nodiscard]] TrainingModeGuard final {
+public:
+    /**
+     * @brief Saves the module's current training mode and switches it to @p target_training.
+     * @param model Target Module whose mode is scoped to this guard's lifetime.
+     * @param target_training Training flag to apply for the duration of the scope.
+     */
+    explicit TrainingModeGuard(Module& model, bool target_training);
+
+    /**
+     * @brief Restores the module's previous training mode without throwing.
+     */
+    ~TrainingModeGuard() noexcept;
+
+    TrainingModeGuard(const TrainingModeGuard&) = delete;
+    TrainingModeGuard& operator=(const TrainingModeGuard&) = delete;
+    TrainingModeGuard(TrainingModeGuard&&) = delete;
+    TrainingModeGuard& operator=(TrainingModeGuard&&) = delete;
+
+private:
+    Module& model_;
+    bool prev_training_;
+};
+
+/**
  * @brief Reports whether backward activation caching is enabled on the current thread.
  * @return True if gradient caching is enabled (default); false inside a NoGradGuard scope.
  */
