@@ -4,7 +4,7 @@ This directory holds **Spec-First** contracts for each feature in `ai-from-scrat
 
 Per [AGENTS.md](../../AGENTS.md), write one specification file per feature in **English** (for example, `docs/specs/<feature_name>.md`) before writing tests or implementation code.
 
-## Specification Index (19 Implemented Specs)
+## Specification Index (22 Implemented Specs)
 
 | Phase | Spec | Scope | Status |
 | :--- | :--- | :--- | :---: |
@@ -27,6 +27,9 @@ Per [AGENTS.md](../../AGENTS.md), write one specification file per feature in **
 | Phase 2 | [cnn.md](cnn.md) | `Size2D`, `Conv2D`, pooling, `Flatten`, `ResidualBlock`, `CIFAR10Loader`, and transforms | `Implemented` |
 | Phase 2 | [normalization.md](normalization.md) | `ai::BatchNorm2D` spatial normalization layer | `Implemented` |
 | Phase 2 | [stage2_cnn.md](stage2_cnn.md) | Stage 2 configurable CNN (`ai_cnn_lib`, `ai_cnn`) | `Implemented` |
+| Phase 3A | [embedding_and_sequence.md](embedding_and_sequence.md) | `ai::Embedding`, `CharTokenizer`, `WordTokenizer`, `SequenceDataset`, and `pad_collate` | `Implemented` |
+| Phase 3A | [rnn.md](rnn.md) | `RNNCell`, `RNN`, `GRUCell`, `GRU`, `LSTMCell`, `LSTM`, and `Bidirectional<LayerT>` | `Implemented` |
+| Phase 3A | [attention.md](attention.md) | `BahdanauAttention` and `LuongAttention` (`Dot` / `General`) | `Implemented` |
 
 ## Feature Spec Template
 
