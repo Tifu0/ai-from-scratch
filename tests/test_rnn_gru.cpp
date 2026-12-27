@@ -191,6 +191,48 @@ void expect_overflow_invalid_argument(Fn&& fn, const char* label) {
     ai::test::fail(__FILE__, __LINE__, label, "expected std::invalid_argument, nothing thrown");
 }
 
+template <typename LayerT>
+void test_no_grad_equivalence(
+    std::uint32_t seed, bool return_sequences, bool use_bias, std::size_t T, bool with_h0) {
+    const std::size_t B = 2;
+    const Eigen::Index D = 3;
+    const Eigen::Index H = 5;
+
+    LayerT layer(D, H, seed, return_sequences, use_bias);
+    const ai::Tensor x =
+        make_random_tensor(ai::TensorShape({B, T, static_cast<std::size_t>(D)}), seed + 101U);
+    std::optional<ai::Tensor> h0 = std::nullopt;
+    if (with_h0) {
+        const ai::Tensor h0_base =
+            make_random_tensor(ai::TensorShape({static_cast<std::size_t>(H), B}), seed + 202U);
+        h0 = h0_base.permute({1, 0});
+    }
+
+    const ai::RNNOutput ref = layer.forward_seq(x, h0);
+
+    LayerT eval_layer(D, H, seed, return_sequences, use_bias);
+    ai::RNNOutput eval;
+    {
+        ai::NoGradGuard guard;
+        eval = eval_layer.forward_seq(x, h0);
+    }
+
+    AI_CHECK(eval.output.shape() == ref.output.shape());
+    AI_CHECK(eval.h_n.shape() == ref.h_n.shape());
+    if (!return_sequences) {
+        AI_CHECK(eval.output.data() != eval.h_n.data());
+    }
+    AI_CHECK(ai::test::tensors_approx_equal(eval.output, ref.output, 0.0f, 0.0f));
+    AI_CHECK(ai::test::tensors_approx_equal(eval.h_n, ref.h_n, 0.0f, 0.0f));
+
+    const ai::TensorShape out_shape = return_sequences
+                                          ? ai::TensorShape({B, T, static_cast<std::size_t>(H)})
+                                          : ai::TensorShape({B, static_cast<std::size_t>(H)});
+    ai::test::expect_throws<std::logic_error>(
+        [&] { static_cast<void>(eval_layer.backward_seq(ai::Tensor(out_shape, 1.0f))); },
+        "backward_seq after NoGradGuard forward_seq must throw");
+}
+
 void test_hidden_size_overflow() {
     constexpr Eigen::Index kMaxHalf = std::numeric_limits<Eigen::Index>::max() / 2;
     constexpr Eigen::Index kMaxThirdPlusOne = std::numeric_limits<Eigen::Index>::max() / 3 + 1;
@@ -285,6 +327,15 @@ int main() {
     check_seq_grad<ai::RNN>(32U, false, false, "RNN seq grad (last, no bias)");
     check_seq_grad<ai::GRU>(33U, true, true, "GRU seq grad (ret_seq, bias)");
     check_seq_grad<ai::GRU>(34U, false, false, "GRU seq grad (last, no bias)");
+
+    test_no_grad_equivalence<ai::RNN>(41U, true, true, 5, true);
+    test_no_grad_equivalence<ai::RNN>(42U, false, true, 5, true);
+    test_no_grad_equivalence<ai::RNN>(43U, true, false, 1, false);
+    test_no_grad_equivalence<ai::RNN>(44U, false, false, 5, false);
+    test_no_grad_equivalence<ai::GRU>(51U, true, true, 5, true);
+    test_no_grad_equivalence<ai::GRU>(52U, false, true, 5, true);
+    test_no_grad_equivalence<ai::GRU>(53U, true, false, 1, false);
+    test_no_grad_equivalence<ai::GRU>(54U, false, false, 5, false);
 
     test_hidden_size_overflow();
     test_edge_cases_errors_and_serialization();

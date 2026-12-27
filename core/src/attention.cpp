@@ -165,11 +165,14 @@ AttentionOutput masked_softmax_and_context(const Tensor& scores,
                                            const std::int32_t* mask_ptr,
                                            std::size_t batch,
                                            std::size_t src_len,
-                                           std::size_t value_dim) {
+                                           std::size_t value_dim,
+                                           std::vector<double>& exp_buf) {
     // Zero-initialized so <pad> weights and all-padded rows remain strictly 0.0f.
     Tensor weights(TensorShape({batch, src_len}));
     Tensor context(TensorShape({batch, value_dim}));
-    std::vector<double> exp_buf(src_len, 0.0);
+    if (exp_buf.size() < src_len) {
+        exp_buf.resize(src_len);
+    }
 
     const float* scores_ptr = scores.data();
     const float* values_ptr = values_c.data();
@@ -235,12 +238,15 @@ void masked_context_softmax_backward(const Tensor& weights_c,
                                      std::size_t batch,
                                      std::size_t src_len,
                                      std::size_t value_dim,
+                                     std::vector<float>& dw_buf,
                                      Tensor& grad_values,
                                      Tensor& d_score) {
     // Zero-initialized so <pad> gradients and all-padded rows remain strictly 0.0f.
     grad_values = Tensor(TensorShape({batch, src_len, value_dim}));
     d_score = Tensor(TensorShape({batch, src_len}));
-    std::vector<float> dw_buf(src_len, 0.0f);
+    if (dw_buf.size() < src_len) {
+        dw_buf.resize(src_len);
+    }
 
     const float* weights_ptr = weights_c.data();
     const float* values_ptr = values_c.data();
@@ -305,7 +311,9 @@ BahdanauAttention::BahdanauAttention(Eigen::Index query_dim,
       w_q_(
           TensorShape({static_cast<std::size_t>(attn_dim_), static_cast<std::size_t>(query_dim_)})),
       w_k_(TensorShape({static_cast<std::size_t>(attn_dim_), static_cast<std::size_t>(key_dim_)})),
-      v_(TensorShape({static_cast<std::size_t>(attn_dim_)})) {
+      v_(TensorShape({static_cast<std::size_t>(attn_dim_)})),
+      e_scratch_(attn_dim_),
+      d_v_scratch_(attn_dim_) {
     std::mt19937 rng(seed);
     fill_xavier_normal(w_q_, static_cast<double>(query_dim_) + static_cast<double>(attn_dim_), rng);
     fill_xavier_normal(w_k_, static_cast<double>(key_dim_) + static_cast<double>(attn_dim_), rng);
@@ -383,7 +391,6 @@ AttentionOutput BahdanauAttention::forward(const Tensor& query,
         float* scores_ptr = scores.data();
         float* energies_ptr = save_grad ? energies.data() : nullptr;
         const auto v_vec = v_.data.as_vector();
-        Eigen::VectorXf e_scratch(a_idx);
 
         std::size_t cursor = 0;
         for (std::size_t b = 0; b < batch; ++b) {
@@ -400,8 +407,8 @@ AttentionOutput BahdanauAttention::forward(const Tensor& query,
                     e_vec.array() = (pq_vec.array() + pk_vec.array()).tanh();
                     scores_ptr[step_idx] = e_vec.dot(v_vec);
                 } else {
-                    e_scratch.array() = (pq_vec.array() + pk_vec.array()).tanh();
-                    scores_ptr[step_idx] = e_scratch.dot(v_vec);
+                    e_scratch_.array() = (pq_vec.array() + pk_vec.array()).tanh();
+                    scores_ptr[step_idx] = e_scratch_.dot(v_vec);
                 }
                 ++cursor;
             }
@@ -409,7 +416,7 @@ AttentionOutput BahdanauAttention::forward(const Tensor& query,
     }
 
     AttentionOutput output = masked_softmax_and_context(
-        scores, inputs.values_c, mask_ptr, batch, src_len, inputs.value_dim);
+        scores, inputs.values_c, mask_ptr, batch, src_len, inputs.value_dim, exp_buf_);
 
     if (save_grad) {
         cached_query_.copy_from(inputs.query_c);
@@ -459,6 +466,7 @@ AttentionBackward BahdanauAttention::backward(const Tensor& grad_context,
                                     batch,
                                     src_len,
                                     args.value_dim,
+                                    dw_buf_,
                                     grad_values,
                                     d_score);
 
@@ -493,7 +501,7 @@ AttentionBackward BahdanauAttention::backward(const Tensor& grad_context,
     const std::size_t dk_bytes = u_dk * sizeof(float);
 
     const auto v_vec = v_.data.as_vector();
-    Eigen::VectorXf d_v_acc = Eigen::VectorXf::Zero(a_idx);
+    d_v_scratch_.setZero();
 
     std::size_t cursor = 0;
     for (std::size_t b = 0; b < batch; ++b) {
@@ -508,7 +516,7 @@ AttentionBackward BahdanauAttention::backward(const Tensor& grad_context,
             const Eigen::Map<const Eigen::VectorXf> e_vec(energies_ptr + step_idx * u_attn, a_idx);
             Eigen::Map<Eigen::VectorXf> d_pre_vec(d_pre_ptr + cursor * u_attn, a_idx);
 
-            d_v_acc.noalias() += ds * e_vec;
+            d_v_scratch_.noalias() += ds * e_vec;
             d_pre_vec.array() = (ds * v_vec.array()) * (1.0f - e_vec.array().square());
             d_pq_vec.noalias() += d_pre_vec;
             if (has_cached_mask_) {
@@ -518,7 +526,7 @@ AttentionBackward BahdanauAttention::backward(const Tensor& grad_context,
         }
     }
 
-    v_.grad.as_vector().noalias() += d_v_acc;
+    v_.grad.as_vector().noalias() += d_v_scratch_;
 
     const auto d_pre_mat = d_pre.as_row_major_matrix(nv_idx, a_idx);
     const auto wk_mat = w_k_.data.as_row_major_matrix(a_idx, dk_idx);
@@ -669,7 +677,7 @@ AttentionOutput LuongAttention::forward(const Tensor& query,
     }
 
     AttentionOutput output = masked_softmax_and_context(
-        scores, inputs.values_c, mask_ptr, batch, src_len, inputs.value_dim);
+        scores, inputs.values_c, mask_ptr, batch, src_len, inputs.value_dim, exp_buf_);
 
     if (is_grad_enabled()) {
         cached_query_.copy_from(inputs.query_c);
@@ -720,6 +728,7 @@ AttentionBackward LuongAttention::backward(const Tensor& grad_context,
                                     batch,
                                     src_len,
                                     args.value_dim,
+                                    dw_buf_,
                                     grad_values,
                                     d_score);
 

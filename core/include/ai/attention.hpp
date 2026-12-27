@@ -53,7 +53,10 @@ struct AttentionBackward {
  * zero weights, context, and gradients without NaN/Inf.
  *
  * Standalone non-copyable, non-movable class exposing parameters(), named_parameters(), and
- * zero_grad() homogeneously with Embedding and Module subclasses.
+ * zero_grad() homogeneously with Embedding and Module subclasses. Both forward() and backward()
+ * are non-const and reuse internal scratch buffers (monotonically grown with T_src, plus fixed
+ * attn_dim scratch), following the single-threaded per-instance convention of ai_core (as in
+ * Conv2D and BatchNorm2D).
  */
 class BahdanauAttention {
 public:
@@ -170,6 +173,10 @@ private:
     Tensor cached_weights_;
     IntTensor cached_mask_;
     bool has_cached_mask_{false};
+    std::vector<double> exp_buf_;
+    std::vector<float> dw_buf_;
+    Eigen::VectorXf e_scratch_;
+    Eigen::VectorXf d_v_scratch_;
 };
 
 /**
@@ -178,7 +185,9 @@ private:
  * Operates on single-step decoder queries (B, D_q) attending to keys (B, T_src, D_k) and values
  * (B, T_src, D_v) with strict padding mask isolation (1 = `<pad>`, 0 = valid) identical to
  * BahdanauAttention. Standalone non-copyable, non-movable class exposing parameters(),
- * named_parameters(), and zero_grad().
+ * named_parameters(), and zero_grad(). Both forward() and backward() are non-const and reuse
+ * internal scratch buffers (monotonically grown with T_src), following the single-threaded
+ * per-instance convention of ai_core (as in Conv2D and BatchNorm2D).
  */
 class LuongAttention {
 public:
@@ -282,6 +291,8 @@ private:
     Tensor cached_weights_;
     IntTensor cached_mask_;
     bool has_cached_mask_{false};
+    std::vector<double> exp_buf_;
+    std::vector<float> dw_buf_;
 };
 
 }  // namespace ai

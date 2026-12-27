@@ -226,6 +226,94 @@ void check_attention_finite_diff(AttnT& attn,
     }
 }
 
+template <typename AttnT>
+void run_scratch_reuse_and_no_grad_check(AttnT& attn,
+                                         Eigen::Index dq,
+                                         Eigen::Index dk,
+                                         Eigen::Index dv) {
+    const std::vector<float> poisons{
+        1e30f,
+        -1e30f,
+        std::numeric_limits<float>::infinity(),
+        -std::numeric_limits<float>::infinity(),
+        std::numeric_limits<float>::quiet_NaN(),
+    };
+    const std::vector<std::size_t> seq_lengths{7, 3, 11, 1, 5};
+    const std::size_t u_b = 2;
+    const std::size_t u_dq = static_cast<std::size_t>(dq);
+    const std::size_t u_dk = static_cast<std::size_t>(dk);
+    const std::size_t u_dv = static_cast<std::size_t>(dv);
+
+    for (std::size_t idx = 0; idx < seq_lengths.size(); ++idx) {
+        const std::size_t T = seq_lengths[idx];
+        const std::uint32_t seed_base = 700U + static_cast<std::uint32_t>(idx * 13U);
+        const ai::Tensor q = make_random_tensor(ai::TensorShape({u_b, u_dq}), seed_base);
+        const ai::Tensor k_clean =
+            make_random_tensor(ai::TensorShape({u_b, T, u_dk}), seed_base + 1U);
+        const ai::Tensor v_clean =
+            make_random_tensor(ai::TensorShape({u_b, T, u_dv}), seed_base + 2U);
+        const ai::Tensor g_ctx = make_random_tensor(ai::TensorShape({u_b, u_dv}), seed_base + 3U);
+        const ai::Tensor g_w = make_random_tensor(ai::TensorShape({u_b, T}), seed_base + 4U);
+
+        ai::IntTensor mask(ai::TensorShape({u_b, T}), 0);
+        for (std::size_t b = 0; b < u_b; ++b) {
+            for (std::size_t t = 0; t < T; ++t) {
+                if ((b == 1 && T > 1 && t + 1 == T) || (T >= 3 && (t + b) % 3 == 2)) {
+                    mask.at({b, t}) = 1;
+                }
+            }
+        }
+
+        ai::Tensor k_dirty = k_clean.clone();
+        ai::Tensor v_dirty = v_clean.clone();
+        for (std::size_t b = 0; b < u_b; ++b) {
+            for (std::size_t t = 0; t < T; ++t) {
+                if (mask.at({b, t}) == 1) {
+                    const float poison = poisons[(idx + b + t) % poisons.size()];
+                    for (std::size_t d = 0; d < u_dk; ++d) {
+                        k_dirty.at({b, t, d}) = poison;
+                    }
+                    for (std::size_t d = 0; d < u_dv; ++d) {
+                        v_dirty.at({b, t, d}) = poison;
+                    }
+                }
+            }
+        }
+
+        attn.zero_grad();
+        const ai::AttentionOutput ref = attn.forward(q, k_clean, v_clean, mask);
+        const ai::AttentionBackward ref_bwd = attn.backward(g_ctx, g_w);
+        std::vector<ai::Tensor> ref_pg;
+        for (ai::Parameter* p : attn.parameters()) {
+            ref_pg.push_back(p->grad.clone());
+        }
+
+        ai::AttentionOutput no_grad_out;
+        {
+            ai::NoGradGuard g;
+            no_grad_out = attn.forward(q, k_dirty, v_dirty, mask);
+        }
+        AI_CHECK_MSG(bitwise_equal(ref.context, no_grad_out.context),
+                     "NoGradGuard context diverged across scratch reuse");
+        AI_CHECK_MSG(bitwise_equal(ref.weights, no_grad_out.weights),
+                     "NoGradGuard weights diverged across scratch reuse");
+
+        attn.zero_grad();
+        const ai::AttentionOutput dirty = attn.forward(q, k_dirty, v_dirty, mask);
+        const ai::AttentionBackward dirty_bwd = attn.backward(g_ctx, g_w);
+        AI_CHECK_MSG(bitwise_equal(ref.context, dirty.context),
+                     "scratch reuse leaked pad poison into context");
+        AI_CHECK_MSG(bitwise_equal(ref.weights, dirty.weights),
+                     "scratch reuse leaked pad poison into weights");
+        AI_CHECK_MSG(bitwise_equal(ref_bwd.grad_query, dirty_bwd.grad_query),
+                     "scratch reuse leaked pad poison into grad_query");
+        for (std::size_t i = 0; i < ref_pg.size(); ++i) {
+            AI_CHECK_MSG(bitwise_equal(ref_pg[i], attn.parameters()[i]->grad),
+                         "scratch reuse leaked pad poison into param grad");
+        }
+    }
+}
+
 void test_basics_errors_and_checkpoint() {
     ai::test::expect_throws<std::invalid_argument>(
         [] { ai::LuongAttention bad(3, 4, ai::LuongScore::Dot); },
@@ -298,6 +386,10 @@ int main() {
     run_mask_isolation_property(bah, 3, 4, 2);
     run_mask_isolation_property(dot, 4, 4, 2);
     run_mask_isolation_property(gen, 3, 4, 2);
+
+    run_scratch_reuse_and_no_grad_check(bah, 3, 4, 2);
+    run_scratch_reuse_and_no_grad_check(dot, 4, 4, 2);
+    run_scratch_reuse_and_no_grad_check(gen, 3, 4, 2);
 
     check_attention_finite_diff(bah, 3, 4, 2, false, "Bahdanau unmasked");
     check_attention_finite_diff(bah, 3, 4, 2, true, "Bahdanau masked");

@@ -85,7 +85,7 @@ Let `G` be the gate multiplier: `G = 1` for `RNN`, `G = 3` for `GRU`, `G = 4` fo
   - Per-step activations (`h_all`, `c_all`, gate caches) are stored in time-major `(T, B, ...)` layout so every time step operates on a contiguous `(B, H)` or `(B, G * H)` Row-Major slice with zero gather/scatter or per-sample loops.
   - When `return_sequences == true`, `h_all` is transposed once to batch-first `(B, T, H)`; when `false`, the final slice `h_all[T - 1]` is copied directly to `(B, H)` without transposing.
   - During `backward_seq`, pre-activation gradient buffers `(T, B, G * H)` allow `dW_ih`, `dW_hh`, `db_ih`, `db_hh`, and `dX_tm` to be evaluated via single `(T * B, ...)` GEMMs after the reverse time loop `t = T - 1 .. 0`, transposing `dX_tm` back to `(B, T, D_in)` once.
-  - Under `NoGradGuard`, sequence forward executes with local scratch buffers and leaves member caches untouched so a subsequent `backward_seq` throws `std::logic_error`.
+  - Under `NoGradGuard`, sequence forward executes with single-step rolling local scratch buffers (allocating full `(T, B, H)` output storage only when `return_sequences == true`) and leaves member caches untouched so a subsequent `backward_seq` throws `std::logic_error`.
   - In `LSTMCell::forward`, owned `h_prev` and `c_prev` state buffers are mutable locals accessed through read-only matrix views during the forward computation and moved (O(1)) into cell caches when gradients are enabled, avoiding deep copies.
 
 ## 4. Mathematical Formulation & Numerical Invariants
