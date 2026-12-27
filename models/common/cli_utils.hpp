@@ -9,6 +9,7 @@
 
 #include <Eigen/Core>
 #include <charconv>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -99,5 +100,15 @@ template <typename IntT>
  * @throws std::invalid_argument If text does not match a supported optimizer name.
  */
 [[nodiscard]] ai::OptimizerType parse_optimizer(std::string_view text);
+
+/**
+ * @brief Validates that a CLI path argument is non-empty and wraps it as std::filesystem::path.
+ * @param text Raw string token representing a filesystem path.
+ * @param flag Flag name used in error diagnostics.
+ * @return Constructed std::filesystem::path matching @p text.
+ * @throws std::invalid_argument If @p text is empty.
+ */
+[[nodiscard]] std::filesystem::path parse_non_empty_path(std::string_view text,
+                                                         std::string_view flag);
 
 }  // namespace ai::models

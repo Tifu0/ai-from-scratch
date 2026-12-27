@@ -122,6 +122,21 @@ std::vector<NamedBuffer> collect_unique_named_buffers(std::span<const NamedBuffe
     return collect_unique_named(buffers, "buffer");
 }
 
+TrainingModeGuard::TrainingModeGuard(Module& model, bool target_training)
+    : model_(model), prev_training_(model.is_training()) {
+    model_.set_training(target_training);
+}
+
+TrainingModeGuard::~TrainingModeGuard() noexcept {
+    try {
+        model_.set_training(prev_training_);
+    } catch (...) {
+        // Destructor is noexcept: swallow any exception from set_training() during
+        // stack unwinding so std::terminate is never invoked.
+        return;
+    }
+}
+
 bool is_grad_enabled() noexcept {
     return g_no_grad_depth == 0;
 }

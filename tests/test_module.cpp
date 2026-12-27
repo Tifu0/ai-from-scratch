@@ -266,6 +266,64 @@ void test_null_parameter_pointer_error() {
         "zero_grad() must throw std::logic_error when parameters() contains nullptr");
 }
 
+void test_training_mode_guard_restoration_and_exceptions() {
+    static_assert(!std::is_copy_constructible_v<ai::TrainingModeGuard>,
+                  "ai::TrainingModeGuard must not be copy-constructible");
+    static_assert(!std::is_copy_assignable_v<ai::TrainingModeGuard>,
+                  "ai::TrainingModeGuard must not be copy-assignable");
+    static_assert(!std::is_move_constructible_v<ai::TrainingModeGuard>,
+                  "ai::TrainingModeGuard must not be move-constructible");
+    static_assert(!std::is_move_assignable_v<ai::TrainingModeGuard>,
+                  "ai::TrainingModeGuard must not be move-assignable");
+
+    TrainingModeModule mod;
+    AI_CHECK(mod.is_training());
+    {
+        ai::TrainingModeGuard eval_guard(mod, false);
+        AI_CHECK_MSG(!mod.is_training(), "TrainingModeGuard(false) must enter eval mode");
+        {
+            ai::TrainingModeGuard train_guard(mod, true);
+            AI_CHECK_MSG(mod.is_training(), "nested TrainingModeGuard(true) must enter train");
+        }
+        AI_CHECK_MSG(!mod.is_training(), "exiting nested guard must restore eval mode");
+    }
+    AI_CHECK_MSG(mod.is_training(), "exiting outer guard must restore train mode");
+
+    bool caught = false;
+    try {
+        ai::TrainingModeGuard eval_guard(mod, false);
+        AI_CHECK(!mod.is_training());
+        throw std::runtime_error("simulated eval error");
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    AI_CHECK(caught);
+    AI_CHECK_MSG(mod.is_training(), "TrainingModeGuard must restore mode on exception unwind");
+
+    class ThrowOnRestoreModule final : public ai::Module {
+    public:
+        ai::Tensor forward(const ai::Tensor& input) override {
+            return input;
+        }
+        ai::Tensor backward(const ai::Tensor& grad_output) override {
+            return grad_output;
+        }
+        void set_training(bool training) override {
+            if (throw_next) {
+                throw std::runtime_error("set_training failure");
+            }
+            ai::Module::set_training(training);
+        }
+        bool throw_next{false};
+    };
+
+    ThrowOnRestoreModule throwing_mod;
+    {
+        ai::TrainingModeGuard guard(throwing_mod, false);
+        throwing_mod.throw_next = true;
+    }
+}
+
 void test_no_grad_guard_nesting_exceptions_and_threads() {
     static_assert(!std::is_copy_constructible_v<ai::NoGradGuard>,
                   "ai::NoGradGuard must not be copy-constructible");
@@ -405,6 +463,7 @@ int main() {
     test_parameterized_forward_backward_and_zero_grad();
     test_training_mode_switching();
     test_null_parameter_pointer_error();
+    test_training_mode_guard_restoration_and_exceptions();
     test_no_grad_guard_nesting_exceptions_and_threads();
     test_collect_unique_parameters_deduplication_and_null_error();
     test_collect_unique_buffers_and_named_helpers();

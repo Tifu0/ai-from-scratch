@@ -91,4 +91,11 @@ ai::OptimizerType parse_optimizer(std::string_view text) {
                                 "' (expected sgd|adam|adamw)");
 }
 
+std::filesystem::path parse_non_empty_path(std::string_view text, std::string_view flag) {
+    if (text.empty()) {
+        throw std::invalid_argument(std::string(flag) + " path must not be empty");
+    }
+    return std::filesystem::path(text);
+}
+
 }  // namespace ai::models

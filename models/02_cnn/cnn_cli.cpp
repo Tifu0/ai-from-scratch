@@ -10,13 +10,6 @@ namespace ai::cnn {
 
 namespace {
 
-std::filesystem::path parse_non_empty_path(std::string_view text, std::string_view flag) {
-    if (text.empty()) {
-        throw std::invalid_argument(std::string(flag) + " path must not be empty");
-    }
-    return std::filesystem::path(text);
-}
-
 DatasetType parse_dataset(std::string_view text) {
     if (text == "mnist") {
         return DatasetType::MNIST;
@@ -97,8 +90,8 @@ CLIConfig parse_args(int argc, char* argv[]) {
         } else if (arg == "--dataset") {
             config.dataset = parse_dataset(ai::models::require_value(i, argc, argv, arg));
         } else if (arg == "--data-dir") {
-            config.data_dir =
-                parse_non_empty_path(ai::models::require_value(i, argc, argv, arg), arg);
+            config.data_dir = ai::models::parse_non_empty_path(
+                ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--arch") {
             config.cnn.arch = parse_arch(ai::models::require_value(i, argc, argv, arg));
         } else if (arg == "--activation") {
@@ -129,11 +122,11 @@ CLIConfig parse_args(int argc, char* argv[]) {
         } else if (arg == "--augment") {
             config.augment = true;
         } else if (arg == "--save-checkpoint") {
-            config.save_checkpoint_path =
-                parse_non_empty_path(ai::models::require_value(i, argc, argv, arg), arg);
+            config.save_checkpoint_path = ai::models::parse_non_empty_path(
+                ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--resume") {
-            config.resume_path =
-                parse_non_empty_path(ai::models::require_value(i, argc, argv, arg), arg);
+            config.resume_path = ai::models::parse_non_empty_path(
+                ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--seed") {
             const std::uint32_t seed = ai::models::parse_integer<std::uint32_t>(
                 ai::models::require_value(i, argc, argv, arg), arg);

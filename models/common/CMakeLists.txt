@@ -1,4 +1,5 @@
 add_library(ai_models_common STATIC
+    checkpoint_utils.cpp
     cli_utils.cpp
 )
 

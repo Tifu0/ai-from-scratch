@@ -1,18 +1,16 @@
 #include "ai/optimizers.hpp"
 #include "ai/serialization.hpp"
+#include "checkpoint_utils.hpp"
 #include "rnn_cli.hpp"
 #include "rnn_data.hpp"
 #include "rnn_model.hpp"
 #include "rnn_trainer.hpp"
 
 #include <algorithm>
-#include <charconv>
-#include <cmath>
 #include <cstddef>
 #include <exception>
 #include <iomanip>
 #include <iostream>
-#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -25,55 +23,6 @@ constexpr std::size_t kDefaultValSamples = 128U;
 constexpr std::size_t kDefaultTestSamples = 128U;
 constexpr std::size_t kDefaultMinLen = 2U;
 constexpr std::size_t kDefaultMaxLen = 6U;
-
-void require_metadata_match(const ai::io::Metadata& loaded,
-                            const ai::io::Metadata& expected,
-                            const std::string& key) {
-    const auto it = loaded.find(key);
-    if (it == loaded.end()) {
-        throw std::invalid_argument("Resume checkpoint is missing required metadata key '" + key +
-                                    "'");
-    }
-    const std::string& want = expected.at(key);
-    if (it->second != want) {
-        throw std::invalid_argument("Resume checkpoint metadata mismatch for '" + key +
-                                    "' (checkpoint='" + it->second + "', cli='" + want + "')");
-    }
-}
-
-int parse_metadata_epoch(const ai::io::Metadata& loaded) {
-    const auto it = loaded.find("epoch");
-    if (it == loaded.end()) {
-        throw std::invalid_argument("Resume checkpoint is missing required metadata key 'epoch'");
-    }
-    int epoch = 0;
-    const std::string_view sv(it->second);
-    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), epoch);
-    if (ec != std::errc{} || ptr != sv.data() + sv.size() || epoch < 0) {
-        throw std::invalid_argument("Resume checkpoint contains invalid 'epoch' metadata: '" +
-                                    it->second + "'");
-    }
-    return epoch;
-}
-
-float parse_metadata_best_loss(const ai::io::Metadata& loaded) {
-    const auto it = loaded.find("best_loss");
-    if (it == loaded.end()) {
-        return std::numeric_limits<float>::infinity();
-    }
-    float value = std::numeric_limits<float>::infinity();
-    const std::string_view sv(it->second);
-    const auto [ptr, ec] =
-        std::from_chars(sv.data(), sv.data() + sv.size(), value, std::chars_format::general);
-    const bool valid_subnormal =
-        (ec == std::errc::result_out_of_range && value != 0.0f && std::isfinite(value));
-    if ((ec != std::errc{} && !valid_subnormal) || ptr != sv.data() + sv.size() ||
-        std::isnan(value) || value == -std::numeric_limits<float>::infinity()) {
-        throw std::invalid_argument("Resume checkpoint contains invalid 'best_loss' metadata: '" +
-                                    it->second + "'");
-    }
-    return value;
-}
 
 ai::io::Metadata build_expected_metadata(const ai::rnn::CLIConfig& config,
                                          const ai::rnn::TaskSplits& splits) {
@@ -125,10 +74,10 @@ void maybe_resume(const ai::rnn::CLIConfig& config,
     ai::io::load_checkpoint(*config.resume_path, model, &optimizer, nullptr, &loaded);
     for (const auto& [key, value] : expected_meta) {
         (void)value;
-        require_metadata_match(loaded, expected_meta, key);
+        ai::models::require_metadata_match(loaded, expected_meta, key);
     }
-    opts.start_epoch = parse_metadata_epoch(loaded);
-    opts.initial_best_loss = parse_metadata_best_loss(loaded);
+    opts.start_epoch = ai::models::parse_metadata_epoch(loaded);
+    opts.initial_best_loss = ai::models::parse_metadata_best_loss(loaded);
     if (config.lr_explicit) {
         std::cerr << "Warning: --lr specified with --resume is overridden by checkpoint optimizer "
                      "state.\n";
