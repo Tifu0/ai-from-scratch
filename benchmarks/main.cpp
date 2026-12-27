@@ -1,9 +1,12 @@
 #include "ai/activations.hpp"
+#include "ai/attention.hpp"
 #include "ai/conv2d.hpp"
 #include "ai/data.hpp"
+#include "ai/embedding.hpp"
 #include "ai/linear.hpp"
 #include "ai/losses.hpp"
 #include "ai/optimizers.hpp"
+#include "ai/rnn.hpp"
 #include "ai/sequential.hpp"
 #include "ai/spatial.hpp"
 #include "ai/tensor.hpp"
@@ -14,6 +17,7 @@
 #include <cstdint>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -87,6 +91,215 @@ void print_throughput_row(const std::string& label, double med_ms, double flops)
     std::cout << std::left << std::setw(38) << label << std::right << std::setw(10) << std::fixed
               << std::setprecision(4) << med_ms << " ms | " << std::setw(8) << std::fixed
               << std::setprecision(2) << gflops << " GFLOPS/s\n";
+}
+
+void print_rate_row(const std::string& label, double med_ms, double rate, const char* unit) {
+    std::cout << std::left << std::setw(38) << label << std::right << std::setw(10) << std::fixed
+              << std::setprecision(4) << med_ms << " ms | " << std::setw(8) << std::fixed
+              << std::setprecision(2) << rate << ' ' << unit << '\n';
+}
+
+ai::IntTensor make_padding_mask(std::size_t batch, std::size_t seq_len, std::uint32_t seed) {
+    ai::IntTensor mask(ai::TensorShape({batch, seq_len}), 0);
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<std::size_t> len_dist(seq_len / 2, seq_len);
+    std::int32_t* ptr = mask.data();
+    for (std::size_t b = 0; b < batch; ++b) {
+        const std::size_t valid_len = len_dist(rng);
+        for (std::size_t t = valid_len; t < seq_len; ++t) {
+            ptr[b * seq_len + t] = 1;
+        }
+    }
+    return mask;
+}
+
+double bench_embedding() {
+    double sink = 0.0;
+    constexpr std::size_t kVocab = 10000;
+    constexpr std::size_t kDim = 128;
+    constexpr std::size_t kBatch = 64;
+    constexpr std::size_t kSeq = 32;
+    constexpr std::int32_t kPadId = 0;
+
+    ai::Embedding emb(
+        static_cast<Eigen::Index>(kVocab), static_cast<Eigen::Index>(kDim), 801U, kPadId);
+    ai::IntTensor ids(ai::TensorShape({kBatch, kSeq}), kPadId);
+    std::mt19937 rng(802U);
+    std::uniform_int_distribution<std::size_t> len_dist(kSeq / 2, kSeq);
+    std::uniform_int_distribution<std::int32_t> tok_dist(1, static_cast<std::int32_t>(kVocab) - 1);
+    std::int32_t* id_ptr = ids.data();
+    for (std::size_t b = 0; b < kBatch; ++b) {
+        const std::size_t valid_len = len_dist(rng);
+        for (std::size_t t = 0; t < valid_len; ++t) {
+            id_ptr[b * kSeq + t] = tok_dist(rng);
+        }
+    }
+    const ai::Tensor dy = make_random_tensor(ai::TensorShape({kBatch, kSeq, kDim}), 803U);
+
+    // Warm forward cache once before timing backward.
+    static_cast<void>(emb.forward(ids));
+
+    const double total_tokens = static_cast<double>(kBatch * kSeq);
+    const double fwd_ms = benchmark_median_ms(10, 40, [&]() {
+        const ai::Tensor y = emb.forward(ids);
+        sink += touch_tensor(y);
+    });
+    print_rate_row(
+        "Emb fwd (64x32, V=10k, D=128)", fwd_ms, (total_tokens / (fwd_ms * 1e-3)) * 1e-6, "Mtok/s");
+
+    const double bwd_ms = benchmark_median_ms(10, 40, [&]() {
+        emb.zero_grad();
+        emb.backward(dy);
+        sink += touch_tensor(emb.weight().grad);
+    });
+    print_rate_row(
+        "Emb bwd (64x32, V=10k, D=128)", bwd_ms, (total_tokens / (bwd_ms * 1e-3)) * 1e-6, "Mtok/s");
+    return sink;
+}
+
+double bench_recurrent() {
+    double sink = 0.0;
+    constexpr std::size_t kBatch = 32;
+    constexpr std::size_t kSeq = 32;
+    constexpr std::size_t kIn = 64;
+    constexpr std::size_t kHidden = 128;
+
+    const ai::Tensor x = make_random_tensor(ai::TensorShape({kBatch, kSeq, kIn}), 901U);
+    const ai::Tensor dy = make_random_tensor(ai::TensorShape({kBatch, kSeq, kHidden}), 902U);
+    const double gate_base_flops = 2.0 * static_cast<double>(kBatch) * static_cast<double>(kSeq) *
+                                   static_cast<double>(kHidden) *
+                                   static_cast<double>(kIn + kHidden);
+
+    {
+        ai::GRU gru(
+            static_cast<Eigen::Index>(kIn), static_cast<Eigen::Index>(kHidden), 911U, true, true);
+        static_cast<void>(gru.forward_seq(x));
+
+        const double fwd_ms = benchmark_median_ms(3, 10, [&]() {
+            const ai::RNNOutput out = gru.forward_seq(x);
+            sink += touch_tensor(out.output) + touch_tensor(out.h_n);
+        });
+        print_throughput_row("GRU fwd_seq (32,32,64->128)", fwd_ms, 3.0 * gate_base_flops);
+
+        const double bwd_ms = benchmark_median_ms(3, 10, [&]() {
+            gru.zero_grad();
+            const ai::Tensor dx = gru.backward(dy);
+            sink += touch_tensor(dx);
+        });
+        print_throughput_row("GRU bwd (32,32,64->128)", bwd_ms, 6.0 * gate_base_flops);
+    }
+
+    {
+        ai::LSTM lstm(
+            static_cast<Eigen::Index>(kIn), static_cast<Eigen::Index>(kHidden), 921U, true, true);
+        static_cast<void>(lstm.forward_seq(x));
+
+        const double fwd_ms = benchmark_median_ms(3, 10, [&]() {
+            const ai::LSTMOutput out = lstm.forward_seq(x);
+            sink +=
+                touch_tensor(out.output) + touch_tensor(out.state.h) + touch_tensor(out.state.c);
+        });
+        print_throughput_row("LSTM fwd_seq (32,32,64->128)", fwd_ms, 4.0 * gate_base_flops);
+
+        const double bwd_ms = benchmark_median_ms(3, 10, [&]() {
+            lstm.zero_grad();
+            const ai::Tensor dx = lstm.backward(dy);
+            sink += touch_tensor(dx);
+        });
+        print_throughput_row("LSTM bwd (32,32,64->128)", bwd_ms, 8.0 * gate_base_flops);
+    }
+
+    return sink;
+}
+
+double bench_attention() {
+    double sink = 0.0;
+    constexpr std::size_t kBatch = 64;
+    constexpr std::size_t kSrcLen = 32;
+    constexpr std::size_t kDim = 128;
+    constexpr std::size_t kAttn = 128;
+
+    const ai::Tensor query = make_random_tensor(ai::TensorShape({kBatch, kDim}), 1001U);
+    const ai::Tensor keys = make_random_tensor(ai::TensorShape({kBatch, kSrcLen, kDim}), 1002U);
+    const ai::Tensor values = make_random_tensor(ai::TensorShape({kBatch, kSrcLen, kDim}), 1003U);
+    const ai::Tensor d_context = make_random_tensor(ai::TensorShape({kBatch, kDim}), 1004U);
+    const std::optional<ai::IntTensor> pad_mask = make_padding_mask(kBatch, kSrcLen, 1005U);
+
+    const double b = static_cast<double>(kBatch);
+    const double t = static_cast<double>(kSrcLen);
+    const double d = static_cast<double>(kDim);
+    const double a = static_cast<double>(kAttn);
+
+    {
+        ai::BahdanauAttention attn(static_cast<Eigen::Index>(kDim),
+                                   static_cast<Eigen::Index>(kDim),
+                                   static_cast<Eigen::Index>(kAttn),
+                                   1011U);
+        static_cast<void>(attn.forward(query, keys, values, pad_mask));
+
+        const double fwd_flops = 2.0 * b * (d * a + t * d * a + t * a + t * d);
+        const double fwd_ms = benchmark_median_ms(5, 20, [&]() {
+            const ai::AttentionOutput out = attn.forward(query, keys, values, pad_mask);
+            sink += touch_tensor(out.context) + touch_tensor(out.weights);
+        });
+        print_throughput_row("Bahdanau fwd mask (64,32,128)", fwd_ms, fwd_flops);
+
+        const double bwd_ms = benchmark_median_ms(5, 20, [&]() {
+            attn.zero_grad();
+            const ai::AttentionBackward grads = attn.backward(d_context);
+            sink += touch_tensor(grads.grad_query) + touch_tensor(grads.grad_keys) +
+                    touch_tensor(grads.grad_values);
+        });
+        print_throughput_row("Bahdanau bwd mask (64,32,128)", bwd_ms, 2.0 * fwd_flops);
+    }
+
+    {
+        ai::LuongAttention attn(static_cast<Eigen::Index>(kDim),
+                                static_cast<Eigen::Index>(kDim),
+                                ai::LuongScore::Dot,
+                                1021U);
+        static_cast<void>(attn.forward(query, keys, values, pad_mask));
+
+        const double fwd_flops = 2.0 * b * (2.0 * t * d);
+        const double fwd_ms = benchmark_median_ms(10, 40, [&]() {
+            const ai::AttentionOutput out = attn.forward(query, keys, values, pad_mask);
+            sink += touch_tensor(out.context) + touch_tensor(out.weights);
+        });
+        print_throughput_row("LuongDot fwd mask (64,32,128)", fwd_ms, fwd_flops);
+
+        const double bwd_ms = benchmark_median_ms(10, 40, [&]() {
+            attn.zero_grad();
+            const ai::AttentionBackward grads = attn.backward(d_context);
+            sink += touch_tensor(grads.grad_query) + touch_tensor(grads.grad_keys) +
+                    touch_tensor(grads.grad_values);
+        });
+        print_throughput_row("LuongDot bwd mask (64,32,128)", bwd_ms, 2.0 * fwd_flops);
+    }
+
+    {
+        ai::LuongAttention attn(static_cast<Eigen::Index>(kDim),
+                                static_cast<Eigen::Index>(kDim),
+                                ai::LuongScore::General,
+                                1031U);
+        static_cast<void>(attn.forward(query, keys, values, pad_mask));
+
+        const double fwd_flops = 2.0 * b * (d * d + 2.0 * t * d);
+        const double fwd_ms = benchmark_median_ms(10, 40, [&]() {
+            const ai::AttentionOutput out = attn.forward(query, keys, values, pad_mask);
+            sink += touch_tensor(out.context) + touch_tensor(out.weights);
+        });
+        print_throughput_row("LuongGen fwd mask (64,32,128)", fwd_ms, fwd_flops);
+
+        const double bwd_ms = benchmark_median_ms(10, 40, [&]() {
+            attn.zero_grad();
+            const ai::AttentionBackward grads = attn.backward(d_context);
+            sink += touch_tensor(grads.grad_query) + touch_tensor(grads.grad_keys) +
+                    touch_tensor(grads.grad_values);
+        });
+        print_throughput_row("LuongGen bwd mask (64,32,128)", bwd_ms, 2.0 * fwd_flops);
+    }
+
+    return sink;
 }
 
 double bench_linear(std::size_t batch, std::size_t in_dim, std::size_t out_dim) {
@@ -376,6 +589,9 @@ int main() {
     checksum += bench_batched_matmul_4d(8, 8, 64, 64, 64);
     checksum += bench_mlp_epoch();
     checksum += bench_conv2d();
+    checksum += bench_embedding();
+    checksum += bench_recurrent();
+    checksum += bench_attention();
 
     std::cout << "\nchecksum (anti-DCE): " << std::fixed << std::setprecision(6) << checksum
               << '\n';

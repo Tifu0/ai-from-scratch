@@ -12,13 +12,14 @@ namespace ai {
 
 namespace {
 
-void fill_padded_field(std::span<const SequenceSample> samples,
+template <typename SampleAccessor>
+void fill_padded_field(std::size_t batch_size,
+                       const SampleAccessor& get_sample,
                        bool is_input,
                        std::size_t max_len,
                        std::int32_t pad_value,
                        IntTensor& values,
                        IntTensor& mask) {
-    const std::size_t batch_size = samples.size();
     const TensorShape field_shape({batch_size, max_len});
     if (max_len == 0) {
         values = IntTensor(field_shape);
@@ -32,7 +33,8 @@ void fill_padded_field(std::span<const SequenceSample> samples,
     std::int32_t* val_ptr = values.data();
     std::int32_t* mask_ptr = mask.data();
     for (std::size_t b = 0; b < batch_size; ++b) {
-        const std::vector<std::int32_t>& seq = is_input ? samples[b].input : samples[b].target;
+        const SequenceSample& sample = get_sample(b);
+        const std::vector<std::int32_t>& seq = is_input ? sample.input : sample.target;
         const std::size_t len = seq.size();
         const std::size_t row_offset = b * max_len;
         if (len > 0) {
@@ -47,6 +49,41 @@ void fill_padded_field(std::span<const SequenceSample> samples,
     }
 }
 
+template <typename SampleAccessor>
+PaddedBatch pad_collate_impl(std::size_t batch_size,
+                             const SampleAccessor& get_sample,
+                             std::int32_t pad_id,
+                             std::int32_t ignore_index) {
+    if (pad_id < 0) {
+        throw std::invalid_argument("pad_collate pad_id must be non-negative");
+    }
+
+    PaddedBatch batch;
+    batch.input_lengths.reserve(batch_size);
+    batch.target_lengths.reserve(batch_size);
+
+    std::size_t max_in_len = 0;
+    std::size_t max_tgt_len = 0;
+    for (std::size_t b = 0; b < batch_size; ++b) {
+        const SequenceSample& sample = get_sample(b);
+        batch.input_lengths.push_back(sample.input.size());
+        batch.target_lengths.push_back(sample.target.size());
+        max_in_len = std::max(max_in_len, sample.input.size());
+        max_tgt_len = std::max(max_tgt_len, sample.target.size());
+    }
+
+    fill_padded_field(
+        batch_size, get_sample, true, max_in_len, pad_id, batch.inputs, batch.padding_mask);
+    fill_padded_field(batch_size,
+                      get_sample,
+                      false,
+                      max_tgt_len,
+                      ignore_index,
+                      batch.targets,
+                      batch.target_padding_mask);
+    return batch;
+}
+
 }  // namespace
 
 PaddedBatch pad_collate(std::span<const SequenceSample> samples,
@@ -55,28 +92,11 @@ PaddedBatch pad_collate(std::span<const SequenceSample> samples,
     if (samples.empty()) {
         throw std::invalid_argument("pad_collate samples must be non-empty");
     }
-    if (pad_id < 0) {
-        throw std::invalid_argument("pad_collate pad_id must be non-negative");
-    }
-
-    PaddedBatch batch;
-    const std::size_t batch_size = samples.size();
-    batch.input_lengths.reserve(batch_size);
-    batch.target_lengths.reserve(batch_size);
-
-    std::size_t max_in_len = 0;
-    std::size_t max_tgt_len = 0;
-    for (const SequenceSample& sample : samples) {
-        batch.input_lengths.push_back(sample.input.size());
-        batch.target_lengths.push_back(sample.target.size());
-        max_in_len = std::max(max_in_len, sample.input.size());
-        max_tgt_len = std::max(max_tgt_len, sample.target.size());
-    }
-
-    fill_padded_field(samples, true, max_in_len, pad_id, batch.inputs, batch.padding_mask);
-    fill_padded_field(
-        samples, false, max_tgt_len, ignore_index, batch.targets, batch.target_padding_mask);
-    return batch;
+    return pad_collate_impl(
+        samples.size(),
+        [&samples](std::size_t b) -> const SequenceSample& { return samples[b]; },
+        pad_id,
+        ignore_index);
 }
 
 SequenceDataset::SequenceDataset(std::vector<SequenceSample> samples)
@@ -107,15 +127,16 @@ PaddedBatch SequenceDataset::get_batch(std::span<const std::size_t> indices,
     if (indices.empty()) {
         throw std::invalid_argument("SequenceDataset::get_batch indices must be non-empty");
     }
-    std::vector<SequenceSample> gathered;
-    gathered.reserve(indices.size());
     for (const std::size_t idx : indices) {
         if (idx >= samples_.size()) {
             throw std::out_of_range("SequenceDataset::get_batch sample index out of range");
         }
-        gathered.push_back(samples_[idx]);
     }
-    return pad_collate(gathered, pad_id, ignore_index);
+    return pad_collate_impl(
+        indices.size(),
+        [this, &indices](std::size_t b) -> const SequenceSample& { return samples_[indices[b]]; },
+        pad_id,
+        ignore_index);
 }
 
 }  // namespace ai
