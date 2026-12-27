@@ -6,7 +6,7 @@ Progressive implementation of neural network architectures from scratch in **C++
 
 1. **MLP** (`models/01_mlp/`) — **Completed** (`ai_mlp_lib`, `ai_mlp`)
 2. **CNN** (`models/02_cnn/`) — **Completed** (`ai_cnn_lib`, `ai_cnn`)
-3. **RNN + Attention** (`models/03_rnn_attention/`) — Planned
+3. **RNN + Attention** (`models/03_rnn_attention/`) — **Completed** (`ai_rnn_lib`, `ai_rnn`)
 4. **Transformer** (`models/04_transformer/`) — Planned
 5. **Mini-LLM** (`models/05_mini_llm/`) — Planned
 
@@ -46,6 +46,18 @@ Phase 2 delivers vectorized spatial/CNN primitives in `ai_core` and a standalone
 - **Architectures & Trainer (`cnn_model.hpp`, `cnn_trainer.hpp`):** `build_cnn` (`lenet`, `convnet`, `mini_resnet`), `build_scheduler` (`CosineAnnealingLR`, `StepLR`), and `train_cnn` delegating to `ai::fit` with best-loss atomic `AICP` v1 checkpointing.
 - **CLI & Shared Utilities (`cnn_cli.hpp`, `models/common/`):** Strict parsing, dataset resolution, `AICP` metadata-checked `--resume` (with warnings on overridden `--lr` and exhausted `CosineAnnealingLR`), and `ai_models_common` sharing CLI parsers and SplitMix32 seed derivation across `ai_mlp` and `ai_cnn`.
 
+## What Is Implemented (Phase 3)
+
+Phase 3 adds sequence modeling primitives to `ai_core` (Phase 3A) and delivers the standalone Stage 3 RNN + Attention library and CLI (`ai_rnn_lib`, `ai_rnn`) in `models/03_rnn_attention/` (Phase 3B) without modifying `ai_core`.
+
+### Core Sequence, Recurrence & Attention (`ai_core`)
+- **Embedding, Tokenizers & Padding (`embedding.hpp`, `tokenizer.hpp`, `sequence_data.hpp`):** Trainable `Embedding` with sparse scatter-add backward and `padding_idx` pinning, deterministic `CharTokenizer` / `WordTokenizer` with reserved token IDs (`<pad>=0`, `<bos>=1`, `<eos>=2`, `<unk>=3`), `SequenceDataset`, and `pad_collate`.
+- **Recurrent Layers & Attention (`rnn.hpp`, `attention.hpp`):** `RNNCell`/`RNN`, `GRUCell`/`GRU`, `LSTMCell`/`LSTM`, `Bidirectional<LayerT>`, `BahdanauAttention`, and `LuongAttention` (`Dot` / `General`) with strict `<pad>` mask isolation.
+
+### Stage 3 RNN + Attention (`models/03_rnn_attention/`)
+- **Data & Models (`rnn_data.hpp`, `rnn_model.hpp`):** Disjoint reproducible algorithmic task generators (`reverse`, `sort`, `add`) deduplicated on raw input across train/val/test, strict `.tsv`/`.txt` loader (`file`), `SequenceClassifier` (unidirectional `<pad>`-invariant valid-length gather), and `Seq2Seq` (exact single-step rematerialized BPTT, bidirectional `tanh(Linear)` `h` / linear `c` bridge, deterministic teacher forcing, and `NoGradGuard`-protected `decode_greedy`).
+- **Trainer & CLI (`rnn_trainer.hpp`, `rnn_cli.hpp`, `ai_rnn`):** `AdamW`, `CrossEntropyLoss` (`ignore_index = kPadTokenId` in `seq2seq`), `clip_grad_norm`, teacher-forced `val_loss` paired with autoregressive `decode_greedy` `exact_match`, strict flag/conflict validation, and lossless `vocab_bytes_hex` `AICP` v1 checkpoint metadata verification.
+
 ## Repository Structure
 
 ```text
@@ -57,7 +69,7 @@ ai-from-scratch/
 ├── CMakeLists.txt          # Root configuration (C++20, Eigen3, CTest, SIMD/OpenMP options)
 ├── Doxyfile                # Strict public-header Doxygen check (WARN_AS_ERROR = YES)
 ├── README.md
-├── docs/specs/             # Spec-First architectural contracts (19 implemented specs)
+├── docs/specs/             # Spec-First architectural contracts (23 implemented specs)
 ├── benchmarks/             # Optional ai_bench micro-benchmark executable (AI_BUILD_BENCHMARKS)
 │   ├── CMakeLists.txt
 │   └── main.cpp
@@ -70,13 +82,13 @@ ai-from-scratch/
 │   ├── common/             # Shared CLI and SplitMix32 seed helpers (ai_models_common)
 │   ├── 01_mlp/             # Stage 1 configurable MLP library and CLI (ai_mlp_lib, ai_mlp)
 │   ├── 02_cnn/             # Stage 2 configurable CNN library and CLI (ai_cnn_lib, ai_cnn)
-│   ├── 03_rnn_attention/
+│   ├── 03_rnn_attention/   # Stage 3 RNN + Attention library and CLI (ai_rnn_lib, ai_rnn)
 │   ├── 04_transformer/
 │   └── 05_mini_llm/
 ├── tests/                  # CTest unit, finite-difference gradient, and E2E suites
 │   ├── CMakeLists.txt
 │   ├── test_utils.hpp      # Shared minimal test assertion macros (AI_CHECK / AI_CHECK_MSG)
-│   └── test_*.cpp          # 26 test suites (22 core + 2 Stage 1 MLP + 2 Stage 2 CNN)
+│   └── test_*.cpp          # 34 test suites (28 core + 2 Stage 1 MLP + 2 Stage 2 CNN + 2 Stage 3 RNN)
 └── data/                   # Local datasets (gitignored except data/.gitkeep)
 ```
 
@@ -282,6 +294,73 @@ Measured locally in `Release` with `-DAI_ENABLE_NATIVE_ARCH=ON` (GNU 14.2.0 MinG
 | **Fashion-MNIST** (`10k / 2k`) | `convnet` | `3e-3` | `0.4909` | `82.95%` | `0.4993` | **`82.25%`** (`1645/2000`) | `4.77–6.63 s` |
 | **MNIST** (`10k / 2k`) | `mini_resnet` | `3e-3` | `0.0745` | `98.25%` | `0.1009` | **`96.75%`** (`1935/2000`) | `24.04–26.07 s` |
 
+## Stage 3 RNN + Attention User Guide (`ai_rnn`)
+
+### 1. Modes & Tasks
+- **`seq2seq`:** Encoder-decoder (`RNN`/`GRU`/`LSTM`, optional `--bidirectional`) with `BahdanauAttention`, `LuongAttention` (`LuongScore::General`), or `none`, configurable deterministic `--teacher-forcing`, `clip_grad_norm`, and autoregressive `decode_greedy` evaluation (excluding `<bos>` and `<eos>`).
+- **`classify`:** Sequence classifier (`Embedding -> encoder -> valid-length gather -> Linear`) trained on balanced binary algorithmic labels (palindrome for `reverse`, non-decreasing for `sort`, sum parity for `add`) or integer labels from `--task file --data-file <path>`.
+- **Disjoint splits & file support:** Synthetic generators (`reverse`, `sort`, `add`) deduplicate by raw input across `train`/`val`/`test` (512 / 128 / 128 defaults, lengths `2..6`). `--task file --data-file <path>` reads tab-separated `.tsv`/`.txt` pairs with deterministic 80/10/10 splits.
+
+### 2. Running Examples
+
+```bash
+# 1. Seq2Seq reverse (GRU + Bahdanau attention) saving best AICP checkpoint
+./build/models/03_rnn_attention/ai_rnn --task reverse --mode seq2seq --cell gru --attention bahdanau --epochs 25 --lr 0.008 --teacher-forcing 0.8 --save-checkpoint rnn_reverse.aicp
+
+# 2. Resume training from saved checkpoint (metadata + vocabulary hex validated before Epoch 1)
+./build/models/03_rnn_attention/ai_rnn --task reverse --mode seq2seq --cell gru --attention bahdanau --epochs 5 --resume rnn_reverse.aicp --save-checkpoint rnn_reverse.aicp
+
+# 3. Seq2Seq sort with bidirectional GRU + Bahdanau attention
+./build/models/03_rnn_attention/ai_rnn --task sort --mode seq2seq --cell gru --attention bahdanau --bidirectional --epochs 25 --lr 0.008 --teacher-forcing 0.8
+
+# 4. Sequence classification (is-sorted) with GRU
+./build/models/03_rnn_attention/ai_rnn --task sort --mode classify --cell gru --epochs 20 --lr 0.005
+
+# 5. Custom tab-separated dataset
+./build/models/03_rnn_attention/ai_rnn --task file --data-file pairs.tsv --mode seq2seq --cell lstm --attention luong --epochs 20
+
+# 6. Show complete CLI help
+./build/models/03_rnn_attention/ai_rnn --help
+```
+
+*(On Windows PowerShell/CMD, invoke `.\build\models\03_rnn_attention\ai_rnn.exe`.)*
+
+### 3. CLI Options Reference
+
+| Category | Flag | Default | Description |
+| :--- | :--- | :--- | :--- |
+| **Task & Data** | `--task <name>` | `reverse` | `reverse`, `sort`, `add`, or `file`. |
+| | `--data-file <path>` | — | Required `.tsv`/`.txt` input path when `--task file` (rejected otherwise). |
+| **Model** | `--mode <name>` | `seq2seq` | `seq2seq` or `classify`. |
+| | `--cell <name>` | `gru` | `rnn`, `gru`, or `lstm`. |
+| | `--attention <name>` | `bahdanau` (`none` for `classify`) | `bahdanau`, `luong`, or `none` (explicit attention rejected in `classify`). |
+| | `--bidirectional` | `false` | Enable bidirectional encoder (and state bridge in `seq2seq`). |
+| | `--hidden <H>` | `64` | Per-direction hidden state width (`> 0`). |
+| | `--embed-dim <D>` | `32` | Token embedding dimension (`> 0`). |
+| **Training & IO** | `--teacher-forcing <p>` | `0.5` | Deterministic teacher forcing ratio in `[0, 1]` (`seq2seq` only). |
+| | `--clip-norm <M>` | `5.0` | Global L2 gradient clipping threshold (`> 0`). |
+| | `--epochs <E>` | `20` | Epochs to run (`E` additional epochs when `--resume` is set). |
+| | `--batch-size <B>` | `32` | Mini-batch size (`> 0`). |
+| | `--lr <rate>` | `5e-3` | `AdamW` learning rate (`>= 0`). |
+| | `--save-checkpoint <path>` | — | Save best-loss `AICP` v1 checkpoint (including `vocab_bytes_hex`). |
+| | `--resume <path>` | — | Resume from checkpoint with strict metadata & vocabulary verification. |
+| | `--seed <S>` | `42` | Explicit deterministic RNG seed (`uint32`). |
+| | `-h`, `--help` | — | Print help message and exit. |
+
+### 4. Reference Stage 3 Benchmark Results
+Measured locally in `Release` with `-DAI_ENABLE_NATIVE_ARCH=ON` (GNU 14.2.0 MinGW, default `512 / 128 / 128` disjoint splits, lengths `2..6`, `hidden=64`, `embed-dim=32`, `batch-size=32`, `clip-norm=5.0`, `seed=42`; `seq2seq` reports teacher-forced loss and autoregressive `decode_greedy` exact-match accuracy):
+
+| Task | Mode | Cell / Attention | Dir | Epochs / `lr` / TF | Val Loss | Val Metric | Test Loss | Test Metric | Epoch Time |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `reverse` | `seq2seq` | `gru` / `bahdanau` | uni | `25` / `0.008` / `0.8` | `0.0010` | **`100.00%`** exact | `0.0010` | **`100.00%`** exact | `0.036 s` |
+| `reverse` | `seq2seq` | `lstm` / `luong` | uni | `25` / `0.008` / `0.8` | `0.0080` | **`99.22%`** exact | `0.0207` | **`98.44%`** exact | `0.035 s` |
+| `sort` | `seq2seq` | `gru` / `bahdanau` | bidir | `25` / `0.008` / `0.8` | `0.0431` | **`92.19%`** exact | `0.0600` | **`91.41%`** exact | `0.067 s` |
+| `add` | `seq2seq` | `lstm` / `luong` | uni | `30` / `0.008` / `0.8` | `2.4156` | `2.34%` exact | `2.4102` | `3.12%` exact | `0.033 s` |
+| `sort` | `classify` | `gru` / `none` | uni | `20` / `0.005` / — | `0.0609` | **`96.88%`** acc | `0.1614` | **`96.88%`** acc | `0.009–0.010 s` |
+| `reverse` (palindrome) | `classify` | `gru` / `none` | bidir | `20` / `0.005` / — | `0.6407` | **`78.91%`** acc | `1.0436` | **`71.88%`** acc | `0.016 s` |
+
+- **Observation:** Multi-digit addition (`add`, `1..3` digit operands = `10^6` possible pairs) clearly overfits with only `512` default training examples (`train_loss=0.1739` vs `val_loss=2.4156`), while `reverse`, `sort`, and `classify` generalize strongly on disjoint splits.
+
 ## Core Micro-Benchmark Baseline (`ai_bench`)
 
 Traceable baseline measured locally on **AMD Ryzen 5 7535HS** (6 cores / 12 logical threads), **MinGW-W64 GNU 14.2.0**, `Release` with `-DAI_ENABLE_NATIVE_ARCH=ON`, **3 independent runs per configuration** (`ai_bench` reports internal median latency per run via `std::chrono::steady_clock`).
@@ -327,10 +406,10 @@ cmake --build build/bench_native_omp --target ai_bench --parallel
 ## Testing & Quality Tooling
 
 ```bash
-# Run all 26 unit, gradient-check, MLP E2E, and CNN E2E tests
+# Run all 34 unit, gradient-check, and E2E tests (MLP, CNN, RNN)
 ctest --test-dir build --output-on-failure
 
-# Verify core-only build without model executables (22 core test suites)
+# Verify core-only build without model executables (28 core test suites)
 cmake -B build-core -DCMAKE_BUILD_TYPE=Release -DAI_BUILD_MODELS=OFF
 cmake --build build-core --parallel
 ctest --test-dir build-core --output-on-failure
