@@ -96,6 +96,23 @@ ai::io::Metadata build_expected_metadata(const ai::rnn::CLIConfig& config,
     return meta;
 }
 
+ai::rnn::TaskSplits load_task_splits(const ai::rnn::CLIConfig& config) {
+    if (config.task == ai::rnn::TaskType::File) {
+        if (!config.data_file.has_value()) {
+            throw std::logic_error("TaskType::File requires --data-file");
+        }
+        return ai::rnn::load_tsv_task_data(*config.data_file, config.mode, config.seed);
+    }
+    return ai::rnn::generate_task_data(config.task,
+                                       config.mode,
+                                       kDefaultTrainSamples,
+                                       kDefaultValSamples,
+                                       kDefaultTestSamples,
+                                       config.seed,
+                                       kDefaultMinLen,
+                                       kDefaultMaxLen);
+}
+
 void maybe_resume(const ai::rnn::CLIConfig& config,
                   ai::Module& model,
                   ai::Optimizer& optimizer,
@@ -171,17 +188,7 @@ int main(int argc, char* argv[]) {
             return 0;
         }
 
-        const ai::rnn::TaskSplits splits =
-            (config.task == ai::rnn::TaskType::File)
-                ? ai::rnn::load_tsv_task_data(*config.data_file, config.mode, config.seed)
-                : ai::rnn::generate_task_data(config.task,
-                                              config.mode,
-                                              kDefaultTrainSamples,
-                                              kDefaultValSamples,
-                                              kDefaultTestSamples,
-                                              config.seed,
-                                              kDefaultMinLen,
-                                              kDefaultMaxLen);
+        const ai::rnn::TaskSplits splits = load_task_splits(config);
 
         const ai::io::Metadata expected_meta = build_expected_metadata(config, splits);
         const auto vocab_size = static_cast<Eigen::Index>(splits.tokenizer.vocab_size());

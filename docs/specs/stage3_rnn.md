@@ -65,7 +65,7 @@ Acyclic header dependency order: `rnn_data.hpp` and `rnn_model.hpp` have no mutu
   - Non-copyable, non-movable (via `Module`) using Pimpl to hide the internal recurrent layer variant (`RNN`, `GRU`, `LSTM`, or `Bidirectional<...>`).
   - Child seeds derived deterministically via `ai::models::derive_seed(config.seed, index)`.
   - `forward_tokens(const ai::IntTensor& token_ids, const std::vector<std::size_t>& lengths)` returns logits `Tensor` `(B, num_classes)`. Runs encoder with `return_sequences = true` and gathers each sequence's last valid forward step `lengths[b] - 1` (and backward step `0` concatenated when bidirectional). For unidirectional encoders, trailing `<pad>` tokens never affect representations or gradients. For bidirectional encoders, because `ai::Bidirectional` runs its backward branch over trailing `<pad>` timesteps with non-zero biases (without modifying `ai_core`), `h_bwd[0]` is not strictly `<pad>`-invariant.
-  - `backward_tokens(const ai::Tensor& grad_logits)` validates cache and shape atomically, scatters `grad_logits` into the exact gathered timesteps (leaving ungathered timesteps strictly `0.0f`), invokes encoder `backward_seq`, and calls `embedding.backward`.
+  - `backward_tokens(const ai::Tensor& grad_logits)` validates cache, active `ai::is_grad_enabled()`, and shape atomically, scatters `grad_logits` into the exact gathered timesteps (leaving ungathered timesteps strictly `0.0f`), invokes encoder `backward_seq`, and calls `embedding.backward`.
   - `Module::forward(const Tensor&)` and `Module::backward(const Tensor&)` throw `std::logic_error` directing callers to `forward_tokens` / `backward_tokens` (while `parameters()`, `named_parameters()`, `buffers()`, `named_buffers()`, `zero_grad()`, and `set_training()` integrate directly with `Optimizer` and `ai::io`).
   - Canonical parameter prefixes: `"embedding."`, `"encoder."`, `"head."`.
 - **`class Seq2Seq final : public ai::Module`:**
@@ -158,7 +158,7 @@ Acyclic header dependency order: `rnn_data.hpp` and `rnn_model.hpp` have no mutu
 
 ## 5. Error Handling & Edge Cases
 - Invalid dimensions (`<= 0`), invalid enum values, empty datasets, empty batches, mismatched tensor shapes, out-of-range token IDs, invalid `teacher_forcing` (`NaN`, `< 0`, `> 1`), invalid `clip_norm` (`<= 0` or non-finite), or `rng == nullptr` when `0 < teacher_forcing < 1` throw `std::invalid_argument`.
-- Calling `backward_tokens`/`backward_seq2seq` before a grad-enabled forward pass, calling `backward_seq2seq` while `!ai::is_grad_enabled()`, or calling `Module::forward`/`Module::backward` directly throws `std::logic_error`.
+- Calling `backward_tokens`/`backward_seq2seq` before a grad-enabled forward pass, calling `backward_tokens`/`backward_seq2seq` while `!ai::is_grad_enabled()`, or calling `Module::forward`/`Module::backward` directly throws `std::logic_error`.
 - `load_tsv_task_data` throws `std::runtime_error` on missing/unreadable files and `std::invalid_argument` on malformed rows, empty fields, invalid labels, or insufficient lines (`< 3`).
 - `parse_args` throws `std::invalid_argument` on all conflict rules, invalid syntax/bounds, and unknown/positional arguments.
 - `main.cpp` throws before Epoch 1 on missing/corrupt resume checkpoints or any metadata/vocabulary mismatch.

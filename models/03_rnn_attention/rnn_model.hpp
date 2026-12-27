@@ -122,8 +122,12 @@ public:
 
     /**
      * @brief Accumulates parameter gradients from upstream class-logit gradients.
+     *
+     * Requires a prior grad-enabled forward_tokens() and active gradient tracking
+     * (`ai::is_grad_enabled() == true`, i.e. no active NoGradGuard).
+     *
      * @param grad_logits Upstream gradient Tensor of shape (B, num_classes).
-     * @throws std::logic_error If called before a grad-enabled forward_tokens().
+     * @throws std::logic_error If called before grad-enabled forward_tokens() or under NoGradGuard.
      * @throws std::invalid_argument If grad_logits shape differs from (B, num_classes).
      */
     void backward_tokens(const ai::Tensor& grad_logits);

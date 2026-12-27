@@ -726,6 +726,11 @@ void SequenceClassifier::backward_tokens(const ai::Tensor& grad_logits) {
         throw std::logic_error(
             "SequenceClassifier::backward_tokens called before a grad-enabled forward_tokens()");
     }
+    if (!ai::is_grad_enabled()) {
+        throw std::logic_error(
+            "SequenceClassifier::backward_tokens requires active gradient tracking "
+            "(NoGradGuard disallowed)");
+    }
     const auto num_classes = static_cast<std::size_t>(impl_->config.num_classes);
     if (grad_logits.empty() || grad_logits.rank() != 2 ||
         grad_logits.dim(0) != impl_->cached_batch || grad_logits.dim(1) != num_classes) {
@@ -990,6 +995,10 @@ Seq2SeqOutput Seq2Seq::forward_seq2seq(const ai::IntTensor& src_ids,
 
         ai::Tensor step_logits;
         if (impl_->has_attention) {
+            if (!all_attn_weights.has_value()) {
+                throw std::logic_error(
+                    "Seq2Seq::forward_seq2seq: missing attention weights buffer");
+            }
             const ai::AttentionOutput attn_out =
                 run_attention_forward(impl_->attention, state.h, enc_outputs, mask_opt);
             write_step_slice(*all_attn_weights, attn_out.weights, batch, tgt_len, src_len, t);
@@ -1097,6 +1106,10 @@ void Seq2Seq::backward_seq2seq(const ai::Tensor& grad_logits) {
                             cache.last_valid,
                             cache.all_padded);
         if (impl_->enc_to_dec_c) {
+            if (!d_c_next.has_value()) {
+                throw std::logic_error(
+                    "Seq2Seq::backward_seq2seq: missing LSTM decoder cell gradient");
+            }
             d_enc_c_n = impl_->enc_to_dec_c->backward(*d_c_next).contiguous();
         }
     } else {
