@@ -10,11 +10,26 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
 
 namespace ai::detail {
+
+inline Eigen::Index checked_mul_index(Eigen::Index a, Eigen::Index b, const char* context) {
+    if (a < 0 || b < 0) {
+        throw std::invalid_argument(std::string(context) + ": negative dimension");
+    }
+    if (a == 0 || b == 0) {
+        return 0;
+    }
+    constexpr Eigen::Index kMaxIndex = std::numeric_limits<Eigen::Index>::max();
+    if (a > kMaxIndex / b) {
+        throw std::invalid_argument(std::string(context) + ": dimension product overflows");
+    }
+    return a * b;
+}
 
 inline std::array<std::uint32_t, 2> derive_two_seeds(std::uint32_t seed) {
     std::mt19937 rng(seed);
@@ -47,7 +62,8 @@ inline void init_recurrent_weights(Parameter& weight_ih,
     const float ih_std =
         static_cast<float>(std::sqrt(2.0 / static_cast<double>(input_size + hidden_size)));
     const float hh_std = static_cast<float>(std::sqrt(1.0 / static_cast<double>(hidden_size)));
-    const Eigen::Index gate_rows = gate_multiplier * hidden_size;
+    const Eigen::Index gate_rows = checked_mul_index(
+        gate_multiplier, hidden_size, "init_recurrent_weights gate_multiplier * hidden_size");
     fill_normal_matrix(weight_ih.data, gate_rows, input_size, ih_std, rng);
     fill_normal_matrix(weight_hh.data, gate_rows, hidden_size, hh_std, rng);
 }
@@ -80,7 +96,8 @@ inline void validate_recurrent_params(const Parameter& weight_ih,
                                       Eigen::Index gate_multiplier,
                                       bool use_bias,
                                       const char* caller) {
-    const std::size_t gh = static_cast<std::size_t>(gate_multiplier * hidden_size);
+    const std::size_t gh =
+        static_cast<std::size_t>(checked_mul_index(gate_multiplier, hidden_size, caller));
     const std::size_t in_dim = static_cast<std::size_t>(input_size);
     const std::size_t h_dim = static_cast<std::size_t>(hidden_size);
     validate_param_shape(weight_ih, TensorShape({gh, in_dim}), caller, "weight_ih");

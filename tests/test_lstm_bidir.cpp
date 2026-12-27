@@ -7,9 +7,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -178,14 +180,69 @@ void test_lstm_and_cell_finite_diff() {
     }
 }
 
+template <typename Fn>
+void expect_overflow_invalid_argument(Fn&& fn, const char* label) {
+    try {
+        fn();
+    } catch (const std::invalid_argument& e) {
+        const std::string msg(e.what());
+        AI_CHECK_MSG(msg.find("overflow") != std::string::npos, label);
+        return;
+    } catch (...) {
+        ai::test::fail(__FILE__, __LINE__, label, "expected std::invalid_argument");
+    }
+    ai::test::fail(__FILE__, __LINE__, label, "expected std::invalid_argument, nothing thrown");
+}
+
+void test_lstm_hidden_size_overflow() {
+    constexpr Eigen::Index kMaxHalf = std::numeric_limits<Eigen::Index>::max() / 2;
+    constexpr Eigen::Index kMaxHalfPlusOne = kMaxHalf + 1;
+    constexpr Eigen::Index kMaxQuarterPlusOne = std::numeric_limits<Eigen::Index>::max() / 4 + 1;
+
+    expect_overflow_invalid_argument(
+        [] { static_cast<void>(ai::LSTMCell(1, kMaxHalf, 1U)); },
+        "LSTMCell max/2 hidden_size must throw overflow invalid_argument");
+    expect_overflow_invalid_argument(
+        [] { static_cast<void>(ai::LSTMCell(1, kMaxHalfPlusOne, 1U)); },
+        "LSTMCell max/2+1 hidden_size must throw overflow invalid_argument");
+    expect_overflow_invalid_argument(
+        [] { static_cast<void>(ai::LSTMCell(1, kMaxQuarterPlusOne, 1U)); },
+        "LSTMCell max/4+1 hidden_size must throw overflow invalid_argument");
+    expect_overflow_invalid_argument([] { static_cast<void>(ai::LSTM(1, kMaxHalf, 1U)); },
+                                     "LSTM max/2 hidden_size must throw overflow invalid_argument");
+    expect_overflow_invalid_argument(
+        [] { static_cast<void>(ai::LSTM(1, kMaxHalfPlusOne, 1U)); },
+        "LSTM max/2+1 hidden_size must throw overflow invalid_argument");
+    expect_overflow_invalid_argument(
+        [] { static_cast<void>(ai::LSTM(1, kMaxQuarterPlusOne, 1U)); },
+        "LSTM max/4+1 hidden_size must throw overflow invalid_argument");
+}
+
 void test_bidirectional_alignment_seeds_and_grads() {
     const Eigen::Index B = 2;
     const Eigen::Index T = 4;
     const Eigen::Index D = 3;
     const Eigen::Index H = 3;
 
-    // Distinct seeds between fwd and bwd
+    // Distinct deterministic seeds between fwd and bwd matching derive_two_seeds(123U)
+    std::mt19937 seed_rng(123U);
+    const std::uint32_t expected_fwd_seed = static_cast<std::uint32_t>(seed_rng());
+    std::uint32_t expected_bwd_seed = static_cast<std::uint32_t>(seed_rng());
+    if (expected_bwd_seed == expected_fwd_seed) {
+        expected_bwd_seed ^= 0x9E3779B9U;
+    }
+    const ai::LSTM expected_fwd(D, H, expected_fwd_seed, true, true);
+    const ai::LSTM expected_bwd(D, H, expected_bwd_seed, true, true);
+
     ai::Bidirectional<ai::LSTM> bi_lstm(D, H, 123U, true, true);
+    AI_CHECK(ai::test::tensors_approx_equal(
+        bi_lstm.forward_layer().weight_ih().data, expected_fwd.weight_ih().data, 0.0f, 0.0f));
+    AI_CHECK(ai::test::tensors_approx_equal(
+        bi_lstm.forward_layer().weight_hh().data, expected_fwd.weight_hh().data, 0.0f, 0.0f));
+    AI_CHECK(ai::test::tensors_approx_equal(
+        bi_lstm.backward_layer().weight_ih().data, expected_bwd.weight_ih().data, 0.0f, 0.0f));
+    AI_CHECK(ai::test::tensors_approx_equal(
+        bi_lstm.backward_layer().weight_hh().data, expected_bwd.weight_hh().data, 0.0f, 0.0f));
     AI_CHECK(!ai::test::tensors_approx_equal(bi_lstm.forward_layer().weight_ih().data,
                                              bi_lstm.backward_layer().weight_ih().data,
                                              1e-6f,
@@ -348,6 +405,7 @@ void test_bidirectional_alignment_seeds_and_grads() {
 }  // namespace
 
 int main() {
+    test_lstm_hidden_size_overflow();
     test_lstm_forget_bias_and_cell_equivalence();
     test_lstm_and_cell_finite_diff();
     test_bidirectional_alignment_seeds_and_grads();

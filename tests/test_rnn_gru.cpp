@@ -7,9 +7,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -175,6 +177,43 @@ void check_seq_grad(std::uint32_t seed, bool return_sequences, bool use_bias, co
     }
 }
 
+template <typename Fn>
+void expect_overflow_invalid_argument(Fn&& fn, const char* label) {
+    try {
+        fn();
+    } catch (const std::invalid_argument& e) {
+        const std::string msg(e.what());
+        AI_CHECK_MSG(msg.find("overflow") != std::string::npos, label);
+        return;
+    } catch (...) {
+        ai::test::fail(__FILE__, __LINE__, label, "expected std::invalid_argument");
+    }
+    ai::test::fail(__FILE__, __LINE__, label, "expected std::invalid_argument, nothing thrown");
+}
+
+void test_hidden_size_overflow() {
+    constexpr Eigen::Index kMaxHalf = std::numeric_limits<Eigen::Index>::max() / 2;
+    constexpr Eigen::Index kMaxThirdPlusOne = std::numeric_limits<Eigen::Index>::max() / 3 + 1;
+
+    expect_overflow_invalid_argument(
+        [] { static_cast<void>(ai::RNNCell(3, kMaxHalf, 1U)); },
+        "RNNCell extreme hidden_size must throw overflow invalid_argument");
+    expect_overflow_invalid_argument(
+        [] { static_cast<void>(ai::RNN(3, kMaxHalf, 1U)); },
+        "RNN extreme hidden_size must throw overflow invalid_argument");
+    expect_overflow_invalid_argument(
+        [] { static_cast<void>(ai::GRUCell(1, kMaxHalf, 1U)); },
+        "GRUCell max/2 hidden_size must throw overflow invalid_argument");
+    expect_overflow_invalid_argument(
+        [] { static_cast<void>(ai::GRUCell(1, kMaxThirdPlusOne, 1U)); },
+        "GRUCell max/3+1 hidden_size must throw overflow invalid_argument");
+    expect_overflow_invalid_argument([] { static_cast<void>(ai::GRU(1, kMaxHalf, 1U)); },
+                                     "GRU max/2 hidden_size must throw overflow invalid_argument");
+    expect_overflow_invalid_argument(
+        [] { static_cast<void>(ai::GRU(1, kMaxThirdPlusOne, 1U)); },
+        "GRU max/3+1 hidden_size must throw overflow invalid_argument");
+}
+
 void test_edge_cases_errors_and_serialization() {
     ai::test::expect_throws<std::invalid_argument>([] { ai::RNN bad(0, 4, 1U); },
                                                    "RNN input_size <= 0 must throw");
@@ -247,6 +286,7 @@ int main() {
     check_seq_grad<ai::GRU>(33U, true, true, "GRU seq grad (ret_seq, bias)");
     check_seq_grad<ai::GRU>(34U, false, false, "GRU seq grad (last, no bias)");
 
+    test_hidden_size_overflow();
     test_edge_cases_errors_and_serialization();
     return 0;
 }

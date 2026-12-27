@@ -30,7 +30,7 @@ Namespace: `ai`
 
 ### 2.2 Single-Step Cells (`RNNCell`, `GRUCell`, `LSTMCell`)
 Standalone, non-copyable, non-movable classes (do not inherit from `ai::Module` because they take explicit recurrent state tensors).
-- **Constructors:** `(Eigen::Index input_size, Eigen::Index hidden_size, std::uint32_t seed, bool use_bias = true)`. Validate `input_size > 0` and `hidden_size > 0`.
+- **Constructors:** `(Eigen::Index input_size, Eigen::Index hidden_size, std::uint32_t seed, bool use_bias = true)`. Validate `input_size > 0`, `hidden_size > 0`, and that `gate_multiplier * hidden_size` does not overflow `Eigen::Index` before constructing `TensorShape` or `Parameter`.
 - **Forward / Backward:**
   - `RNNCell` and `GRUCell`:
     - `forward(const Tensor& input, const std::optional<Tensor>& h_prev = std::nullopt) -> Tensor`: returns `h_next` `(B, H)`. Missing `h_prev` defaults to zeros `(B, H)`.
@@ -42,7 +42,7 @@ Standalone, non-copyable, non-movable classes (do not inherit from `ai::Module` 
 
 ### 2.3 Sequence Modules (`RNN`, `GRU`, `LSTM`)
 All three inherit from `ai::Module` (non-copyable, non-movable) and expose type aliases `OutputType`, `StateType`, and `BackwardType` (`RNNOutput`/`Tensor`/`RNNBackward` for `RNN` and `GRU`; `LSTMOutput`/`LSTMState`/`LSTMBackward` for `LSTM`).
-- **Constructors:** `(Eigen::Index input_size, Eigen::Index hidden_size, std::uint32_t seed, bool return_sequences = true, bool use_bias = true)`.
+- **Constructors:** `(Eigen::Index input_size, Eigen::Index hidden_size, std::uint32_t seed, bool return_sequences = true, bool use_bias = true)`. Validate `input_size > 0`, `hidden_size > 0`, and that `gate_multiplier * hidden_size` does not overflow `Eigen::Index` before constructing `TensorShape` or `Parameter`.
 - **Sequence API (explicit state chaining & BPTT gradients):**
   - `RNN` and `GRU`:
     - `forward_seq(const Tensor& input, const std::optional<Tensor>& h0 = std::nullopt) -> RNNOutput`
@@ -64,7 +64,7 @@ All three inherit from `ai::Module` (non-copyable, non-movable) and expose type 
 
 ### 2.4 `Bidirectional<LayerT>`
 Class template restricted via C++20 `requires` strictly to `LayerT` in `{RNN, GRU, LSTM}`, inheriting from `ai::Module`, explicitly instantiated in `core/src/lstm.cpp` with `extern template` declarations in `core/include/ai/rnn.hpp` so no implementation leaks into public headers.
-- **Constructor:** `Bidirectional(Eigen::Index input_size, Eigen::Index hidden_size, std::uint32_t seed, bool return_sequences = true, bool use_bias = true)`. Derives two distinct deterministic child seeds from `std::mt19937(seed)` to construct owned forward (`fwd_`) and backward (`bwd_`) `LayerT` instances (preventing symmetric initialization).
+- **Constructor:** `Bidirectional(Eigen::Index input_size, Eigen::Index hidden_size, std::uint32_t seed, bool return_sequences = true, bool use_bias = true)`. Calls the seed-pair derivation helper once from `std::mt19937(seed)` and forwards the two distinct deterministic child seeds as a pair to a private delegating constructor to build owned forward (`fwd_`) and backward (`bwd_`) `LayerT` instances (preventing symmetric initialization).
 - **Sequence API:**
   - `forward_seq(const Tensor& input, const std::optional<typename LayerT::StateType>& initial_state = std::nullopt) -> typename LayerT::OutputType`: runs `fwd_` on `input` and `bwd_` on the time-reversed input. When `initial_state` is supplied, splits along the last dimension `[0:H]` for `fwd_` and `[H:2*H]` for `bwd_`. Reverses `bwd_` time outputs back to original time order and concatenates `[fwd, bwd]` along the last dimension (`2 * H`). When `return_sequences` is `false`, `output` concatenates `[h_fwd[T - 1], h_bwd[0]]` matching `h_n`. Final state `h_n` (and `c_n` for `Bidirectional<LSTM>`) is concatenated `[fwd_final, bwd_final]` (`(B, 2 * H)`).
   - `backward_seq(const Tensor& grad_output, const std::optional<typename LayerT::StateType>& grad_final_state = std::nullopt) -> typename LayerT::BackwardType`: splits upstream gradients along the last dimension, reverses backward sequence gradients back into `bwd_` time order, invokes `backward_seq` on both children, sums `dX_fwd + reverse_time(dX_bwd_rev)`, and concatenates initial-state gradients `[d_s0_fwd, d_s0_bwd]`.
@@ -86,6 +86,7 @@ Let `G` be the gate multiplier: `G = 1` for `RNN`, `G = 3` for `GRU`, `G = 4` fo
   - When `return_sequences == true`, `h_all` is transposed once to batch-first `(B, T, H)`; when `false`, the final slice `h_all[T - 1]` is copied directly to `(B, H)` without transposing.
   - During `backward_seq`, pre-activation gradient buffers `(T, B, G * H)` allow `dW_ih`, `dW_hh`, `db_ih`, `db_hh`, and `dX_tm` to be evaluated via single `(T * B, ...)` GEMMs after the reverse time loop `t = T - 1 .. 0`, transposing `dX_tm` back to `(B, T, D_in)` once.
   - Under `NoGradGuard`, sequence forward executes with local scratch buffers and leaves member caches untouched so a subsequent `backward_seq` throws `std::logic_error`.
+  - In `LSTMCell::forward`, owned `h_prev` and `c_prev` state buffers are mutable locals accessed through read-only matrix views during the forward computation and moved (O(1)) into cell caches when gradients are enabled, avoiding deep copies.
 
 ## 4. Mathematical Formulation & Numerical Invariants
 All operations are vectorized over mini-batches `B` with zero per-sample loops. Logistic sigmoid uses the branch-stabilized form (`x >= 0`: `1 / (1 + exp(-x))`; `x < 0`: `exp(x) / (1 + exp(x))`).
@@ -123,7 +124,7 @@ All operations are vectorized over mini-batches `B` with zero per-sample loops. 
 - **Numerical stability:** Single-pass branch-stabilized sigmoid avoids overflow/`NaN` on large magnitudes; repeated `backward` / `backward_seq` calls additively accumulate parameter gradients. Return buffers for `output` and `h_n` when `return_sequences == false` are independent clones so mutating one cannot alias the other.
 
 ## 5. Error Handling & Edge Cases
-- **Constructors:** throw `std::invalid_argument` if `input_size <= 0` or `hidden_size <= 0`.
+- **Constructors:** throw `std::invalid_argument` if `input_size <= 0`, `hidden_size <= 0`, or `gate_multiplier * hidden_size` overflows `Eigen::Index` (checked via signed-safe multiplication before constructing any `TensorShape` or `Parameter`). Internal recurrent weight initialization and parameter validation reuse the same checked multiplication helper (handling zero operands safely and rejecting negative operands).
 - **Cell `forward`:** throws `std::invalid_argument` if `input` is empty, `rank != 2`, `dim(1) != input_size`, or supplied `h_prev` / `c_prev` is empty, `rank != 2`, or shape differs from `(B, H)`.
 - **Sequence `forward_seq`:** throws `std::invalid_argument` if `input` is empty, `rank != 3`, `dim(2) != input_size`, or supplied `h0` / `c0` differs from `(B, H)` (`(B, 2 * H)` for `Bidirectional`). Supports `B == 1` and `T == 1`.
 - **`backward` / `backward_seq`:**
@@ -134,6 +135,6 @@ All operations are vectorized over mini-batches `B` with zero per-sample loops. 
 
 ## 6. Verification Plan (Spec-TDD)
 - **Unit tests:**
-  - `tests/test_rnn_gru.cpp`: `RNNCell`, `RNN`, `GRUCell`, `GRU` construction, getters, RNG determinism, `use_bias = false`, `return_sequences` true/false (verifying `output` and `h_n` independence), `B = 1` / `T = 1`, sequence vs repeated cell step equivalence, non-contiguous inputs, `NoGradGuard`, repeated backward accumulation, `zero_grad()`, checkpoint round-trip, atomic corrupted-parameter failure, and central finite-difference checks (for `T >= 4`, `B >= 2`) over `X`, `h_0`, `weight_ih`, `weight_hh`, `bias_ih`, `bias_hh` (plus optional `grad_h_n`!).
-  - `tests/test_lstm_bidir.cpp`: `LSTMCell`, `LSTM` (including forget-gate bias `1.0f` check), cell vs sequence equivalence, `Bidirectional<RNN>`, `Bidirectional<GRU>`, `Bidirectional<LSTM>` output/state alignment, time-reversal correctness, `NoGradGuard`, checkpoint round-trip, error paths, and central finite-difference checks (for `T >= 4`, `B >= 2`) over `X`, `h_0`, `c_0`, and all parameters (with both `return_sequences = true` and `false`, and non-zero `grad_h_n`/`grad_c_n`).
+  - `tests/test_rnn_gru.cpp`: `RNNCell`, `RNN`, `GRUCell`, `GRU` construction, getters, RNG determinism, `use_bias = false`, `return_sequences` true/false (verifying `output` and `h_n` independence), `B = 1` / `T = 1`, sequence vs repeated cell step equivalence, non-contiguous inputs, `NoGradGuard`, repeated backward accumulation, `zero_grad()`, checkpoint round-trip, atomic corrupted-parameter failure, extreme `hidden_size` overflow checks, and central finite-difference checks (for `T >= 4`, `B >= 2`) over `X`, `h_0`, `weight_ih`, `weight_hh`, `bias_ih`, `bias_hh` (plus optional `grad_h_n`!).
+  - `tests/test_lstm_bidir.cpp`: `LSTMCell`, `LSTM` (including forget-gate bias `1.0f` check), cell vs sequence equivalence, `Bidirectional<RNN>`, `Bidirectional<GRU>`, `Bidirectional<LSTM>` output/state alignment, single-derivation seed determinism, time-reversal correctness, `NoGradGuard`, checkpoint round-trip, error paths, extreme `hidden_size` overflow checks, and central finite-difference checks (for `T >= 4`, `B >= 2`) over `X`, `h_0`, `c_0`, and all parameters (with both `return_sequences = true` and `false`, and non-zero `grad_h_n`/`grad_c_n`).
 - **Quality gate:** Debug strict `-Werror`, Release `-DAI_ENABLE_NATIVE_ARCH=ON`, core-only `-DAI_BUILD_MODELS=OFF`, ASan + UBSan over BPTT loops (where toolchain supports sanitizers), `doxygen Doxyfile` (0 warnings), `clang-format` on changed lines, and 100% `ctest --output-on-failure`.

@@ -108,6 +108,24 @@ void validate_bidir_child_params(const LayerT& layer, const char* caller) {
                                       caller);
 }
 
+TensorShape lstm_weight_ih_shape(Eigen::Index hidden_size,
+                                 Eigen::Index input_size,
+                                 const char* context) {
+    const Eigen::Index gate_rows = detail::checked_mul_index(kLstmGates, hidden_size, context);
+    return TensorShape({static_cast<std::size_t>(gate_rows), static_cast<std::size_t>(input_size)});
+}
+
+TensorShape lstm_weight_hh_shape(Eigen::Index hidden_size, const char* context) {
+    const Eigen::Index gate_rows = detail::checked_mul_index(kLstmGates, hidden_size, context);
+    return TensorShape(
+        {static_cast<std::size_t>(gate_rows), static_cast<std::size_t>(hidden_size)});
+}
+
+TensorShape lstm_bias_shape(Eigen::Index hidden_size, const char* context) {
+    const Eigen::Index gate_rows = detail::checked_mul_index(kLstmGates, hidden_size, context);
+    return TensorShape({static_cast<std::size_t>(gate_rows)});
+}
+
 }  // namespace
 
 // ============================================================================
@@ -121,16 +139,12 @@ LSTMCell::LSTMCell(Eigen::Index input_size,
     : input_size_(detail::require_positive_dim(input_size, "LSTMCell input_size must be > 0")),
       hidden_size_(detail::require_positive_dim(hidden_size, "LSTMCell hidden_size must be > 0")),
       use_bias_(use_bias),
-      weight_ih_(TensorShape({static_cast<std::size_t>(kLstmGates * hidden_size_),
-                              static_cast<std::size_t>(input_size_)})),
-      weight_hh_(TensorShape({static_cast<std::size_t>(kLstmGates * hidden_size_),
-                              static_cast<std::size_t>(hidden_size_)})),
-      bias_ih_(use_bias_
-                   ? Parameter(TensorShape({static_cast<std::size_t>(kLstmGates * hidden_size_)}))
-                   : Parameter{}),
-      bias_hh_(use_bias_
-                   ? Parameter(TensorShape({static_cast<std::size_t>(kLstmGates * hidden_size_)}))
-                   : Parameter{}) {
+      weight_ih_(lstm_weight_ih_shape(hidden_size_, input_size_, "LSTMCell 4 * hidden_size")),
+      weight_hh_(lstm_weight_hh_shape(hidden_size_, "LSTMCell 4 * hidden_size")),
+      bias_ih_(use_bias_ ? Parameter(lstm_bias_shape(hidden_size_, "LSTMCell 4 * hidden_size"))
+                         : Parameter{}),
+      bias_hh_(use_bias_ ? Parameter(lstm_bias_shape(hidden_size_, "LSTMCell 4 * hidden_size"))
+                         : Parameter{}) {
     detail::init_recurrent_weights(
         weight_ih_, weight_hh_, input_size_, hidden_size_, kLstmGates, seed);
     if (use_bias_) {
@@ -163,9 +177,9 @@ LSTMState LSTMCell::forward(const Tensor& input, const std::optional<LSTMState>&
     const Eigen::Index D_idx = input_size_;
 
     const Tensor x_c = input.contiguous();
-    const Tensor h_prev_buf =
+    Tensor h_prev_buf =
         prev_state.has_value() ? prev_state->h.clone() : Tensor(TensorShape({B, H}));
-    const Tensor c_prev_buf =
+    Tensor c_prev_buf =
         prev_state.has_value() ? prev_state->c.clone() : Tensor(TensorShape({B, H}));
 
     Tensor x_proj = Tensor::uninitialized(TensorShape({B, G}));
@@ -183,8 +197,8 @@ LSTMState LSTMCell::forward(const Tensor& input, const std::optional<LSTMState>&
     Tensor c_next = Tensor::uninitialized(TensorShape({B, H}));
     auto h_next_mat = h_next.as_row_major_matrix(B_idx, H_idx);
     auto c_next_mat = c_next.as_row_major_matrix(B_idx, H_idx);
-    const auto h_prev_mat = h_prev_buf.as_row_major_matrix(B_idx, H_idx);
-    const auto c_prev_mat = c_prev_buf.as_row_major_matrix(B_idx, H_idx);
+    const Tensor::ConstMatrixMap h_prev_mat(h_prev_buf.data(), B_idx, H_idx);
+    const Tensor::ConstMatrixMap c_prev_mat(c_prev_buf.data(), B_idx, H_idx);
     const Tensor::ConstMatrixMap x_proj_const(x_proj.data(), B_idx, G_idx);
 
     if (is_grad_enabled()) {
@@ -371,16 +385,12 @@ LSTM::LSTM(Eigen::Index input_size,
       hidden_size_(detail::require_positive_dim(hidden_size, "LSTM hidden_size must be > 0")),
       return_sequences_(return_sequences),
       use_bias_(use_bias),
-      weight_ih_(TensorShape({static_cast<std::size_t>(kLstmGates * hidden_size_),
-                              static_cast<std::size_t>(input_size_)})),
-      weight_hh_(TensorShape({static_cast<std::size_t>(kLstmGates * hidden_size_),
-                              static_cast<std::size_t>(hidden_size_)})),
-      bias_ih_(use_bias_
-                   ? Parameter(TensorShape({static_cast<std::size_t>(kLstmGates * hidden_size_)}))
-                   : Parameter{}),
-      bias_hh_(use_bias_
-                   ? Parameter(TensorShape({static_cast<std::size_t>(kLstmGates * hidden_size_)}))
-                   : Parameter{}) {
+      weight_ih_(lstm_weight_ih_shape(hidden_size_, input_size_, "LSTM 4 * hidden_size")),
+      weight_hh_(lstm_weight_hh_shape(hidden_size_, "LSTM 4 * hidden_size")),
+      bias_ih_(use_bias_ ? Parameter(lstm_bias_shape(hidden_size_, "LSTM 4 * hidden_size"))
+                         : Parameter{}),
+      bias_hh_(use_bias_ ? Parameter(lstm_bias_shape(hidden_size_, "LSTM 4 * hidden_size"))
+                         : Parameter{}) {
     detail::init_recurrent_weights(
         weight_ih_, weight_hh_, input_size_, hidden_size_, kLstmGates, seed);
     if (use_bias_) {
@@ -716,23 +726,18 @@ Bidirectional<LayerT>::Bidirectional(Eigen::Index input_size,
                                      std::uint32_t seed,
                                      bool return_sequences,
                                      bool use_bias)
-    : Bidirectional(input_size,
-                    hidden_size,
-                    detail::derive_two_seeds(seed)[0],
-                    detail::derive_two_seeds(seed)[1],
-                    return_sequences,
-                    use_bias) {}
+    : Bidirectional(
+          input_size, hidden_size, detail::derive_two_seeds(seed), return_sequences, use_bias) {}
 
 template <typename LayerT>
     requires(std::same_as<LayerT, RNN> || std::same_as<LayerT, GRU> || std::same_as<LayerT, LSTM>)
 Bidirectional<LayerT>::Bidirectional(Eigen::Index input_size,
                                      Eigen::Index hidden_size,
-                                     std::uint32_t fwd_seed,
-                                     std::uint32_t bwd_seed,
+                                     const std::array<std::uint32_t, 2>& seeds,
                                      bool return_sequences,
                                      bool use_bias)
-    : fwd_(input_size, hidden_size, fwd_seed, return_sequences, use_bias),
-      bwd_(input_size, hidden_size, bwd_seed, return_sequences, use_bias) {}
+    : fwd_(input_size, hidden_size, seeds[0], return_sequences, use_bias),
+      bwd_(input_size, hidden_size, seeds[1], return_sequences, use_bias) {}
 
 template <typename LayerT>
     requires(std::same_as<LayerT, RNN> || std::same_as<LayerT, GRU> || std::same_as<LayerT, LSTM>)

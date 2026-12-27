@@ -23,17 +23,22 @@ using ConstRowVecMap = Eigen::Map<const Eigen::RowVectorXf>;
 TensorShape weight_ih_shape(Eigen::Index gate_multiplier,
                             Eigen::Index hidden_size,
                             Eigen::Index input_size) {
-    return TensorShape({static_cast<std::size_t>(gate_multiplier * hidden_size),
-                        static_cast<std::size_t>(input_size)});
+    const Eigen::Index gate_rows =
+        detail::checked_mul_index(gate_multiplier, hidden_size, "recurrent weight_ih rows");
+    return TensorShape({static_cast<std::size_t>(gate_rows), static_cast<std::size_t>(input_size)});
 }
 
 TensorShape weight_hh_shape(Eigen::Index gate_multiplier, Eigen::Index hidden_size) {
-    return TensorShape({static_cast<std::size_t>(gate_multiplier * hidden_size),
-                        static_cast<std::size_t>(hidden_size)});
+    const Eigen::Index gate_rows =
+        detail::checked_mul_index(gate_multiplier, hidden_size, "recurrent weight_hh rows");
+    return TensorShape(
+        {static_cast<std::size_t>(gate_rows), static_cast<std::size_t>(hidden_size)});
 }
 
 TensorShape bias_shape(Eigen::Index gate_multiplier, Eigen::Index hidden_size) {
-    return TensorShape({static_cast<std::size_t>(gate_multiplier * hidden_size)});
+    const Eigen::Index gate_rows =
+        detail::checked_mul_index(gate_multiplier, hidden_size, "recurrent bias rows");
+    return TensorShape({static_cast<std::size_t>(gate_rows)});
 }
 
 std::vector<Parameter*> collect_params(Parameter& weight_ih,
