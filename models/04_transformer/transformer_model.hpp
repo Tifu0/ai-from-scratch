@@ -278,7 +278,8 @@ public:
      *
      * Groups prompts by equal length to execute vectorized batched decoding with zero padding
      * position shift for both Sinusoidal and RoPE encodings. Stops each sequence upon emitting
-     * @p eos_id (excluding @p eos_id and subsequent tokens) and restores original prompt order.
+     * @p eos_id (excluding @p eos_id and subsequent tokens), omits `ai::kBosTokenId` if emitted,
+     * and restores original prompt order.
      *
      * @param prompts Non-empty token ID prompt vectors (each non-empty).
      * @param max_new_tokens Maximum new tokens to generate per prompt (0 returns empty vectors).

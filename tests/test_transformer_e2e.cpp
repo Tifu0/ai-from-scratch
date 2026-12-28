@@ -227,8 +227,12 @@ int main(int argc, char* argv[]) {
         AI_CHECK_MSG(res.exit_code == 0, res.stderr_text.c_str());
         AI_CHECK(std::filesystem::exists(ckpt));
         AI_CHECK(res.stdout_text.find("->") != std::string::npos);
+        AI_CHECK(res.stdout_text.find("params=") != std::string::npos);
         AI_CHECK(res.stdout_text.find("tok/s") != std::string::npos);
+        AI_CHECK(res.stdout_text.find("lr=0.00e+00") == std::string::npos);
         AI_CHECK(res.stderr_text.find("--lr") == std::string::npos);
+        AI_CHECK(res.stderr_text.find("--weight-decay") == std::string::npos);
+        AI_CHECK(res.stderr_text.find("--warmup-steps") == std::string::npos);
     }
     {
         const auto res = run_process(exe_path,
@@ -244,20 +248,25 @@ int main(int argc, char* argv[]) {
         AI_CHECK(res.stdout_text.find("Epoch 3") != std::string::npos);
         AI_CHECK(res.stderr_text.find("--lr") == std::string::npos);
     }
-    // Resume with explicit --lr warns on stderr; mismatched --norm fails before Epoch 1
+    // Resume with explicit --lr, --weight-decay, and --warmup-steps warns on stderr;
+    // mismatched --norm fails before Epoch 1
     {
-        const auto res = run_process(exe_path,
-                                     {"--task",    "reverse", "--arch",       "encoder_decoder",
-                                      "--norm",    "rmsnorm", "--pos",        "rope",
-                                      "--ffn",     "swiglu",  "--layers",     "1",
-                                      "--heads",   "2",       "--kv-heads",   "1",
-                                      "--d-model", "16",      "--d-ff",       "32",
-                                      "--epochs",  "1",       "--batch-size", "32",
-                                      "--lr",      "0.001",   "--resume",     ckpt.string(),
-                                      "--seed",    "42"},
-                                     tmp.path());
+        const auto res =
+            run_process(exe_path,
+                        {"--task",         "reverse", "--arch",         "encoder_decoder",
+                         "--norm",         "rmsnorm", "--pos",          "rope",
+                         "--ffn",          "swiglu",  "--layers",       "1",
+                         "--heads",        "2",       "--kv-heads",     "1",
+                         "--d-model",      "16",      "--d-ff",         "32",
+                         "--epochs",       "1",       "--batch-size",   "32",
+                         "--lr",           "0.001",   "--weight-decay", "0.02",
+                         "--warmup-steps", "5",       "--resume",       ckpt.string(),
+                         "--seed",         "42"},
+                        tmp.path());
         AI_CHECK_MSG(res.exit_code == 0, res.stderr_text.c_str());
         AI_CHECK(res.stderr_text.find("--lr") != std::string::npos);
+        AI_CHECK(res.stderr_text.find("--weight-decay") != std::string::npos);
+        AI_CHECK(res.stderr_text.find("--warmup-steps") != std::string::npos);
     }
     {
         const auto res = run_process(exe_path,

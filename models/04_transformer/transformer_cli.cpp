@@ -153,6 +153,7 @@ CLIConfig parse_args(int argc, char* argv[]) {
         } else if (arg == "--weight-decay") {
             config.weight_decay = ai::models::parse_non_negative_float(
                 ai::models::require_value(i, argc, argv, arg), arg);
+            config.weight_decay_explicit = true;
         } else if (arg == "--warmup-steps") {
             const std::int64_t steps = ai::models::parse_integer<std::int64_t>(
                 ai::models::require_value(i, argc, argv, arg), arg);

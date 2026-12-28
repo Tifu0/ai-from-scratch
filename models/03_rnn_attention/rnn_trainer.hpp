@@ -47,9 +47,12 @@ struct RNNEpochMetrics {
     float train_loss{0.0f};           ///< Token- or sample-weighted mean training loss.
     std::optional<float> val_loss;    ///< Validation loss when a validation split is provided.
     std::optional<float> val_metric;  ///< Accuracy (classify) or exact-match (seq2seq).
-    double grad_norm{0.0};            ///< Mean pre-clip global L2 gradient norm across batches.
-    float lr{0.0f};                   ///< Active optimizer learning rate.
-    double elapsed_seconds{0.0};      ///< Wall-clock duration of this epoch in seconds.
+    double grad_norm{0.0};            ///< Mean pre-clip L2 norm over finite batches (0.0 if none).
+    float lr{0.0f};  ///< Effective LR used on the last applied step (or current LR if skipped).
+    double tokens_per_sec{
+        0.0};  ///< Train-only non-pad tokens/s (target tokens for seq2seq, input for classify).
+    double elapsed_seconds{0.0};   ///< Wall-clock duration of this epoch in seconds.
+    std::size_t skipped_steps{0};  ///< Batches skipped due to non-finite gradient norm.
 };
 
 /**

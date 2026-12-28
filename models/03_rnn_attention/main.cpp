@@ -5,6 +5,7 @@
 #include "rnn_data.hpp"
 #include "rnn_model.hpp"
 #include "rnn_trainer.hpp"
+#include "trainer_utils.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -84,6 +85,15 @@ void maybe_resume(const ai::rnn::CLIConfig& config,
     }
 }
 
+void print_model_header(ai::Module& model, const ai::rnn::CLIConfig& config) {
+    std::cout << "Model: " << ai::rnn::to_string(config.mode)
+              << " | params=" << ai::models::count_parameters(model)
+              << " | cell=" << ai::rnn::to_string(config.cell)
+              << " | attention=" << ai::rnn::to_string(config.attention)
+              << " | bidirectional=" << (config.bidirectional ? "true" : "false")
+              << " | hidden=" << config.hidden_size << " | embed_dim=" << config.embed_dim << "\n";
+}
+
 void print_epoch_metrics(const ai::rnn::RNNEpochMetrics& m, ai::rnn::ModelMode mode) {
     const std::string_view metric_label =
         (mode == ai::rnn::ModelMode::Classify) ? "val_acc=" : "val_exact=";
@@ -97,7 +107,8 @@ void print_epoch_metrics(const ai::rnn::RNNEpochMetrics& m, ai::rnn::ModelMode m
     }
     std::cout << " | grad_norm=" << std::setprecision(3) << m.grad_norm
               << " | lr=" << std::scientific << std::setprecision(2) << m.lr << std::fixed
-              << std::setprecision(3) << " | " << m.elapsed_seconds << "s\n";
+              << std::setprecision(0) << " | " << m.tokens_per_sec << " tok/s"
+              << " | " << std::setprecision(3) << m.elapsed_seconds << "s\n";
 }
 
 void print_sample_predictions(ai::rnn::Seq2Seq& model,
@@ -170,6 +181,7 @@ int main(int argc, char* argv[]) {
             ai::rnn::SequenceClassifier model(model_cfg);
             ai::AdamW optimizer(model.parameters(), config.lr);
             maybe_resume(config, model, optimizer, expected_meta, opts);
+            print_model_header(model, config);
 
             const auto result = ai::rnn::train_classifier(
                 model, optimizer, splits.train, opts, &splits.val, &splits.test, on_epoch);
@@ -197,6 +209,7 @@ int main(int argc, char* argv[]) {
         ai::rnn::Seq2Seq model(model_cfg);
         ai::AdamW optimizer(model.parameters(), config.lr);
         maybe_resume(config, model, optimizer, expected_meta, opts);
+        print_model_header(model, config);
 
         const auto result = ai::rnn::train_seq2seq(
             model, optimizer, splits.train, opts, &splits.val, &splits.test, on_epoch);

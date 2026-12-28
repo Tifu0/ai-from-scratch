@@ -133,6 +133,14 @@ void maybe_resume(const ai::transformer::CLIConfig& config,
         std::cerr << "Warning: --lr specified with --resume is overridden by checkpoint optimizer "
                      "state.\n";
     }
+    if (config.weight_decay_explicit) {
+        std::cerr << "Warning: --weight-decay specified with --resume is overridden by checkpoint "
+                     "optimizer state.\n";
+    }
+    if (config.warmup_steps.has_value()) {
+        std::cerr << "Warning: --warmup-steps specified with --resume is overridden by checkpoint "
+                     "scheduler state.\n";
+    }
     if (scheduler.step_count() >= scheduler.total_steps()) {
         std::cerr << "Warning: restored WarmupCosineLR schedule has already reached total_steps ("
                   << scheduler.total_steps() << "); continuing at floor learning rate.\n";

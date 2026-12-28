@@ -12,6 +12,7 @@
 #include "ai/positional.hpp"
 #include "ai/regularization.hpp"
 #include "seed_utils.hpp"
+#include "trainer_utils.hpp"
 
 #include <Eigen/Core>
 #include <algorithm>
@@ -341,13 +342,7 @@ std::vector<ai::ParamGroup> build_param_groups(ai::Module& model, float weight_d
 }
 
 std::size_t count_parameters(ai::Module& model) {
-    std::size_t total = 0;
-    for (const ai::Parameter* ptr : model.parameters()) {
-        if (ptr != nullptr) {
-            total += ptr->data.numel();
-        }
-    }
-    return total;
+    return ai::models::count_parameters(model);
 }
 
 struct EncoderDecoderTransformer::Impl {
@@ -810,8 +805,7 @@ std::vector<std::vector<std::int32_t>> DecoderOnlyTransformer::decode_greedy(
                     "DecoderOnlyTransformer::decode_greedy prompt token out of range");
             }
         }
-        if (max_new_tokens > 0U &&
-            (p.size() > max_len || (max_new_tokens - 1U) > max_len - p.size())) {
+        if (max_new_tokens > 0U && (p.size() > max_len || max_new_tokens > max_len - p.size())) {
             throw std::out_of_range(
                 "DecoderOnlyTransformer::decode_greedy prompt + max_new_tokens exceeds "
                 "max_seq_len");
@@ -856,7 +850,9 @@ std::vector<std::vector<std::int32_t>> DecoderOnlyTransformer::decode_greedy(
                 if (next_id == eos_id) {
                     finished[g] = true;
                 } else {
-                    outputs[indices[g]].push_back(next_id);
+                    if (next_id != ai::kBosTokenId) {
+                        outputs[indices[g]].push_back(next_id);
+                    }
                     all_finished = false;
                 }
             }

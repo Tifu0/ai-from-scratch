@@ -215,6 +215,8 @@ int main(int argc, char* argv[]) {
         AI_CHECK_MSG(res.exit_code == 0, res.stderr_text.c_str());
         AI_CHECK(std::filesystem::exists(ckpt));
         AI_CHECK(res.stdout_text.find("->") != std::string::npos);
+        AI_CHECK(res.stdout_text.find("params=") != std::string::npos);
+        AI_CHECK(res.stdout_text.find("tok/s") != std::string::npos);
         AI_CHECK(res.stderr_text.find("--lr") == std::string::npos);
     }
     {
@@ -284,6 +286,8 @@ int main(int argc, char* argv[]) {
                                       "7"},
                                      tmp.path());
         AI_CHECK_MSG(res.exit_code == 0, res.stderr_text.c_str());
+        AI_CHECK(res.stdout_text.find("params=") != std::string::npos);
+        AI_CHECK(res.stdout_text.find("tok/s") != std::string::npos);
         AI_CHECK(res.stdout_text.find("acc=") != std::string::npos);
     }
 

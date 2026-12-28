@@ -9,13 +9,14 @@
 #include "checkpoint_utils.hpp"
 #include "rnn_data.hpp"
 #include "seed_utils.hpp"
+#include "trainer_utils.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <iostream>
 #include <limits>
-#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -83,32 +84,6 @@ ai::IntTensor make_classifier_targets(const ai::PaddedBatch& batch) {
     return labels;
 }
 
-std::vector<std::int32_t> extract_target_content(const std::vector<std::int32_t>& raw_target) {
-    std::vector<std::int32_t> content;
-    content.reserve(raw_target.size());
-    for (const std::int32_t tok : raw_target) {
-        if (tok == ai::kBosTokenId || tok == ai::kPadTokenId) {
-            continue;
-        }
-        if (tok == ai::kEosTokenId) {
-            break;
-        }
-        content.push_back(tok);
-    }
-    return content;
-}
-
-std::size_t count_non_ignored_tokens(const ai::IntTensor& labels, std::int32_t ignore_index) {
-    std::size_t count = 0;
-    const std::int32_t* ptr = labels.data();
-    for (std::size_t i = 0; i < labels.numel(); ++i) {
-        if (ptr[i] != ignore_index) {
-            ++count;
-        }
-    }
-    return count;
-}
-
 void maybe_save_best(ai::Module& model,
                      const ai::Optimizer& optimizer,
                      const RNNTrainOptions& options,
@@ -135,20 +110,6 @@ void maybe_save_best(ai::Module& model,
     saved_checkpoint = true;
 }
 
-std::vector<std::size_t> make_indices(std::size_t n) {
-    std::vector<std::size_t> indices(n);
-    std::iota(indices.begin(), indices.end(), std::size_t{0});
-    return indices;
-}
-
-std::vector<std::size_t> slice_batch_indices(const std::vector<std::size_t>& all,
-                                             std::size_t offset,
-                                             std::size_t batch_size) {
-    const std::size_t end = std::min(all.size(), offset + batch_size);
-    return std::vector<std::size_t>(all.begin() + static_cast<std::ptrdiff_t>(offset),
-                                    all.begin() + static_cast<std::ptrdiff_t>(end));
-}
-
 }  // namespace
 
 RNNEvalResult evaluate_classifier(SequenceClassifier& model,
@@ -165,14 +126,14 @@ RNNEvalResult evaluate_classifier(SequenceClassifier& model,
     ai::NoGradGuard no_grad;
     ai::CrossEntropyLoss loss_fn(ai::Reduction::Sum);
 
-    const std::vector<std::size_t> indices = make_indices(dataset.size());
+    const std::vector<std::size_t> indices = ai::models::make_indices(dataset.size());
     const std::size_t bs = static_cast<std::size_t>(batch_size);
     double total_loss = 0.0;
     std::size_t total_correct = 0;
     std::size_t total_samples = 0;
 
     for (std::size_t offset = 0; offset < indices.size(); offset += bs) {
-        const auto batch_idx = slice_batch_indices(indices, offset, bs);
+        const auto batch_idx = ai::models::slice_batch_indices(indices, offset, bs);
         const ai::PaddedBatch batch =
             dataset.get_batch(batch_idx, ai::kPadTokenId, ai::kPadTokenId);
         const ai::IntTensor labels = make_classifier_targets(batch);
@@ -204,7 +165,7 @@ RNNEvalResult evaluate_seq2seq(Seq2Seq& model,
     ai::NoGradGuard no_grad;
     ai::CrossEntropyLoss loss_fn(ai::Reduction::Sum, ai::kPadTokenId);
 
-    const std::vector<std::size_t> indices = make_indices(dataset.size());
+    const std::vector<std::size_t> indices = ai::models::make_indices(dataset.size());
     const std::size_t bs = static_cast<std::size_t>(batch_size);
     double total_loss = 0.0;
     std::size_t total_tokens = 0;
@@ -212,7 +173,7 @@ RNNEvalResult evaluate_seq2seq(Seq2Seq& model,
     std::size_t total_samples = 0;
 
     for (std::size_t offset = 0; offset < indices.size(); offset += bs) {
-        const auto batch_idx = slice_batch_indices(indices, offset, bs);
+        const auto batch_idx = ai::models::slice_batch_indices(indices, offset, bs);
         const ai::PaddedBatch batch =
             dataset.get_batch(batch_idx, ai::kPadTokenId, ai::kPadTokenId);
         const DecoderBatchTensors dec = split_decoder_targets(batch);
@@ -221,13 +182,14 @@ RNNEvalResult evaluate_seq2seq(Seq2Seq& model,
         const Seq2SeqOutput out =
             model.forward_seq2seq(batch.inputs, batch.padding_mask, dec.dec_inputs, 1.0f, nullptr);
         total_loss += static_cast<double>(loss_fn.forward(out.logits, dec.dec_labels));
-        total_tokens += count_non_ignored_tokens(dec.dec_labels, ai::kPadTokenId);
+        total_tokens += ai::models::count_non_ignored_tokens(dec.dec_labels, ai::kPadTokenId);
 
         // exact_match strictly uses autoregressive decode_greedy (excluding <bos> and <eos>).
         const auto preds = model.decode_greedy(
             batch.inputs, batch.padding_mask, max_decode_len, ai::kBosTokenId, ai::kEosTokenId);
         for (std::size_t b = 0; b < batch_idx.size(); ++b) {
-            const auto expected = extract_target_content(dataset.at(batch_idx[b]).target);
+            const auto expected =
+                ai::models::extract_target_content(dataset.at(batch_idx[b]).target);
             if (preds[b] == expected) {
                 ++exact_matches;
             }
@@ -258,9 +220,9 @@ RNNTrainResult train_classifier(SequenceClassifier& model,
 
     ai::CrossEntropyLoss loss_fn(ai::Reduction::Mean);
     std::mt19937 shuffle_rng(options.seed);
-    std::vector<std::size_t> indices = make_indices(train_dataset.size());
+    std::vector<std::size_t> indices = ai::models::make_indices(train_dataset.size());
     const std::size_t bs = static_cast<std::size_t>(options.batch_size);
-    const auto params = model.parameters();
+    const auto& params = optimizer.parameters();
 
     for (int epoch = 1; epoch <= options.epochs; ++epoch) {
         const auto t0 = std::chrono::steady_clock::now();
@@ -269,36 +231,63 @@ RNNTrainResult train_classifier(SequenceClassifier& model,
 
         double loss_sum = 0.0;
         std::size_t total_samples = 0;
+        std::size_t total_tokens = 0;
         double grad_norm_sum = 0.0;
-        std::size_t num_batches = 0;
+        std::size_t finite_grad_batches = 0;
+        std::size_t skipped_steps = 0;
+        float last_lr = optimizer.lr();
 
         for (std::size_t offset = 0; offset < indices.size(); offset += bs) {
-            const auto batch_idx = slice_batch_indices(indices, offset, bs);
+            const auto batch_idx = ai::models::slice_batch_indices(indices, offset, bs);
             const ai::PaddedBatch batch =
                 train_dataset.get_batch(batch_idx, ai::kPadTokenId, ai::kPadTokenId);
             const ai::IntTensor labels = make_classifier_targets(batch);
+            const std::size_t active_tokens =
+                ai::models::count_non_ignored_tokens(batch.inputs, ai::kPadTokenId);
 
             optimizer.zero_grad();
             const ai::Tensor logits = model.forward_tokens(batch.inputs, batch.input_lengths);
             const float batch_loss = loss_fn.forward(logits, labels);
             model.backward_tokens(loss_fn.backward());
 
+            bool apply_step = true;
             if (options.clip_norm.has_value()) {
-                grad_norm_sum += ai::clip_grad_norm(params, *options.clip_norm);
+                const double grad_norm = ai::clip_grad_norm(params, *options.clip_norm);
+                if (std::isfinite(grad_norm)) {
+                    grad_norm_sum += grad_norm;
+                    ++finite_grad_batches;
+                } else {
+                    apply_step = false;
+                    ++skipped_steps;
+                }
             }
-            optimizer.step();
+            if (apply_step) {
+                last_lr = optimizer.lr();
+                optimizer.step();
+            }
 
             loss_sum += static_cast<double>(batch_loss) * static_cast<double>(batch_idx.size());
             total_samples += batch_idx.size();
-            ++num_batches;
+            total_tokens += active_tokens;
+        }
+        const auto train_t1 = std::chrono::steady_clock::now();
+        const double train_seconds = std::chrono::duration<double>(train_t1 - t0).count();
+
+        const int cumulative_epoch = options.start_epoch + epoch;
+        if (skipped_steps > 0U) {
+            std::cerr << "Warning: epoch " << cumulative_epoch << " skipped " << skipped_steps
+                      << " optimizer step(s) due to non-finite gradient norm.\n";
         }
 
         RNNEpochMetrics metrics;
-        metrics.epoch = options.start_epoch + epoch;
+        metrics.epoch = cumulative_epoch;
         metrics.train_loss = static_cast<float>(loss_sum / static_cast<double>(total_samples));
-        metrics.grad_norm =
-            (num_batches > 0U) ? (grad_norm_sum / static_cast<double>(num_batches)) : 0.0;
-        metrics.lr = optimizer.lr();
+        metrics.grad_norm = (finite_grad_batches > 0U)
+                                ? (grad_norm_sum / static_cast<double>(finite_grad_batches))
+                                : 0.0;
+        metrics.lr = last_lr;
+        metrics.tokens_per_sec = ai::models::compute_tok_per_sec(total_tokens, train_seconds);
+        metrics.skipped_steps = skipped_steps;
 
         if (val_dataset != nullptr) {
             const RNNEvalResult val = evaluate_classifier(model, *val_dataset, options.batch_size);
@@ -347,9 +336,9 @@ RNNTrainResult train_seq2seq(Seq2Seq& model,
     ai::CrossEntropyLoss loss_fn(ai::Reduction::Mean, ai::kPadTokenId);
     std::mt19937 shuffle_rng(options.seed);
     std::mt19937 tf_rng(ai::models::splitmix32(options.seed ^ 0x5A5A5A5AU));
-    std::vector<std::size_t> indices = make_indices(train_dataset.size());
+    std::vector<std::size_t> indices = ai::models::make_indices(train_dataset.size());
     const std::size_t bs = static_cast<std::size_t>(options.batch_size);
-    const auto params = model.parameters();
+    const auto& params = optimizer.parameters();
     const bool need_tf_rng = (options.teacher_forcing > 0.0f && options.teacher_forcing < 1.0f);
 
     for (int epoch = 1; epoch <= options.epochs; ++epoch) {
@@ -360,15 +349,17 @@ RNNTrainResult train_seq2seq(Seq2Seq& model,
         double loss_sum = 0.0;
         std::size_t total_tokens = 0;
         double grad_norm_sum = 0.0;
-        std::size_t num_batches = 0;
+        std::size_t finite_grad_batches = 0;
+        std::size_t skipped_steps = 0;
+        float last_lr = optimizer.lr();
 
         for (std::size_t offset = 0; offset < indices.size(); offset += bs) {
-            const auto batch_idx = slice_batch_indices(indices, offset, bs);
+            const auto batch_idx = ai::models::slice_batch_indices(indices, offset, bs);
             const ai::PaddedBatch batch =
                 train_dataset.get_batch(batch_idx, ai::kPadTokenId, ai::kPadTokenId);
             const DecoderBatchTensors dec = split_decoder_targets(batch);
             const std::size_t active_tokens =
-                count_non_ignored_tokens(dec.dec_labels, ai::kPadTokenId);
+                ai::models::count_non_ignored_tokens(dec.dec_labels, ai::kPadTokenId);
 
             optimizer.zero_grad();
             const Seq2SeqOutput out = model.forward_seq2seq(batch.inputs,
@@ -379,24 +370,45 @@ RNNTrainResult train_seq2seq(Seq2Seq& model,
             const float batch_loss = loss_fn.forward(out.logits, dec.dec_labels);
             model.backward_seq2seq(loss_fn.backward());
 
+            bool apply_step = true;
             if (options.clip_norm.has_value()) {
-                grad_norm_sum += ai::clip_grad_norm(params, *options.clip_norm);
+                const double grad_norm = ai::clip_grad_norm(params, *options.clip_norm);
+                if (std::isfinite(grad_norm)) {
+                    grad_norm_sum += grad_norm;
+                    ++finite_grad_batches;
+                } else {
+                    apply_step = false;
+                    ++skipped_steps;
+                }
             }
-            optimizer.step();
+            if (apply_step) {
+                last_lr = optimizer.lr();
+                optimizer.step();
+            }
 
             loss_sum += static_cast<double>(batch_loss) * static_cast<double>(active_tokens);
             total_tokens += active_tokens;
-            ++num_batches;
+        }
+        const auto train_t1 = std::chrono::steady_clock::now();
+        const double train_seconds = std::chrono::duration<double>(train_t1 - t0).count();
+
+        const int cumulative_epoch = options.start_epoch + epoch;
+        if (skipped_steps > 0U) {
+            std::cerr << "Warning: epoch " << cumulative_epoch << " skipped " << skipped_steps
+                      << " optimizer step(s) due to non-finite gradient norm.\n";
         }
 
         RNNEpochMetrics metrics;
-        metrics.epoch = options.start_epoch + epoch;
+        metrics.epoch = cumulative_epoch;
         metrics.train_loss = (total_tokens > 0U)
                                  ? static_cast<float>(loss_sum / static_cast<double>(total_tokens))
                                  : 0.0f;
-        metrics.grad_norm =
-            (num_batches > 0U) ? (grad_norm_sum / static_cast<double>(num_batches)) : 0.0;
-        metrics.lr = optimizer.lr();
+        metrics.grad_norm = (finite_grad_batches > 0U)
+                                ? (grad_norm_sum / static_cast<double>(finite_grad_batches))
+                                : 0.0;
+        metrics.lr = last_lr;
+        metrics.tokens_per_sec = ai::models::compute_tok_per_sec(total_tokens, train_seconds);
+        metrics.skipped_steps = skipped_steps;
 
         if (val_dataset != nullptr) {
             const RNNEvalResult val =

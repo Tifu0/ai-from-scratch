@@ -9,7 +9,6 @@
 #include "ai/schedulers.hpp"
 #include "ai/sequence_data.hpp"
 #include "ai/serialization.hpp"
-#include "sequence_task_data.hpp"
 #include "transformer_model.hpp"
 
 #include <Eigen/Core>
@@ -37,8 +36,8 @@ struct CausalDatasetPair {
  * @brief Converts Seq2Seq tokenized samples into causal LM sequences and prompt/target pairs.
  * @param dataset Source SequenceDataset produced by ai::models task generators or TSV loader.
  * @return Vector of CausalDatasetPair aligned 1-to-1 with @p dataset.
- * @throws std::invalid_argument If @p dataset is empty or any sample has fewer than 2 tokens in
- *         combined `input + target`.
+ * @throws std::invalid_argument If @p dataset is empty, any sample has fewer than 2 tokens in
+ *         combined `input + target`, or the derived prompt prefix is empty.
  */
 [[nodiscard]] std::vector<CausalDatasetPair> build_causal_samples(
     const ai::SequenceDataset& dataset);
@@ -68,10 +67,14 @@ struct TransformerEpochMetrics {
     float train_loss{0.0f};         ///< Token-weighted mean training cross-entropy loss.
     std::optional<float> val_loss;  ///< Token-weighted validation loss when val set provided.
     std::optional<float> val_exact_match;  ///< Autoregressive greedy exact-match accuracy.
-    double grad_norm{0.0};        ///< Mean pre-clip global L2 gradient norm across batches.
-    float lr{0.0f};               ///< Active optimizer learning rate after epoch.
-    double tokens_per_sec{0.0};   ///< Active non-pad training target tokens per second.
-    double elapsed_seconds{0.0};  ///< Wall-clock epoch duration including validation (s).
+    double grad_norm{0.0};  ///< Mean pre-clip L2 norm over finite batches (0.0 if none).
+    float lr{0.0f};  ///< Effective LR used on the last applied step (or current LR if skipped).
+    double tokens_per_sec{
+        0.0};  ///< Train-only non-pad tokens/s: target tokens in encoder_decoder, and all non-pad
+               ///< shifted labels of `src + <eos> + <bos> + tgt + <eos>` (excluding index 0) in
+               ///< decoder_only.
+    double elapsed_seconds{0.0};   ///< Wall-clock epoch duration including validation (s).
+    std::size_t skipped_steps{0};  ///< Batches skipped due to non-finite gradient norm.
 };
 
 /**

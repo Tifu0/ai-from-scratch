@@ -140,6 +140,7 @@ void test_transformer_cli() {
         AI_CHECK(ai::test::approx_equal(cfg.lr, 3e-3f));
         AI_CHECK(!cfg.lr_explicit);
         AI_CHECK(ai::test::approx_equal(cfg.weight_decay, 0.01f));
+        AI_CHECK(!cfg.weight_decay_explicit);
         AI_CHECK(!cfg.warmup_steps.has_value());
         AI_CHECK(ai::test::approx_equal(cfg.clip_norm, 1.0f));
         AI_CHECK(!cfg.save_checkpoint_path.has_value());
@@ -210,6 +211,7 @@ void test_transformer_cli() {
         AI_CHECK(ai::test::approx_equal(cfg.lr, 0.002f));
         AI_CHECK(cfg.lr_explicit);
         AI_CHECK(ai::test::approx_equal(cfg.weight_decay, 0.05f));
+        AI_CHECK(cfg.weight_decay_explicit);
         AI_CHECK(cfg.warmup_steps.has_value() && *cfg.warmup_steps == 10U);
         AI_CHECK(ai::test::approx_equal(cfg.clip_norm, 2.0f));
         AI_CHECK(cfg.save_checkpoint_path.has_value() && *cfg.save_checkpoint_path == "out.aicp");
@@ -562,6 +564,62 @@ void test_transformer_models_and_grad_checks() {
                 AI_CHECK(tok != ai::kEosTokenId);
             }
         }
+
+        // Exact max_seq_len boundary: prompt + max_new_tokens == max_seq_len succeeds; +1 throws.
+        std::vector<std::int32_t> long_prompt(12U, 4);
+        const auto ok_boundary = model.decode_greedy({long_prompt}, 4U, ai::kEosTokenId);
+        AI_CHECK(ok_boundary.size() == 1U && ok_boundary[0].size() <= 4U);
+        ai::test::expect_throws<std::out_of_range>(
+            [&]() { (void)model.decode_greedy({long_prompt}, 5U, ai::kEosTokenId); },
+            "prompt.size() + max_new_tokens > max_seq_len must throw");
+
+        // Verify DecoderOnlyTransformer::decode_greedy omits ai::kBosTokenId when emitted.
+        {
+            ai::transformer::DecoderOnlyTransformer bos_model(cfg);
+            const ai::IntTensor p_tensor = make_int_tensor(ai::TensorShape({1, 2}), {4, 5});
+            const ai::Tensor base_logits = bos_model.forward_tokens(p_tensor, std::nullopt);
+            ai::Parameter* lm_w = nullptr;
+            for (const auto& [name, ptr] : bos_model.named_parameters()) {
+                if (name == "lm_head.weight") {
+                    lm_w = ptr;
+                }
+            }
+            AI_CHECK(lm_w != nullptr);
+            const std::size_t vocab = 8U;
+            const std::size_t d_model = static_cast<std::size_t>(cfg.d_model);
+            const float* last_row = base_logits.data() + vocab;
+            std::size_t best_idx = 0U;
+            std::size_t worst_idx = 0U;
+            for (std::size_t v = 1U; v < vocab; ++v) {
+                if (last_row[v] > last_row[best_idx]) {
+                    best_idx = v;
+                }
+                if (last_row[v] < last_row[worst_idx]) {
+                    worst_idx = v;
+                }
+            }
+            AI_CHECK(best_idx != worst_idx);
+            std::vector<float> dir(d_model, 0.0f);
+            for (std::size_t c = 0U; c < d_model; ++c) {
+                dir[c] = 100.0f * (lm_w->data.data()[best_idx * d_model + c] -
+                                   lm_w->data.data()[worst_idx * d_model + c]);
+            }
+            std::fill_n(lm_w->data.data(), lm_w->data.numel(), 0.0f);
+            std::copy(dir.begin(),
+                      dir.end(),
+                      lm_w->data.data() + static_cast<std::size_t>(ai::kBosTokenId) * d_model);
+            const ai::Tensor forced_logits = bos_model.forward_tokens(p_tensor, std::nullopt);
+            const float* f_row = forced_logits.data() + vocab;
+            std::size_t forced_argmax = 0U;
+            for (std::size_t v = 1U; v < vocab; ++v) {
+                if (f_row[v] > f_row[forced_argmax]) {
+                    forced_argmax = v;
+                }
+            }
+            AI_CHECK(forced_argmax == static_cast<std::size_t>(ai::kBosTokenId));
+            const auto bos_out = bos_model.decode_greedy({{4, 5}}, 1U, ai::kEosTokenId);
+            AI_CHECK(bos_out.size() == 1U && bos_out[0].empty());
+        }
     }
 }
 
@@ -740,6 +798,207 @@ void test_transformer_convergence_and_checkpoint() {
     }
 }
 
+void test_transformer_trainer_hardening() {
+    ai::test::TempDirGuard tmp("transformer_hardening");
+    ai::CharTokenizer tokenizer;
+    const auto [train_ds, val_ds] = make_small_reverse_splits(64U, 16U, 99U, tokenizer);
+    const auto vocab = static_cast<Eigen::Index>(tokenizer.vocab_size());
+
+    // build_causal_samples rejects empty prompt prefix.
+    {
+        ai::SequenceDataset bad_ds({ai::SequenceSample{{}, {4, 5}}});
+        ai::test::expect_throws<std::invalid_argument>(
+            [&]() { (void)ai::transformer::build_causal_samples(bad_ds); },
+            "build_causal_samples rejects empty prompt prefix");
+    }
+
+    auto make_cfg = [&](ai::transformer::TransformerArch arch) {
+        ai::transformer::TransformerConfig cfg;
+        cfg.arch = arch;
+        cfg.src_vocab_size = vocab;
+        cfg.tgt_vocab_size = (arch == ai::transformer::TransformerArch::DecoderOnly) ? 0 : vocab;
+        cfg.d_model = 16;
+        cfg.n_layers = 1;
+        cfg.n_heads = 2;
+        cfg.d_ff = 32;
+        cfg.max_seq_len = 16;
+        cfg.seed = 42U;
+        return cfg;
+    };
+
+    auto snapshot_params = [](ai::Module& model) {
+        std::vector<std::vector<float>> snap;
+        for (const ai::Parameter* p : model.parameters()) {
+            snap.emplace_back(p->data.data(), p->data.data() + p->data.numel());
+        }
+        return snap;
+    };
+
+    auto params_equal = [](ai::Module& model, const std::vector<std::vector<float>>& snap) {
+        const auto params = model.parameters();
+        if (params.size() != snap.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < params.size(); ++i) {
+            const float* ptr = params[i]->data.data();
+            if (!std::equal(ptr, ptr + params[i]->data.numel(), snap[i].begin())) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto poison_lm_head_finite_overflow = [](ai::Module& model) {
+        for (const auto& [name, ptr] : model.named_parameters()) {
+            if (name == "lm_head.weight") {
+                std::fill_n(ptr->data.data(), ptr->data.numel(), 2e38f);
+            }
+        }
+    };
+
+    // 1. M5: Non-finite gradient skips optimizer.step() and scheduler->step() (EncoderDecoder)
+    {
+        ai::transformer::EncoderDecoderTransformer model(
+            make_cfg(ai::transformer::TransformerArch::EncoderDecoder));
+        poison_lm_head_finite_overflow(model);
+        const auto before = snapshot_params(model);
+        auto groups = ai::transformer::build_param_groups(model, 0.01f);
+        ai::AdamW opt(ai::ParamGroups::from_vector(groups), 1e-3f, 0.9f, 0.999f, 1e-8f, 0.01f);
+        ai::WarmupCosineLR sched(opt, 1U, 2U, 0.0f, 0.5f);
+        ai::transformer::TransformerTrainOptions opts;
+        opts.epochs = 1;
+        opts.batch_size = 32;
+        opts.clip_norm = 1.0;
+        opts.max_decode_len = 6U;
+        opts.save_checkpoint_path = tmp.file("never_saved_ed.aicp");
+        const auto res =
+            ai::transformer::train_encoder_decoder(model, opt, train_ds, opts, &sched, &val_ds);
+        AI_CHECK(res.history[0].skipped_steps == 2U);
+        AI_CHECK(opt.step_count() == 0U);
+        AI_CHECK(sched.step_count() == 0U);
+        AI_CHECK(!res.saved_checkpoint);
+        AI_CHECK(params_equal(model, before));
+    }
+
+    // 2. M5: Non-finite gradient skips optimizer.step() and scheduler->step() (DecoderOnly)
+    {
+        ai::transformer::DecoderOnlyTransformer model(
+            make_cfg(ai::transformer::TransformerArch::DecoderOnly));
+        poison_lm_head_finite_overflow(model);
+        const auto before = snapshot_params(model);
+        auto groups = ai::transformer::build_param_groups(model, 0.01f);
+        ai::AdamW opt(ai::ParamGroups::from_vector(groups), 1e-3f, 0.9f, 0.999f, 1e-8f, 0.01f);
+        ai::WarmupCosineLR sched(opt, 1U, 2U, 0.0f, 0.5f);
+        ai::transformer::TransformerTrainOptions opts;
+        opts.epochs = 1;
+        opts.batch_size = 32;
+        opts.clip_norm = 1.0;
+        opts.max_decode_len = 6U;
+        opts.save_checkpoint_path = tmp.file("never_saved_dec.aicp");
+        const auto res =
+            ai::transformer::train_decoder_only(model, opt, train_ds, opts, &sched, &val_ds);
+        AI_CHECK(res.history[0].skipped_steps == 2U);
+        AI_CHECK(opt.step_count() == 0U);
+        AI_CHECK(sched.step_count() == 0U);
+        AI_CHECK(!res.saved_checkpoint);
+        AI_CHECK(params_equal(model, before));
+    }
+
+    // 3. M6 & M7: Resume shuffle parity + non-zero effective metrics.lr on final epoch
+    {
+        const auto cfg = make_cfg(ai::transformer::TransformerArch::EncoderDecoder);
+        ai::transformer::EncoderDecoderTransformer cont(cfg);
+        auto g_cont = ai::transformer::build_param_groups(cont, 0.01f);
+        ai::AdamW opt_cont(ai::ParamGroups::from_vector(g_cont), 3e-3f, 0.9f, 0.999f, 1e-8f, 0.01f);
+        ai::WarmupCosineLR sched_cont(opt_cont, 1U, 4U, 0.0f, 0.5f);
+        ai::transformer::TransformerTrainOptions opts_cont;
+        opts_cont.epochs = 2;
+        opts_cont.batch_size = 32;
+        opts_cont.seed = 123U;
+        opts_cont.max_decode_len = 6U;
+        const auto res_cont = ai::transformer::train_encoder_decoder(
+            cont, opt_cont, train_ds, opts_cont, &sched_cont, &val_ds);
+        AI_CHECK(sched_cont.step_count() == 4U);
+        AI_CHECK(opt_cont.lr() == 0.0f);
+        AI_CHECK(res_cont.history.back().lr > 0.0f);
+
+        const auto ckpt = tmp.file("ed_epoch1.aicp");
+        ai::transformer::EncoderDecoderTransformer split_m(cfg);
+        auto g_split = ai::transformer::build_param_groups(split_m, 0.01f);
+        ai::AdamW opt_split(
+            ai::ParamGroups::from_vector(g_split), 3e-3f, 0.9f, 0.999f, 1e-8f, 0.01f);
+        ai::WarmupCosineLR sched_split(opt_split, 1U, 4U, 0.0f, 0.5f);
+        ai::transformer::TransformerTrainOptions opts_e1 = opts_cont;
+        opts_e1.epochs = 1;
+        opts_e1.save_checkpoint_path = ckpt;
+        const auto res_e1 = ai::transformer::train_encoder_decoder(
+            split_m, opt_split, train_ds, opts_e1, &sched_split, &val_ds);
+        AI_CHECK(res_e1.saved_checkpoint);
+
+        ai::transformer::EncoderDecoderTransformer resumed(cfg);
+        auto g_res = ai::transformer::build_param_groups(resumed, 0.01f);
+        ai::AdamW opt_res(ai::ParamGroups::from_vector(g_res), 3e-3f, 0.9f, 0.999f, 1e-8f, 0.01f);
+        ai::WarmupCosineLR sched_res(opt_res, 1U, 4U, 0.0f, 0.5f);
+        ai::io::load_checkpoint(ckpt, resumed, &opt_res, &sched_res);
+        ai::transformer::TransformerTrainOptions opts_e2 = opts_cont;
+        opts_e2.epochs = 1;
+        opts_e2.start_epoch = 1;
+        opts_e2.initial_best_loss = res_e1.best_loss;
+        const auto res_e2 = ai::transformer::train_encoder_decoder(
+            resumed, opt_res, train_ds, opts_e2, &sched_res, &val_ds);
+        AI_CHECK(res_e2.history[0].epoch == 2);
+        AI_CHECK(res_e2.history[0].train_loss == res_cont.history[1].train_loss);
+        AI_CHECK(res_e2.history[0].val_loss == res_cont.history[1].val_loss);
+        AI_CHECK(params_equal(resumed, snapshot_params(cont)));
+    }
+    {
+        const auto cfg = make_cfg(ai::transformer::TransformerArch::DecoderOnly);
+        ai::transformer::DecoderOnlyTransformer cont(cfg);
+        auto g_cont = ai::transformer::build_param_groups(cont, 0.01f);
+        ai::AdamW opt_cont(ai::ParamGroups::from_vector(g_cont), 3e-3f, 0.9f, 0.999f, 1e-8f, 0.01f);
+        ai::WarmupCosineLR sched_cont(opt_cont, 1U, 4U, 0.0f, 0.5f);
+        ai::transformer::TransformerTrainOptions opts_cont;
+        opts_cont.epochs = 2;
+        opts_cont.batch_size = 32;
+        opts_cont.seed = 321U;
+        opts_cont.max_decode_len = 6U;
+        const auto res_cont = ai::transformer::train_decoder_only(
+            cont, opt_cont, train_ds, opts_cont, &sched_cont, &val_ds);
+        AI_CHECK(sched_cont.step_count() == 4U);
+        AI_CHECK(opt_cont.lr() == 0.0f);
+        AI_CHECK(res_cont.history.back().lr > 0.0f);
+
+        const auto ckpt = tmp.file("dec_epoch1.aicp");
+        ai::transformer::DecoderOnlyTransformer split_m(cfg);
+        auto g_split = ai::transformer::build_param_groups(split_m, 0.01f);
+        ai::AdamW opt_split(
+            ai::ParamGroups::from_vector(g_split), 3e-3f, 0.9f, 0.999f, 1e-8f, 0.01f);
+        ai::WarmupCosineLR sched_split(opt_split, 1U, 4U, 0.0f, 0.5f);
+        ai::transformer::TransformerTrainOptions opts_e1 = opts_cont;
+        opts_e1.epochs = 1;
+        opts_e1.save_checkpoint_path = ckpt;
+        const auto res_e1 = ai::transformer::train_decoder_only(
+            split_m, opt_split, train_ds, opts_e1, &sched_split, &val_ds);
+        AI_CHECK(res_e1.saved_checkpoint);
+
+        ai::transformer::DecoderOnlyTransformer resumed(cfg);
+        auto g_res = ai::transformer::build_param_groups(resumed, 0.01f);
+        ai::AdamW opt_res(ai::ParamGroups::from_vector(g_res), 3e-3f, 0.9f, 0.999f, 1e-8f, 0.01f);
+        ai::WarmupCosineLR sched_res(opt_res, 1U, 4U, 0.0f, 0.5f);
+        ai::io::load_checkpoint(ckpt, resumed, &opt_res, &sched_res);
+        ai::transformer::TransformerTrainOptions opts_e2 = opts_cont;
+        opts_e2.epochs = 1;
+        opts_e2.start_epoch = 1;
+        opts_e2.initial_best_loss = res_e1.best_loss;
+        const auto res_e2 = ai::transformer::train_decoder_only(
+            resumed, opt_res, train_ds, opts_e2, &sched_res, &val_ds);
+        AI_CHECK(res_e2.history[0].epoch == 2);
+        AI_CHECK(res_e2.history[0].train_loss == res_cont.history[1].train_loss);
+        AI_CHECK(res_e2.history[0].val_loss == res_cont.history[1].val_loss);
+        AI_CHECK(params_equal(resumed, snapshot_params(cont)));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -754,6 +1013,7 @@ int main() {
     test_transformer_param_groups();
     test_transformer_models_and_grad_checks();
     test_transformer_convergence_and_checkpoint();
+    test_transformer_trainer_hardening();
     std::cout << "test_transformer_model: PASS\n";
     return 0;
 }
