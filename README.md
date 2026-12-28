@@ -7,7 +7,7 @@ Progressive implementation of neural network architectures from scratch in **C++
 1. **MLP** (`models/01_mlp/`) — **Completed** (`ai_mlp_lib`, `ai_mlp`)
 2. **CNN** (`models/02_cnn/`) — **Completed** (`ai_cnn_lib`, `ai_cnn`)
 3. **RNN + Attention** (`models/03_rnn_attention/`) — **Completed** (`ai_rnn_lib`, `ai_rnn`)
-4. **Transformer** (`models/04_transformer/`) — Planned
+4. **Transformer** (`models/04_transformer/`) — **Completed** (`ai_transformer_lib`, `ai_transformer`)
 5. **Mini-LLM** (`models/05_mini_llm/`) — Planned
 
 ## What Is Implemented (Phase 1)
@@ -58,6 +58,19 @@ Phase 3 adds sequence modeling primitives to `ai_core` (Phase 3A) and delivers t
 - **Data & Models (`rnn_data.hpp`, `rnn_model.hpp`):** Disjoint reproducible algorithmic task generators (`reverse`, `sort`, `add`) deduplicated on raw input across train/val/test, strict `.tsv`/`.txt` loader (`file`), `SequenceClassifier` (unidirectional `<pad>`-invariant valid-length gather), and `Seq2Seq` (exact single-step rematerialized BPTT, bidirectional `tanh(Linear)` `h` / linear `c` bridge, deterministic teacher forcing, and `NoGradGuard`-protected `decode_greedy`).
 - **Trainer & CLI (`rnn_trainer.hpp`, `rnn_cli.hpp`, `ai_rnn`):** `AdamW`, `CrossEntropyLoss` (`ignore_index = kPadTokenId` in `seq2seq`), `clip_grad_norm`, teacher-forced `val_loss` paired with autoregressive `decode_greedy` `exact_match`, strict flag/conflict validation, and lossless `vocab_bytes_hex` `AICP` v1 checkpoint metadata verification.
 
+## What Is Implemented (Phase 4)
+
+Phase 4 adds modern Transformer primitives to `ai_core` (Phase 4A) and delivers the standalone Stage 4 Transformer library and CLI (`ai_transformer_lib`, `ai_transformer`) in `models/04_transformer/` (Phase 4B), extracting shared sequence task data utilities into `ai_models_common` with zero changes to `ai_core`.
+
+### Core Transformer Primitives (`ai_core`)
+- **Normalizations & Positional Encodings (`normalization.hpp`, `positional.hpp`):** `LayerNorm`, `RMSNorm`, `SinusoidalPositionalEncoding`, and stateless pairwise `RotaryPositionalEmbedding` (`RoPE`) with `double`-precision precomputation and reductions.
+- **Attention, FFN & Pre-Norm Blocks (`mha.hpp`, `transformer.hpp`):** `ScaledDotProductAttention` (strict causal and `<pad>` mask isolation, native Grouped-Query Attention, race-free dropout), `MultiHeadAttention` (fused QKV self-attention, separate cross-attention, optional RoPE, `position_offset` seam for Stage 5 `KVCache`), `FeedForward` (`GELU`), `SwiGLU`, `TransformerEncoderBlock`, and `TransformerDecoderBlock`.
+
+### Stage 4 Transformer (`models/04_transformer/`) & Shared Data (`models/common/`)
+- **Shared Sequence Tasks (`sequence_task_data.hpp/.cpp`):** Reproducible disjoint generators (`reverse`, `sort`, `add`), `.tsv`/`.txt` loader (`file`), `encode_vocab_bytes_hex`, and `split_decoder_targets` shared between `ai_rnn` and `ai_transformer`.
+- **Configurable Architectures (`transformer_model.hpp`):** `EncoderDecoderTransformer` (Pre-Norm encoder + causal/cross-attention decoder) and `DecoderOnlyTransformer` (pure causal LM bridge to Stage 5) supporting `--norm layernorm|rmsnorm`, `--pos sinusoidal|rope`, `--ffn gelu|swiglu`, `--layers`, `--heads`, `--kv-heads` (GQA), `--d-model`, `--d-ff`, and `--dropout`.
+- **Training & CLI (`transformer_trainer.hpp`, `transformer_cli.hpp`, `ai_transformer`):** `AdamW` with two `ParamGroup`s strictly excluding biases and 1D norm weights from `weight_decay`, per-step `WarmupCosineLR`, `clip_grad_norm`, throughput reporting (`tok/s` and `s/epoch`), full `AICP` v1 checkpointing (model, optimizer, scheduler, metadata + `vocab_bytes_hex`), and deterministic greedy decoding.
+
 ## Repository Structure
 
 ```text
@@ -69,7 +82,7 @@ ai-from-scratch/
 ├── CMakeLists.txt          # Root configuration (C++20, Eigen3, CTest, SIMD/OpenMP options)
 ├── Doxyfile                # Strict public-header Doxygen check (WARN_AS_ERROR = YES)
 ├── README.md
-├── docs/specs/             # Spec-First architectural contracts (23 implemented specs)
+├── docs/specs/             # Spec-First architectural contracts (25 implemented specs)
 ├── benchmarks/             # Optional ai_bench micro-benchmark executable (AI_BUILD_BENCHMARKS)
 │   ├── CMakeLists.txt
 │   └── main.cpp
@@ -79,16 +92,16 @@ ai-from-scratch/
 │   └── src/                # Implementation
 ├── models/                 # Stage executables and libraries
 │   ├── CMakeLists.txt
-│   ├── common/             # Shared CLI and SplitMix32 seed helpers (ai_models_common)
+│   ├── common/             # Shared CLI, SplitMix32 seed, and sequence task helpers (ai_models_common)
 │   ├── 01_mlp/             # Stage 1 configurable MLP library and CLI (ai_mlp_lib, ai_mlp)
 │   ├── 02_cnn/             # Stage 2 configurable CNN library and CLI (ai_cnn_lib, ai_cnn)
 │   ├── 03_rnn_attention/   # Stage 3 RNN + Attention library and CLI (ai_rnn_lib, ai_rnn)
-│   ├── 04_transformer/
+│   ├── 04_transformer/     # Stage 4 Transformer library and CLI (ai_transformer_lib, ai_transformer)
 │   └── 05_mini_llm/
 ├── tests/                  # CTest unit, finite-difference gradient, and E2E suites
 │   ├── CMakeLists.txt
 │   ├── test_utils.hpp      # Shared minimal test assertion macros (AI_CHECK / AI_CHECK_MSG)
-│   └── test_*.cpp          # 34 test suites (28 core + 2 Stage 1 MLP + 2 Stage 2 CNN + 2 Stage 3 RNN)
+│   └── test_*.cpp          # 40 test suites (32 core + 2 MLP + 2 CNN + 2 RNN + 2 Transformer)
 └── data/                   # Local datasets (gitignored except data/.gitkeep)
 ```
 
@@ -361,6 +374,80 @@ Measured locally in `Release` with `-DAI_ENABLE_NATIVE_ARCH=ON` (GNU 14.2.0 MinG
 
 - **Observation:** Multi-digit addition (`add`, `1..3` digit operands = `10^6` possible pairs) clearly overfits with only `512` default training examples (`train_loss=0.1739` vs `val_loss=2.4156`), while `reverse`, `sort`, and `classify` generalize strongly on disjoint splits.
 
+## Stage 4 Transformer User Guide (`ai_transformer`)
+
+### 1. Architectures & Options
+- **`encoder_decoder`:** Pre-Norm Transformer encoder stack + Pre-Norm causal/cross-attention decoder stack for `reverse`, `sort`, `add`, and `.tsv`/`.txt` (`file`) tasks.
+- **`decoder_only`:** Pure causal Pre-Norm decoder modeling packed sequences (`src + <eos> + <bos> + tgt + <eos>`) as the direct bridge to Stage 5 Mini-LLM.
+- **Training setup:** `AdamW` with two `ParamGroup`s (excluding biases and 1D normalization weights `gamma`/`beta` from `weight_decay`), per-step `WarmupCosineLR`, and global L2 `clip_grad_norm`.
+
+### 2. Running Examples
+
+```bash
+# 1. Encoder-Decoder Transformer (classic Vaswani: LayerNorm + Sinusoidal + GELU) on sort
+./build/models/04_transformer/ai_transformer --task sort --arch encoder_decoder --norm layernorm --pos sinusoidal --ffn gelu --layers 2 --heads 4 --d-model 32 --d-ff 64 --epochs 25 --lr 0.008
+
+# 2. Encoder-Decoder Transformer (modern: RMSNorm + RoPE + GQA + SwiGLU) saving AICP checkpoint
+./build/models/04_transformer/ai_transformer --task reverse --arch encoder_decoder --norm rmsnorm --pos rope --ffn swiglu --layers 2 --heads 4 --kv-heads 2 --d-model 32 --d-ff 64 --epochs 25 --lr 0.008 --save-checkpoint tr_ed.aicp
+
+# 3. Resume training (validates all architecture metadata, vocab_bytes_hex, optimizer, and WarmupCosineLR)
+./build/models/04_transformer/ai_transformer --task reverse --arch encoder_decoder --norm rmsnorm --pos rope --ffn swiglu --layers 2 --heads 4 --kv-heads 2 --d-model 32 --d-ff 64 --epochs 5 --resume tr_ed.aicp
+
+# 4. Decoder-Only causal sequence modeling on reverse
+./build/models/04_transformer/ai_transformer --task reverse --arch decoder_only --norm layernorm --pos sinusoidal --ffn gelu --layers 2 --heads 4 --d-model 32 --d-ff 64 --epochs 25 --lr 0.008
+
+# 5. Custom tab-separated dataset
+./build/models/04_transformer/ai_transformer --task file --data-file pairs.tsv --epochs 20
+```
+
+*(On Windows PowerShell/CMD, invoke `.\build\models\04_transformer\ai_transformer.exe`.)*
+
+### 3. CLI Options Reference
+
+| Category | Flag | Default | Description |
+| :--- | :--- | :--- | :--- |
+| **Task & Data** | `--task <name>` | `reverse` | `reverse`, `sort`, `add`, or `file`. |
+| | `--data-file <path>` | — | Required `.tsv`/`.txt` input path when `--task file` (rejected otherwise). |
+| **Model** | `--arch <name>` | `encoder_decoder` | `encoder_decoder` or `decoder_only`. |
+| | `--norm <name>` | `layernorm` | `layernorm` or `rmsnorm`. |
+| | `--pos <name>` | `sinusoidal` | `sinusoidal` or `rope` (requires even `d_model / heads`). |
+| | `--ffn <name>` | `gelu` | `gelu` or `swiglu`. |
+| | `--layers <L>` | `2` | Block count per stack (`> 0`). |
+| | `--heads <H>` | `4` | Query attention heads (`d_model % heads == 0`). |
+| | `--kv-heads <H_kv>` | `0` (`= heads`) | Key/value heads for GQA (`heads % kv_heads == 0`). |
+| | `--d-model <D>` | `64` | Model width (`> 0`). |
+| | `--d-ff <D_ff>` | `128` | Feed-forward hidden width (`> 0`). |
+| | `--dropout <p>` | `0.0` | Dropout probability in `[0, 1)`. |
+| **Training & IO** | `--epochs <E>` | `25` | Epochs to run (`E` additional epochs when `--resume` is set). |
+| | `--batch-size <B>` | `32` | Mini-batch size (`> 0`). |
+| | `--lr <rate>` | `3e-3` | Peak `AdamW` learning rate (`>= 0`). |
+| | `--weight-decay <wd>` | `0.01` | Decoupled weight decay for 2D weight group (`>= 0`). |
+| | `--warmup-steps <W>` | `10%` total | Linear warmup steps (`>= 0`, `<= total_steps`). |
+| | `--clip-norm <M>` | `1.0` | Global L2 gradient clipping threshold (`> 0`). |
+| | `--save-checkpoint <path>` | — | Save best-loss `AICP` v1 checkpoint (model, optimizer, scheduler, metadata). |
+| | `--resume <path>` | — | Resume from checkpoint with strict metadata & vocabulary verification. |
+| | `--seed <S>` | `42` | Explicit deterministic RNG seed (`uint32`). |
+| | `-h`, `--help` | — | Print help message and exit. |
+
+### 4. Stage 3 vs Stage 4 Controlled Benchmark (`ai_rnn` vs `ai_transformer`)
+Measured locally in `Release` with `-DAI_ENABLE_NATIVE_ARCH=ON` (GNU 14.2.0 MinGW, identical `512 / 128 / 128` disjoint splits, lengths `2..6`, `batch_size=32`, `lr=0.008`, `seed=42`; `epochs=25` for `reverse`/`sort` and `epochs=30` for `add`; matched ~43k–51k parameter budget for `seq2seq` vs `encoder_decoder`). `epoch tok/s` divides exact active training tokens per epoch (`2,651` for `reverse`/`sort`, `1,887` for `add`, `5,302` for causal `decoder_only` `reverse`) by median full epoch wall-clock time including validation; Transformer train-only `tok/s` excludes validation. All loss and exact-match values report the final epoch (and final test split).
+
+| Task | Model / Config | Params | Med `s/epoch` | Epoch `tok/s` (Train-only) | Final Val Loss | Final Val Exact | Test Loss | Test Exact |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `reverse` | `ai_rnn` (`GRU+Bahdanau`, `h=64, e=32, TF=0.8`) | `48,590` | `0.036 s` | `73,639` (—) | `0.0010` | **`100.00%`** | `0.0010` | **`100.00%`** |
+| `reverse` | `ai_transformer` `ED` (`LN+Sin+GELU`, `2L, d=32, ff=64, h=4`) | `43,072` | `0.044 s` | `60,250` (`88,100`) | `0.0149` | `98.44%` | `0.0205` | `97.66%` |
+| `reverse` | `ai_transformer` `ED` (`RMS+Sin+SwiGLU`, `2L, d=32, ff=64, h=4`) | `50,880` | `0.046 s` | `57,630` (`85,459`) | `0.0177` | `98.44%` | `0.0320` | `94.53%` |
+| `reverse` | `ai_transformer` `ED` (`RMS+RoPE+SwiGLU`, `2L, d=32, ff=64, h=4`) | `50,880` | `0.050 s` | `53,020` (`78,876`) | `0.0662` | `87.50%` | `0.0496` | `90.62%` |
+| `reverse` | `ai_transformer` `DEC` (`LN+Sin+GELU`, `2L, d=32, ff=64, h=4`) | `17,600` | `0.044 s` | `120,500` (`185,024`) | `0.9149`\* | `95.31%` | `0.9345`\* | `92.19%` |
+| `sort` | `ai_rnn` (`GRU+Bahdanau`, `h=64, e=32, TF=0.8`) | `48,590` | `0.038 s` | `69,763` (—) | `0.0533` | `93.75%` | `0.0534` | `91.41%` |
+| `sort` | `ai_transformer` `ED` (`LN+Sin+GELU`, `2L, d=32, ff=64, h=4`) | `43,072` | `0.044 s` | `60,250` (`88,933`) | `0.0054` | **`99.22%`** | `0.0064` | **`99.22%`** |
+| `sort` | `ai_transformer` `ED` (`RMS+RoPE+SwiGLU`, `2L, d=32, ff=64, h=4`) | `50,880` | `0.048 s` | `55,229` (`81,892`) | `0.0163` | `97.66%` | `0.0102` | **`99.22%`** |
+| `add` | `ai_rnn` (`GRU+Bahdanau`, `h=64, e=32, TF=0.8`) | `48,783` | `0.033 s` | `57,182` (—) | `2.4970` | `2.34%` | `2.4367` | **`3.91%`** |
+| `add` | `ai_transformer` `ED` (`LN+Sin+GELU`, `2L, d=32, ff=64, h=4`) | `43,168` | `0.038 s` | `49,658` (`67,737`) | `2.9538` | `8.59%` | `3.0424` | `2.34%` |
+
+- **\*Decoder-only loss note:** `decoder_only` computes pure causal next-token loss over both the random input digits and deterministic reversed completion (`src + <eos> + <bos> + tgt + <eos>`), so random source digits impose an irreducible floor (~`0.9` average cross-entropy) even while greedy exact-match reaches `95.31%` val / `92.19%` test with only `17,600` parameters.
+- **Takeaway:** With matched ~43k–51k parameters, `ai_transformer` decisively outperforms `ai_rnn` on `sort` (**`99.22%`** vs `91.41%` test exact match) and matches closely on `reverse`, while `ai_rnn` runs ~13–18% faster per epoch on these very short sequences (`T <= 6`) because greedy validation in Stage 4 recomputes causal prefixes without a `KVCache` (planned for Stage 5). Both models overfit `add` at `512` default samples (`10^6` possible operand pairs).
+
 ## Core Micro-Benchmark Baseline (`ai_bench`)
 
 Traceable baseline measured locally on **AMD Ryzen 5 7535HS** (6 cores / 12 logical threads), **MinGW-W64 GNU 14.2.0**, `Release` with `-DAI_ENABLE_NATIVE_ARCH=ON`, **3 independent runs per configuration** (`ai_bench` reports internal median latency per run via `std::chrono::steady_clock`).
@@ -406,10 +493,10 @@ cmake --build build/bench_native_omp --target ai_bench --parallel
 ## Testing & Quality Tooling
 
 ```bash
-# Run all 34 unit, gradient-check, and E2E tests (MLP, CNN, RNN)
+# Run all 40 unit, gradient-check, and E2E tests (MLP, CNN, RNN, Transformer)
 ctest --test-dir build --output-on-failure
 
-# Verify core-only build without model executables (28 core test suites)
+# Verify core-only build without model executables (32 core test suites)
 cmake -B build-core -DCMAKE_BUILD_TYPE=Release -DAI_BUILD_MODELS=OFF
 cmake --build build-core --parallel
 ctest --test-dir build-core --output-on-failure
