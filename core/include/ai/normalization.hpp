@@ -1,6 +1,7 @@
 /**
  * @file normalization.hpp
- * @brief 2D spatial batch normalization layer over contiguous Row-Major NCHW tensors.
+ * @brief Spatial batch normalization (BatchNorm2D) and last-axis normalizations
+ *        (LayerNorm, RMSNorm) over Row-Major Tensors.
  */
 
 #pragma once
@@ -151,6 +152,187 @@ private:
     std::vector<double> inv_std_scratch_;
     TensorShape cached_shape_;
     bool last_forward_was_training_{false};
+};
+
+/**
+ * @brief Layer normalization operating over the trailing feature dimension D.
+ *
+ * Views any non-empty rank >= 1 Tensor as a contiguous Row-Major matrix `(N_leading, D)`
+ * and normalizes each row using IEEE-754 `double`-precision mean and two-pass centered
+ * variance. Supports optional learnable per-feature affine parameters `gamma` (initialized
+ * to 1.0f) and `beta` (initialized to 0.0f). Maintains no running-statistics buffers.
+ *
+ * Inherits non-copyable, non-movable semantics from Module so Parameter addresses remain stable.
+ */
+class LayerNorm final : public Module {
+public:
+    /**
+     * @brief Constructs a LayerNorm layer over the last tensor dimension.
+     * @param normalized_dim Expected trailing feature width D (must be > 0).
+     * @param eps Positive stability constant added to variance (must be finite and > 0.0f).
+     * @param use_affine Whether to allocate trainable `gamma` and `beta` parameters.
+     * @throws std::invalid_argument If normalized_dim <= 0 or eps is non-finite or <= 0.0f.
+     */
+    explicit LayerNorm(Eigen::Index normalized_dim, float eps = 1e-5f, bool use_affine = true);
+
+    /**
+     * @brief Normalizes each trailing-dimension slice in double precision.
+     * @param input Non-empty Tensor of rank >= 1 with `dim(rank - 1) == normalized_dim()`.
+     * @return Contiguous Row-Major output Tensor matching `input.shape()`.
+     * @throws std::invalid_argument If input is empty or trailing dim != normalized_dim().
+     * @throws std::logic_error If affine parameters violate shape/contiguity invariants.
+     */
+    Tensor forward(const Tensor& input) override;
+
+    /**
+     * @brief Computes analytical input gradients and accumulates affine parameter gradients.
+     * @param grad_output Upstream gradient Tensor matching the last grad-enabled forward() shape.
+     * @return Contiguous Row-Major input gradient Tensor matching the forward input shape.
+     * @throws std::logic_error If called before a grad-enabled forward(), or if cached state or
+     *         affine parameter invariants fail (validated atomically before mutating gradients).
+     * @throws std::invalid_argument If grad_output.shape() differs from cached output shape.
+     */
+    Tensor backward(const Tensor& grad_output) override;
+
+    /**
+     * @brief Returns mutable non-owning pointers to owned trainable affine parameters.
+     * @return `{&gamma_, &beta_}` when has_affine() is true; empty otherwise.
+     */
+    [[nodiscard]] std::vector<Parameter*> parameters() override;
+
+    /**
+     * @brief Returns named non-owning pointers to owned trainable affine parameters.
+     * @return `{{"gamma", &gamma_}, {"beta", &beta_}}` when has_affine(); empty otherwise.
+     */
+    [[nodiscard]] std::vector<NamedParameter> named_parameters() override;
+
+    /**
+     * @brief Returns the configured trailing feature dimension D.
+     * @return Normalized dimension width D.
+     */
+    [[nodiscard]] Eigen::Index normalized_dim() const noexcept;
+
+    /**
+     * @brief Returns the numerical stability constant added to variance.
+     * @return Positive finite epsilon value.
+     */
+    [[nodiscard]] float eps() const noexcept;
+
+    /**
+     * @brief Reports whether learnable `gamma` and `beta` parameters are enabled.
+     * @return True if affine parameters are allocated; false otherwise.
+     */
+    [[nodiscard]] bool has_affine() const noexcept;
+
+    /**
+     * @brief Returns read-only access to `gamma` of shape `(normalized_dim)`, or empty if non-affine.
+     * @return Const reference to the `gamma` Parameter.
+     */
+    [[nodiscard]] const Parameter& gamma() const noexcept;
+
+    /**
+     * @brief Returns read-only access to `beta` of shape `(normalized_dim)`, or empty if non-affine.
+     * @return Const reference to the `beta` Parameter.
+     */
+    [[nodiscard]] const Parameter& beta() const noexcept;
+
+private:
+    Eigen::Index normalized_dim_;
+    float eps_;
+    bool use_affine_;
+    Parameter gamma_;
+    Parameter beta_;
+    Tensor cached_x_hat_;
+    std::vector<double> cached_inv_std_;
+    std::vector<double> dgamma_scratch_;
+    std::vector<double> dbeta_scratch_;
+    TensorShape cached_shape_;
+};
+
+/**
+ * @brief Root Mean Square Layer Normalization (RMSNorm) over the trailing feature dimension D.
+ *
+ * Views any non-empty rank >= 1 Tensor as `(N_leading, D)` and scales each row by
+ * `1 / sqrt(mean(x^2) + eps)` accumulated in IEEE-754 `double` precision (cast before squaring
+ * to avoid float overflow). Supports an optional learnable scale `gamma` (no bias `beta`).
+ *
+ * Inherits non-copyable, non-movable semantics from Module so Parameter addresses remain stable.
+ */
+class RMSNorm final : public Module {
+public:
+    /**
+     * @brief Constructs an RMSNorm layer over the last tensor dimension.
+     * @param normalized_dim Expected trailing feature width D (must be > 0).
+     * @param eps Positive stability constant added to mean square (must be finite and > 0.0f).
+     * @param use_affine Whether to allocate the trainable `gamma` scale parameter.
+     * @throws std::invalid_argument If normalized_dim <= 0 or eps is non-finite or <= 0.0f.
+     */
+    explicit RMSNorm(Eigen::Index normalized_dim, float eps = 1e-6f, bool use_affine = true);
+
+    /**
+     * @brief Applies RMS normalization along the trailing dimension in double precision.
+     * @param input Non-empty Tensor of rank >= 1 with `dim(rank - 1) == normalized_dim()`.
+     * @return Contiguous Row-Major output Tensor matching `input.shape()`.
+     * @throws std::invalid_argument If input is empty or trailing dim != normalized_dim().
+     * @throws std::logic_error If the affine `gamma` parameter violates shape/contiguity invariants.
+     */
+    Tensor forward(const Tensor& input) override;
+
+    /**
+     * @brief Computes analytical input gradients and accumulates `gamma` gradient when affine.
+     * @param grad_output Upstream gradient Tensor matching the last grad-enabled forward() shape.
+     * @return Contiguous Row-Major input gradient Tensor matching the forward input shape.
+     * @throws std::logic_error If called before a grad-enabled forward(), or if cached state or
+     *         `gamma` invariants fail (validated atomically before mutating gradients).
+     * @throws std::invalid_argument If grad_output.shape() differs from cached output shape.
+     */
+    Tensor backward(const Tensor& grad_output) override;
+
+    /**
+     * @brief Returns mutable non-owning pointers to owned trainable parameters.
+     * @return `{&gamma_}` when has_affine() is true; empty otherwise.
+     */
+    [[nodiscard]] std::vector<Parameter*> parameters() override;
+
+    /**
+     * @brief Returns named non-owning pointers to owned trainable parameters.
+     * @return `{{"gamma", &gamma_}}` when has_affine() is true; empty otherwise.
+     */
+    [[nodiscard]] std::vector<NamedParameter> named_parameters() override;
+
+    /**
+     * @brief Returns the configured trailing feature dimension D.
+     * @return Normalized dimension width D.
+     */
+    [[nodiscard]] Eigen::Index normalized_dim() const noexcept;
+
+    /**
+     * @brief Returns the numerical stability constant added to mean square.
+     * @return Positive finite epsilon value.
+     */
+    [[nodiscard]] float eps() const noexcept;
+
+    /**
+     * @brief Reports whether the learnable `gamma` scale parameter is enabled.
+     * @return True if `gamma` is allocated; false otherwise.
+     */
+    [[nodiscard]] bool has_affine() const noexcept;
+
+    /**
+     * @brief Returns read-only access to `gamma` of shape `(normalized_dim)`, or empty if non-affine.
+     * @return Const reference to the `gamma` Parameter.
+     */
+    [[nodiscard]] const Parameter& gamma() const noexcept;
+
+private:
+    Eigen::Index normalized_dim_;
+    float eps_;
+    bool use_affine_;
+    Parameter gamma_;
+    Tensor cached_x_hat_;
+    std::vector<double> cached_inv_rms_;
+    std::vector<double> dgamma_scratch_;
+    TensorShape cached_shape_;
 };
 
 }  // namespace ai

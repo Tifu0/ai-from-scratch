@@ -1,0 +1,386 @@
+#include "ai/normalization.hpp"
+#include "ai/tensor.hpp"
+#include "grad_check.hpp"
+#include "test_utils.hpp"
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <random>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+ai::Tensor make_random_tensor(const ai::TensorShape& shape,
+                              std::uint32_t seed,
+                              float low = -1.5f,
+                              float high = 1.5f) {
+    ai::Tensor t(shape);
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(low, high);
+    float* ptr = t.data();
+    for (std::size_t i = 0; i < t.numel(); ++i) {
+        ptr[i] = dist(rng);
+    }
+    return t;
+}
+
+bool all_finite(const ai::Tensor& t) {
+    const ai::Tensor tc = t.contiguous();
+    const float* p = tc.data();
+    for (std::size_t i = 0; i < tc.numel(); ++i) {
+        if (!std::isfinite(p[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void test_layernorm_init_and_metadata() {
+    ai::LayerNorm ln_aff(4, 1e-5f, true);
+    AI_CHECK(ln_aff.normalized_dim() == 4);
+    AI_CHECK(ai::test::approx_equal(ln_aff.eps(), 1e-5f, 1e-12f));
+    AI_CHECK(ln_aff.has_affine());
+    AI_CHECK(ln_aff.parameters().size() == 2);
+    AI_CHECK(ln_aff.buffers().empty());
+    const auto named = ln_aff.named_parameters();
+    AI_CHECK(named.size() == 2);
+    AI_CHECK(named[0].first == "gamma" && named[0].second == &ln_aff.gamma());
+    AI_CHECK(named[1].first == "beta" && named[1].second == &ln_aff.beta());
+    for (std::size_t i = 0; i < 4; ++i) {
+        AI_CHECK(ln_aff.gamma().data.at({i}) == 1.0f);
+        AI_CHECK(ln_aff.beta().data.at({i}) == 0.0f);
+    }
+
+    ai::LayerNorm ln_noaff(4, 1e-5f, false);
+    AI_CHECK(!ln_noaff.has_affine());
+    AI_CHECK(ln_noaff.parameters().empty());
+    AI_CHECK(ln_noaff.named_parameters().empty());
+    AI_CHECK(ln_noaff.buffers().empty());
+    AI_CHECK(ln_noaff.gamma().empty());
+    AI_CHECK(ln_noaff.beta().empty());
+}
+
+void test_rmsnorm_init_and_metadata() {
+    ai::RMSNorm rms_aff(5, 1e-6f, true);
+    AI_CHECK(rms_aff.normalized_dim() == 5);
+    AI_CHECK(ai::test::approx_equal(rms_aff.eps(), 1e-6f, 1e-12f));
+    AI_CHECK(rms_aff.has_affine());
+    AI_CHECK(rms_aff.parameters().size() == 1);
+    AI_CHECK(rms_aff.buffers().empty());
+    const auto named = rms_aff.named_parameters();
+    AI_CHECK(named.size() == 1);
+    AI_CHECK(named[0].first == "gamma" && named[0].second == &rms_aff.gamma());
+    for (std::size_t i = 0; i < 5; ++i) {
+        AI_CHECK(rms_aff.gamma().data.at({i}) == 1.0f);
+    }
+
+    ai::RMSNorm rms_noaff(5, 1e-6f, false);
+    AI_CHECK(!rms_noaff.has_affine());
+    AI_CHECK(rms_noaff.parameters().empty());
+    AI_CHECK(rms_noaff.named_parameters().empty());
+    AI_CHECK(rms_noaff.gamma().empty());
+}
+
+void test_shapes_and_d_equals_1() {
+    const std::vector<ai::TensorShape> shapes = {
+        ai::TensorShape({6}),
+        ai::TensorShape({3, 6}),
+        ai::TensorShape({2, 4, 6}),
+        ai::TensorShape({2, 2, 3, 6}),
+    };
+    for (std::size_t idx = 0; idx < shapes.size(); ++idx) {
+        const auto& shape = shapes[idx];
+        const ai::Tensor x = make_random_tensor(shape, 100U + static_cast<std::uint32_t>(idx));
+        ai::LayerNorm ln(6);
+        ai::RMSNorm rms(6);
+        const ai::Tensor y_ln = ln.forward(x);
+        const ai::Tensor y_rms = rms.forward(x);
+        AI_CHECK(y_ln.shape() == shape && y_ln.is_contiguous());
+        AI_CHECK(y_rms.shape() == shape && y_rms.is_contiguous());
+        const ai::Tensor dy = make_random_tensor(shape, 200U + static_cast<std::uint32_t>(idx));
+        AI_CHECK(ln.backward(dy).shape() == shape);
+        AI_CHECK(rms.backward(dy).shape() == shape);
+
+        // Verify LayerNorm row mean == 0 and variance ~= 1, RMSNorm RMS ~= 1
+        const auto y_ln_mat =
+            y_ln.as_row_major_matrix(static_cast<Eigen::Index>(y_ln.numel() / 6), 6);
+        const auto y_rms_mat =
+            y_rms.as_row_major_matrix(static_cast<Eigen::Index>(y_rms.numel() / 6), 6);
+        for (Eigen::Index r = 0; r < y_ln_mat.rows(); ++r) {
+            const double mean = y_ln_mat.row(r).cast<double>().mean();
+            const double var = (y_ln_mat.row(r).array().cast<double>() - mean).square().mean();
+            const double ms = y_rms_mat.row(r).array().cast<double>().square().mean();
+            AI_CHECK(ai::test::approx_equal_double(mean, 0.0, 1e-5));
+            AI_CHECK(ai::test::approx_equal_double(var, 1.0, 1e-4));
+            AI_CHECK(ai::test::approx_equal_double(ms, 1.0, 1e-4));
+        }
+    }
+
+    // D == 1 edge case
+    ai::LayerNorm ln1(1, 1e-5f, true);
+    const_cast<ai::Tensor&>(ln1.gamma().data).at({0}) = 3.0f;
+    const_cast<ai::Tensor&>(ln1.beta().data).at({0}) = -2.0f;
+    const ai::Tensor x1(ai::TensorShape({2, 1}), std::vector<float>{5.0f, -7.0f});
+    const ai::Tensor y1 = ln1.forward(x1);
+    AI_CHECK(ai::test::approx_equal(y1.at({0, 0}), -2.0f, 1e-6f));
+    AI_CHECK(ai::test::approx_equal(y1.at({1, 0}), -2.0f, 1e-6f));
+    const ai::Tensor dy1(ai::TensorShape({2, 1}), std::vector<float>{1.5f, 2.5f});
+    const ai::Tensor dx1 = ln1.backward(dy1);
+    AI_CHECK(ai::test::approx_equal(dx1.at({0, 0}), 0.0f, 1e-6f));
+    AI_CHECK(ai::test::approx_equal(dx1.at({1, 0}), 0.0f, 1e-6f));
+    AI_CHECK(ai::test::approx_equal(ln1.gamma().grad.at({0}), 0.0f, 1e-6f));
+    AI_CHECK(ai::test::approx_equal(ln1.beta().grad.at({0}), 4.0f, 1e-6f));
+}
+
+void test_numerical_stability() {
+    // Large constant offset for LayerNorm (two-pass double variance prevents cancellation)
+    const ai::Tensor base = make_random_tensor(ai::TensorShape({2, 8}), 301U, -1.0f, 1.0f);
+    ai::Tensor shifted(ai::TensorShape({2, 8}));
+    for (std::size_t i = 0; i < base.numel(); ++i) {
+        shifted.data()[i] = 1e5f + base.data()[i];
+    }
+    ai::LayerNorm ln(8, 1e-5f, false);
+    const ai::Tensor y_base = ln.forward(base);
+    const ai::Tensor y_shifted = ln.forward(shifted);
+    AI_CHECK(all_finite(y_shifted));
+    AI_CHECK(ai::test::tensors_approx_equal(y_base, y_shifted, 2e-2f, 2e-2f));
+
+    // Large magnitude for RMSNorm (cast to double before squaring prevents float overflow)
+    const ai::Tensor big(
+        ai::TensorShape({2, 4}),
+        std::vector<float>{1e20f, -2e20f, 3e20f, -1e20f, 5e19f, 5e19f, -5e19f, 5e19f});
+    ai::RMSNorm rms(4, 1e-6f, false);
+    const ai::Tensor y_big = rms.forward(big);
+    AI_CHECK(all_finite(y_big));
+    const ai::Tensor dy_big = make_random_tensor(ai::TensorShape({2, 4}), 302U);
+    const ai::Tensor dx_big = rms.backward(dy_big);
+    AI_CHECK(all_finite(dx_big));
+}
+
+void test_non_contiguous_no_grad_and_accumulation() {
+    const ai::Tensor raw = make_random_tensor(ai::TensorShape({2, 5, 3}), 401U);
+    const ai::Tensor view = raw.permute({0, 2, 1});
+    AI_CHECK(!view.is_contiguous());
+
+    ai::LayerNorm ln(5);
+    ai::RMSNorm rms(5);
+    const ai::Tensor ln_view = ln.forward(view);
+    const ai::Tensor ln_contig = ln.forward(view.contiguous());
+    AI_CHECK(ai::test::tensors_approx_equal(ln_view, ln_contig, 1e-6f, 0.0f));
+
+    const ai::Tensor rms_view = rms.forward(view);
+    const ai::Tensor rms_contig = rms.forward(view.contiguous());
+    AI_CHECK(ai::test::tensors_approx_equal(rms_view, rms_contig, 1e-6f, 0.0f));
+
+    // NoGradGuard does not populate cache
+    {
+        ai::LayerNorm fresh_ln(5);
+        ai::RMSNorm fresh_rms(5);
+        {
+            ai::NoGradGuard guard;
+            AI_CHECK(fresh_ln.forward(view).shape() == view.shape());
+            AI_CHECK(fresh_rms.forward(view).shape() == view.shape());
+        }
+        const ai::Tensor dy = make_random_tensor(view.shape(), 402U);
+        ai::test::expect_throws<std::logic_error>(
+            [&] { static_cast<void>(fresh_ln.backward(dy)); },
+            "LayerNorm backward after NoGradGuard must throw");
+        ai::test::expect_throws<std::logic_error>(
+            [&] { static_cast<void>(fresh_rms.backward(dy)); },
+            "RMSNorm backward after NoGradGuard must throw");
+    }
+
+    // Additive gradient accumulation & zero_grad
+    const ai::Tensor dy1 = make_random_tensor(view.shape(), 403U);
+    const ai::Tensor dy2 = make_random_tensor(view.shape(), 404U);
+    ln.zero_grad();
+    static_cast<void>(ln.forward(view));
+    static_cast<void>(ln.backward(dy1));
+    const ai::Tensor dg1 = ln.gamma().grad.clone();
+    const ai::Tensor db1 = ln.beta().grad.clone();
+    static_cast<void>(ln.backward(dy2));
+    for (std::size_t i = 0; i < 5; ++i) {
+        AI_CHECK(ln.gamma().grad.at({i}) != dg1.at({i}));
+        AI_CHECK(ln.beta().grad.at({i}) != db1.at({i}));
+    }
+    ln.zero_grad();
+    for (std::size_t i = 0; i < 5; ++i) {
+        AI_CHECK(ln.gamma().grad.at({i}) == 0.0f);
+        AI_CHECK(ln.beta().grad.at({i}) == 0.0f);
+    }
+}
+
+void test_error_paths() {
+    const float nan_v = std::numeric_limits<float>::quiet_NaN();
+    const float inf_v = std::numeric_limits<float>::infinity();
+
+    ai::test::expect_throws<std::invalid_argument>([] { ai::LayerNorm ln(0); },
+                                                   "LayerNorm dim <= 0 must throw");
+    ai::test::expect_throws<std::invalid_argument>([] { ai::LayerNorm ln(4, 0.0f); },
+                                                   "LayerNorm eps <= 0 must throw");
+    ai::test::expect_throws<std::invalid_argument>([&] { ai::LayerNorm ln(4, nan_v); },
+                                                   "LayerNorm NaN eps must throw");
+    ai::test::expect_throws<std::invalid_argument>([&] { ai::LayerNorm ln(4, inf_v); },
+                                                   "LayerNorm Inf eps must throw");
+
+    ai::test::expect_throws<std::invalid_argument>([] { ai::RMSNorm rms(0); },
+                                                   "RMSNorm dim <= 0 must throw");
+    ai::test::expect_throws<std::invalid_argument>([] { ai::RMSNorm rms(4, -1e-6f); },
+                                                   "RMSNorm negative eps must throw");
+    ai::test::expect_throws<std::invalid_argument>([&] { ai::RMSNorm rms(4, nan_v); },
+                                                   "RMSNorm NaN eps must throw");
+
+    ai::LayerNorm ln(4);
+    ai::RMSNorm rms(4);
+    ai::test::expect_throws<std::invalid_argument>(
+        [&] { static_cast<void>(ln.forward(ai::Tensor())); }, "LayerNorm empty input must throw");
+    ai::test::expect_throws<std::invalid_argument>(
+        [&] { static_cast<void>(ln.forward(ai::Tensor(ai::TensorShape({2, 3})))); },
+        "LayerNorm wrong dim must throw");
+    ai::test::expect_throws<std::logic_error>(
+        [&] { static_cast<void>(ln.backward(ai::Tensor(ai::TensorShape({2, 4})))); },
+        "LayerNorm backward before forward must throw");
+    ai::test::expect_throws<std::invalid_argument>(
+        [&] { static_cast<void>(rms.forward(ai::Tensor())); }, "RMSNorm empty input must throw");
+    ai::test::expect_throws<std::invalid_argument>(
+        [&] { static_cast<void>(rms.forward(ai::Tensor(ai::TensorShape({2, 3})))); },
+        "RMSNorm wrong dim must throw");
+    ai::test::expect_throws<std::logic_error>(
+        [&] { static_cast<void>(rms.backward(ai::Tensor(ai::TensorShape({2, 4})))); },
+        "RMSNorm backward before forward must throw");
+
+    const ai::Tensor x = make_random_tensor(ai::TensorShape({2, 4}), 501U);
+    static_cast<void>(ln.forward(x));
+    static_cast<void>(rms.forward(x));
+    ai::test::expect_throws<std::invalid_argument>(
+        [&] { static_cast<void>(ln.backward(ai::Tensor(ai::TensorShape({2, 5})))); },
+        "LayerNorm backward shape mismatch must throw");
+    ai::test::expect_throws<std::invalid_argument>(
+        [&] { static_cast<void>(rms.backward(ai::Tensor(ai::TensorShape({2, 5})))); },
+        "RMSNorm backward shape mismatch must throw");
+}
+
+void test_atomic_parameter_validation() {
+    ai::LayerNorm ln(4);
+    const ai::Tensor x = make_random_tensor(ai::TensorShape({2, 4}), 601U);
+    const ai::Tensor dy = make_random_tensor(ai::TensorShape({2, 4}), 602U);
+    static_cast<void>(ln.forward(x));
+    auto& beta_mut = const_cast<ai::Parameter&>(ln.beta());
+    beta_mut.grad = ai::Tensor(ai::TensorShape({2}));  // corrupt shape
+    const ai::Tensor gamma_grad_before = ln.gamma().grad.clone();
+    ai::test::expect_throws<std::logic_error>([&] { static_cast<void>(ln.backward(dy)); },
+                                              "LayerNorm backward with corrupted beta must throw");
+    AI_CHECK(ai::test::tensors_approx_equal(ln.gamma().grad, gamma_grad_before, 0.0f, 0.0f));
+}
+
+void test_finite_difference_gradients() {
+    const ai::TensorShape shape({2, 3, 5});
+    const ai::Tensor weights = make_random_tensor(shape, 701U, -1.0f, 1.0f);
+
+    // LayerNorm affine
+    {
+        ai::LayerNorm ln(5, 1e-4f, true);
+        ai::Tensor gamma_init = make_random_tensor(ai::TensorShape({5}), 702U, 0.5f, 1.5f);
+        ai::Tensor beta_init = make_random_tensor(ai::TensorShape({5}), 703U, -0.5f, 0.5f);
+        const_cast<ai::Tensor&>(ln.gamma().data).copy_from(gamma_init);
+        const_cast<ai::Tensor&>(ln.beta().data).copy_from(beta_init);
+        ai::Tensor x = make_random_tensor(shape, 704U, -1.0f, 1.0f);
+
+        ln.zero_grad();
+        const ai::Tensor y = ln.forward(x);
+        const ai::Tensor dx = ln.backward(weights);
+        const ai::Tensor dgamma = ln.gamma().grad.clone();
+        const ai::Tensor dbeta = ln.beta().grad.clone();
+
+        auto eval_loss = [&]() {
+            ai::NoGradGuard guard;
+            return ai::test::weighted_loss(ln.forward(x), weights);
+        };
+        ai::test::check_finite_diff(x, dx, eval_loss, 1e-3f, 1e-3f, 2e-3f, "LayerNorm dX");
+        ai::test::check_finite_diff(const_cast<ai::Tensor&>(ln.gamma().data),
+                                    dgamma,
+                                    eval_loss,
+                                    1e-3f,
+                                    1e-3f,
+                                    2e-3f,
+                                    "LayerNorm dgamma");
+        ai::test::check_finite_diff(const_cast<ai::Tensor&>(ln.beta().data),
+                                    dbeta,
+                                    eval_loss,
+                                    1e-3f,
+                                    1e-3f,
+                                    2e-3f,
+                                    "LayerNorm dbeta");
+    }
+
+    // LayerNorm non-affine
+    {
+        ai::LayerNorm ln(5, 1e-4f, false);
+        ai::Tensor x = make_random_tensor(shape, 705U, -1.0f, 1.0f);
+        const ai::Tensor y = ln.forward(x);
+        static_cast<void>(y);
+        const ai::Tensor dx = ln.backward(weights);
+        auto eval_loss = [&]() {
+            ai::NoGradGuard guard;
+            return ai::test::weighted_loss(ln.forward(x), weights);
+        };
+        ai::test::check_finite_diff(
+            x, dx, eval_loss, 1e-3f, 1e-3f, 2e-3f, "LayerNorm non-affine dX");
+    }
+
+    // RMSNorm affine
+    {
+        ai::RMSNorm rms(5, 1e-4f, true);
+        const ai::Tensor gamma_init = make_random_tensor(ai::TensorShape({5}), 706U, 0.5f, 1.5f);
+        const_cast<ai::Tensor&>(rms.gamma().data).copy_from(gamma_init);
+        ai::Tensor x = make_random_tensor(shape, 707U, -1.0f, 1.0f);
+
+        rms.zero_grad();
+        static_cast<void>(rms.forward(x));
+        const ai::Tensor dx = rms.backward(weights);
+        const ai::Tensor dgamma = rms.gamma().grad.clone();
+
+        auto eval_loss = [&]() {
+            ai::NoGradGuard guard;
+            return ai::test::weighted_loss(rms.forward(x), weights);
+        };
+        ai::test::check_finite_diff(x, dx, eval_loss, 1e-3f, 1e-3f, 2e-3f, "RMSNorm dX");
+        ai::test::check_finite_diff(const_cast<ai::Tensor&>(rms.gamma().data),
+                                    dgamma,
+                                    eval_loss,
+                                    1e-3f,
+                                    1e-3f,
+                                    2e-3f,
+                                    "RMSNorm dgamma");
+    }
+
+    // RMSNorm non-affine
+    {
+        ai::RMSNorm rms(5, 1e-4f, false);
+        ai::Tensor x = make_random_tensor(shape, 708U, -1.0f, 1.0f);
+        static_cast<void>(rms.forward(x));
+        const ai::Tensor dx = rms.backward(weights);
+        auto eval_loss = [&]() {
+            ai::NoGradGuard guard;
+            return ai::test::weighted_loss(rms.forward(x), weights);
+        };
+        ai::test::check_finite_diff(x, dx, eval_loss, 1e-3f, 1e-3f, 2e-3f, "RMSNorm non-affine dX");
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_layernorm_init_and_metadata();
+    test_rmsnorm_init_and_metadata();
+    test_shapes_and_d_equals_1();
+    test_numerical_stability();
+    test_non_contiguous_no_grad_and_accumulation();
+    test_error_paths();
+    test_atomic_parameter_validation();
+    test_finite_difference_gradients();
+    return 0;
+}

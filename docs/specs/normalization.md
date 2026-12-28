@@ -15,7 +15,7 @@
   - Exact evaluation-mode normalization using frozen `running_mean` and `running_var` without mutating buffers, plus decoupled analytical backward gradients (supporting gradient checking and frozen-BN fine-tuning).
   - `NoGradGuard` compliance (skipping backward activation caching while respecting `is_training()` for running-statistics updates).
 - **Out of scope:**
-  - `LayerNorm`, `GroupNorm`, `InstanceNorm`, `BatchNorm1D`, `affine = false`, `track_running_stats = false`, or `num_batches_tracked` counters.
+  - `LayerNorm` and `RMSNorm` (specified separately in [transformer.md](transformer.md)), `GroupNorm`, `InstanceNorm`, `BatchNorm1D`, `affine = false`, `track_running_stats = false`, or `num_batches_tracked` counters.
 
 ## 2. Public API & Contracts
 Namespace: `ai` | Type: `class BatchNorm2D final : public Module`

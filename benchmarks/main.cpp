@@ -5,11 +5,13 @@
 #include "ai/embedding.hpp"
 #include "ai/linear.hpp"
 #include "ai/losses.hpp"
+#include "ai/mha.hpp"
 #include "ai/optimizers.hpp"
 #include "ai/rnn.hpp"
 #include "ai/sequential.hpp"
 #include "ai/spatial.hpp"
 #include "ai/tensor.hpp"
+#include "ai/transformer.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -566,6 +568,110 @@ double bench_conv2d() {
     return sink;
 }
 
+double bench_mha() {
+    double sink = 0.0;
+    constexpr std::size_t kBatch = 8;
+    constexpr std::size_t kSeq = 64;
+    constexpr std::size_t kDim = 256;
+    constexpr std::size_t kHeads = 8;
+    constexpr std::size_t kHeadDim = kDim / kHeads;
+
+    const ai::Tensor x = make_random_tensor(ai::TensorShape({kBatch, kSeq, kDim}), 1101U);
+    const ai::Tensor dy = make_random_tensor(ai::TensorShape({kBatch, kSeq, kDim}), 1102U);
+    const double b = static_cast<double>(kBatch);
+    const double t = static_cast<double>(kSeq);
+    const double d = static_cast<double>(kDim);
+    const double h = static_cast<double>(kHeads);
+    const double dk = static_cast<double>(kHeadDim);
+
+    for (std::size_t kv_heads : {kHeads, std::size_t{2}}) {
+        const double h_kv = static_cast<double>(kv_heads);
+        ai::MultiHeadAttention mha(ai::MultiHeadAttentionConfig{
+            .embed_dim = static_cast<Eigen::Index>(kDim),
+            .n_heads = static_cast<Eigen::Index>(kHeads),
+            .n_kv_heads = static_cast<Eigen::Index>(kv_heads),
+            .is_causal = true,
+            .use_bias = false,
+            .use_rope = true,
+            .rope_max_seq_len = static_cast<Eigen::Index>(kSeq),
+            .seed = 1111U + static_cast<std::uint32_t>(kv_heads),
+        });
+        static_cast<void>(mha.forward(x));
+
+        const double qkv_dim = (h + 2.0 * h_kv) * dk;
+        const double proj_flops = 2.0 * b * t * d * (qkv_dim + d);
+        // Causal attention evaluates roughly half of the (T x T) score and context pairs.
+        const double attn_flops = 2.0 * b * h * t * t * dk;
+        const double fwd_flops = proj_flops + attn_flops;
+        const std::string tag = (kv_heads == kHeads) ? "MHA causal RoPE (8,64,256,H=8)"
+                                                     : "GQA causal RoPE (8,64,256,H=8/2)";
+
+        const double fwd_ms = benchmark_median_ms(5, 20, [&]() {
+            const ai::Tensor y = mha.forward(x);
+            sink += touch_tensor(y);
+        });
+        print_throughput_row(tag + " fwd", fwd_ms, fwd_flops);
+
+        const double bwd_ms = benchmark_median_ms(5, 20, [&]() {
+            mha.zero_grad();
+            const ai::Tensor dx = mha.backward(dy);
+            sink += touch_tensor(dx);
+        });
+        print_throughput_row(tag + " bwd", bwd_ms, 2.0 * fwd_flops);
+    }
+
+    return sink;
+}
+
+double bench_transformer_decoder_block() {
+    double sink = 0.0;
+    constexpr std::size_t kBatch = 8;
+    constexpr std::size_t kSeq = 64;
+    constexpr std::size_t kDim = 256;
+    constexpr std::size_t kHeads = 8;
+    constexpr std::size_t kKvHeads = 2;
+    constexpr std::size_t kFfnDim = 688;
+
+    const ai::Tensor x = make_random_tensor(ai::TensorShape({kBatch, kSeq, kDim}), 1201U);
+    const ai::Tensor dy = make_random_tensor(ai::TensorShape({kBatch, kSeq, kDim}), 1202U);
+
+    ai::TransformerDecoderBlock block(ai::TransformerBlockConfig{
+        .d_model = static_cast<Eigen::Index>(kDim),
+        .n_heads = static_cast<Eigen::Index>(kHeads),
+        .n_kv_heads = static_cast<Eigen::Index>(kKvHeads),
+        .d_ff = static_cast<Eigen::Index>(kFfnDim),
+        .norm_type = ai::NormType::RMSNorm,
+        .ffn_type = ai::FFNType::SwiGLU,
+        .use_bias = false,
+        .use_rope = true,
+        .rope_max_seq_len = static_cast<Eigen::Index>(kSeq),
+        .has_cross_attention = false,
+        .seed = 1211U,
+    });
+    static_cast<void>(block.forward(x));
+
+    const double total_tokens = static_cast<double>(kBatch * kSeq);
+    const double fwd_ms = benchmark_median_ms(5, 20, [&]() {
+        const ai::Tensor y = block.forward(x);
+        sink += touch_tensor(y);
+    });
+    print_rate_row("DecBlk RMS+RoPE+GQA+SwiGLU fwd",
+                   fwd_ms,
+                   (total_tokens / (fwd_ms * 1e-3)) * 1e-3,
+                   "ktok/s");
+
+    const double bwd_ms = benchmark_median_ms(5, 20, [&]() {
+        block.zero_grad();
+        const ai::Tensor dx = block.backward(dy);
+        sink += touch_tensor(dx);
+    });
+    print_rate_row("DecBlk RMS+RoPE+GQA+SwiGLU bwd",
+                   bwd_ms,
+                   (total_tokens / (bwd_ms * 1e-3)) * 1e-3,
+                   "ktok/s");
+    return sink;
+}
+
 }  // namespace
 
 int main() {
@@ -592,6 +698,8 @@ int main() {
     checksum += bench_embedding();
     checksum += bench_recurrent();
     checksum += bench_attention();
+    checksum += bench_mha();
+    checksum += bench_transformer_decoder_block();
 
     std::cout << "\nchecksum (anti-DCE): " << std::fixed << std::setprecision(6) << checksum
               << '\n';
