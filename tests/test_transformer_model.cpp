@@ -24,6 +24,11 @@
 #include <unordered_set>
 #include <vector>
 
+#ifdef _MSC_VER
+#include <crtdbg.h>
+#include <cstdlib>
+#endif
+
 namespace {
 
 ai::transformer::CLIConfig parse_vec(std::vector<std::string> args) {
@@ -560,14 +565,47 @@ void test_transformer_models_and_grad_checks() {
     }
 }
 
+std::pair<ai::SequenceDataset, ai::SequenceDataset> make_small_reverse_splits(
+    std::size_t n_train, std::size_t n_val, std::uint32_t seed, ai::CharTokenizer& tokenizer) {
+    const std::vector<std::string> corpus = {"0", "1", "2", "3"};
+    tokenizer = ai::CharTokenizer(corpus);
+    static constexpr char kAlpha[] = {'0', '1', '2', '3'};
+    std::vector<std::string> all;
+    all.reserve(256U);
+    for (const char a : kAlpha) {
+        for (const char b : kAlpha) {
+            for (const char c : kAlpha) {
+                for (const char d : kAlpha) {
+                    all.push_back(std::string{a, b, c, d});
+                }
+            }
+        }
+    }
+    std::mt19937 rng(seed);
+    std::shuffle(all.begin(), all.end(), rng);
+    auto build_split = [&](std::size_t start, std::size_t count) {
+        std::vector<ai::SequenceSample> samples;
+        samples.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::string& src = all[start + i];
+            std::string tgt = src;
+            std::reverse(tgt.begin(), tgt.end());
+            samples.push_back(ai::SequenceSample{tokenizer.encode(src, false, true),
+                                                 tokenizer.encode(tgt, true, true)});
+        }
+        return ai::SequenceDataset(std::move(samples));
+    };
+    return {build_split(0U, n_train), build_split(n_train, n_val)};
+}
+
 void test_transformer_convergence_and_checkpoint() {
     ai::test::TempDirGuard tmp("transformer_ckpt");
 
-    // 1. Encoder-Decoder convergence on disjoint reverse + AICP round-trip
+    // 1. Encoder-Decoder convergence on disjoint 4-symbol reverse + AICP round-trip
     {
-        const auto splits = ai::models::generate_task_data(
-            ai::models::TaskType::Reverse, ai::models::ModelMode::Seq2Seq, 70, 15, 15, 42U, 2, 2);
-        const auto vocab = static_cast<Eigen::Index>(splits.tokenizer.vocab_size());
+        ai::CharTokenizer tokenizer;
+        const auto [train_ds, val_ds] = make_small_reverse_splits(192U, 32U, 42U, tokenizer);
+        const auto vocab = static_cast<Eigen::Index>(tokenizer.vocab_size());
 
         ai::transformer::TransformerConfig cfg;
         cfg.arch = ai::transformer::TransformerArch::EncoderDecoder;
@@ -580,52 +618,53 @@ void test_transformer_convergence_and_checkpoint() {
         cfg.norm_type = ai::NormType::LayerNorm;
         cfg.pos_type = ai::transformer::PositionalType::Sinusoidal;
         cfg.ffn_type = ai::FFNType::GELU;
-        cfg.max_seq_len = 32;
+        cfg.max_seq_len = 16;
         cfg.seed = 42U;
 
         ai::transformer::EncoderDecoderTransformer model(cfg);
         auto groups = ai::transformer::build_param_groups(model, 0.01f);
         ai::AdamW optimizer(
-            ai::ParamGroups::from_vector(groups), 1.5e-2f, 0.9f, 0.999f, 1e-8f, 0.01f);
-        const std::size_t steps_per_epoch = (splits.train.size() + 31U) / 32U;
-        const std::size_t total_steps = steps_per_epoch * 25U;
-        ai::WarmupCosineLR scheduler(optimizer, 8U, total_steps, 0.0f, 1.0f / 8.0f);
+            ai::ParamGroups::from_vector(groups), 1e-2f, 0.9f, 0.999f, 1e-8f, 0.01f);
+        const std::size_t steps_per_epoch = (train_ds.size() + 31U) / 32U;
+        const std::size_t total_steps = steps_per_epoch * 30U;
+        ai::WarmupCosineLR scheduler(optimizer, 10U, total_steps, 0.0f, 0.1f);
 
         ai::transformer::TransformerTrainOptions opts;
-        opts.epochs = 25;
+        opts.epochs = 30;
         opts.batch_size = 32;
         opts.seed = 42U;
         opts.clip_norm = 1.0;
-        opts.max_decode_len = splits.max_target_len + 2U;
+        opts.max_decode_len = 6U;
         const auto ckpt_path = tmp.file("ed_transformer.aicp");
         opts.save_checkpoint_path = ckpt_path;
         opts.checkpoint_metadata = {
             {"arch", "encoder_decoder"},
-            {"vocab_bytes_hex", ai::models::encode_vocab_bytes_hex(splits.tokenizer)},
+            {"vocab_bytes_hex", ai::models::encode_vocab_bytes_hex(tokenizer)},
         };
 
-        const auto res = ai::transformer::train_encoder_decoder(
-            model, optimizer, splits.train, opts, &scheduler);
+        const auto res =
+            ai::transformer::train_encoder_decoder(model, optimizer, train_ds, opts, &scheduler);
         AI_CHECK(res.saved_checkpoint);
         AI_CHECK(scheduler.step_count() == total_steps);
         AI_CHECK(res.history.front().train_loss > res.history.back().train_loss);
         const auto val_eval =
-            ai::transformer::evaluate_encoder_decoder(model, splits.val, 32, opts.max_decode_len);
-        AI_CHECK_MSG(val_eval.exact_match >= 0.80f,
+            ai::transformer::evaluate_encoder_decoder(model, val_ds, 32, opts.max_decode_len);
+        std::cout << "[test_transformer_model] ED val_exact=" << val_eval.exact_match << "\n";
+        AI_CHECK_MSG(val_eval.exact_match >= 0.85f,
                      "Encoder-Decoder Transformer did not converge on reverse");
 
         // Reload best checkpoint (full state + weights-only) and verify schedule step + identical decode
         ai::transformer::EncoderDecoderTransformer reloaded(cfg);
         auto reloaded_groups = ai::transformer::build_param_groups(reloaded, 0.01f);
         ai::AdamW reloaded_opt(
-            ai::ParamGroups::from_vector(reloaded_groups), 1.5e-2f, 0.9f, 0.999f, 1e-8f, 0.01f);
-        ai::WarmupCosineLR reloaded_sched(reloaded_opt, 8U, total_steps, 0.0f, 1.0f / 8.0f);
+            ai::ParamGroups::from_vector(reloaded_groups), 1e-2f, 0.9f, 0.999f, 1e-8f, 0.01f);
+        ai::WarmupCosineLR reloaded_sched(reloaded_opt, 10U, total_steps, 0.0f, 0.1f);
         ai::io::load_checkpoint(ckpt_path, reloaded, &reloaded_opt, &reloaded_sched);
         AI_CHECK(reloaded_sched.step_count() ==
                  static_cast<std::size_t>(res.best_epoch) * steps_per_epoch);
 
         std::vector<std::size_t> idx = {0, 1, 2, 3, 4, 5, 6, 7};
-        const ai::PaddedBatch batch = splits.val.get_batch(idx, ai::kPadTokenId, ai::kPadTokenId);
+        const ai::PaddedBatch batch = val_ds.get_batch(idx, ai::kPadTokenId, ai::kPadTokenId);
         ai::transformer::EncoderDecoderTransformer reloaded2(cfg);
         ai::io::load_checkpoint(ckpt_path, reloaded2);
         const auto p1 = reloaded.decode_greedy(batch.inputs,
@@ -641,11 +680,11 @@ void test_transformer_convergence_and_checkpoint() {
         AI_CHECK(p1 == p2);
     }
 
-    // 2. Decoder-Only convergence on disjoint causal reverse sequence + AICP round-trip
+    // 2. Decoder-Only convergence on disjoint causal 4-symbol reverse + AICP round-trip
     {
-        const auto splits = ai::models::generate_task_data(
-            ai::models::TaskType::Reverse, ai::models::ModelMode::Seq2Seq, 70, 15, 15, 77U, 2, 2);
-        const auto vocab = static_cast<Eigen::Index>(splits.tokenizer.vocab_size());
+        ai::CharTokenizer tokenizer;
+        const auto [train_ds, val_ds] = make_small_reverse_splits(192U, 32U, 77U, tokenizer);
+        const auto vocab = static_cast<Eigen::Index>(tokenizer.vocab_size());
 
         ai::transformer::TransformerConfig cfg;
         cfg.arch = ai::transformer::TransformerArch::DecoderOnly;
@@ -657,38 +696,39 @@ void test_transformer_convergence_and_checkpoint() {
         cfg.norm_type = ai::NormType::LayerNorm;
         cfg.pos_type = ai::transformer::PositionalType::Sinusoidal;
         cfg.ffn_type = ai::FFNType::GELU;
-        cfg.max_seq_len = 32;
+        cfg.max_seq_len = 16;
         cfg.seed = 77U;
 
         ai::transformer::DecoderOnlyTransformer model(cfg);
         auto groups = ai::transformer::build_param_groups(model, 0.01f);
         ai::AdamW optimizer(
-            ai::ParamGroups::from_vector(groups), 1.2e-2f, 0.9f, 0.999f, 1e-8f, 0.01f);
-        const std::size_t steps_per_epoch = (splits.train.size() + 31U) / 32U;
-        const std::size_t total_steps = steps_per_epoch * 35U;
-        ai::WarmupCosineLR scheduler(optimizer, 8U, total_steps, 0.0f, 1.0f / 8.0f);
+            ai::ParamGroups::from_vector(groups), 1e-2f, 0.9f, 0.999f, 1e-8f, 0.01f);
+        const std::size_t steps_per_epoch = (train_ds.size() + 31U) / 32U;
+        const std::size_t total_steps = steps_per_epoch * 30U;
+        ai::WarmupCosineLR scheduler(optimizer, 10U, total_steps, 0.0f, 0.1f);
 
         ai::transformer::TransformerTrainOptions opts;
-        opts.epochs = 35;
+        opts.epochs = 30;
         opts.batch_size = 32;
         opts.seed = 77U;
         opts.clip_norm = 1.0;
-        opts.max_decode_len = splits.max_target_len + 2U;
+        opts.max_decode_len = 6U;
         const auto ckpt_path = tmp.file("dec_transformer.aicp");
         opts.save_checkpoint_path = ckpt_path;
 
         const auto res =
-            ai::transformer::train_decoder_only(model, optimizer, splits.train, opts, &scheduler);
+            ai::transformer::train_decoder_only(model, optimizer, train_ds, opts, &scheduler);
         AI_CHECK(res.saved_checkpoint);
         AI_CHECK(scheduler.step_count() == total_steps);
         AI_CHECK(res.history.front().train_loss > res.history.back().train_loss);
         const auto val_eval =
-            ai::transformer::evaluate_decoder_only(model, splits.val, 32, opts.max_decode_len);
-        AI_CHECK_MSG(val_eval.exact_match >= 0.80f,
+            ai::transformer::evaluate_decoder_only(model, val_ds, 32, opts.max_decode_len);
+        std::cout << "[test_transformer_model] DEC val_exact=" << val_eval.exact_match << "\n";
+        AI_CHECK_MSG(val_eval.exact_match >= 0.85f,
                      "Decoder-Only Transformer did not converge on causal reverse");
 
         ai::transformer::DecoderOnlyTransformer reloaded(cfg);
-        const auto causal_val = ai::transformer::build_causal_samples(splits.val);
+        const auto causal_val = ai::transformer::build_causal_samples(val_ds);
         std::vector<std::vector<std::int32_t>> prompts;
         for (std::size_t i = 0; i < 8U; ++i) {
             prompts.push_back(causal_val[i].prompt);
@@ -703,6 +743,13 @@ void test_transformer_convergence_and_checkpoint() {
 }  // namespace
 
 int main() {
+#ifdef _MSC_VER
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+    _CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
+#endif
     test_transformer_cli();
     test_transformer_param_groups();
     test_transformer_models_and_grad_checks();
