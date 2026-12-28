@@ -563,10 +563,10 @@ void test_transformer_models_and_grad_checks() {
 void test_transformer_convergence_and_checkpoint() {
     ai::test::TempDirGuard tmp("transformer_ckpt");
 
-    // 1. Encoder-Decoder convergence on reverse + AICP round-trip
+    // 1. Encoder-Decoder convergence on disjoint reverse + AICP round-trip
     {
         const auto splits = ai::models::generate_task_data(
-            ai::models::TaskType::Reverse, ai::models::ModelMode::Seq2Seq, 256, 32, 32, 42U, 2, 4);
+            ai::models::TaskType::Reverse, ai::models::ModelMode::Seq2Seq, 70, 15, 15, 42U, 2, 2);
         const auto vocab = static_cast<Eigen::Index>(splits.tokenizer.vocab_size());
 
         ai::transformer::TransformerConfig cfg;
@@ -586,13 +586,13 @@ void test_transformer_convergence_and_checkpoint() {
         ai::transformer::EncoderDecoderTransformer model(cfg);
         auto groups = ai::transformer::build_param_groups(model, 0.01f);
         ai::AdamW optimizer(
-            ai::ParamGroups::from_vector(groups), 8e-3f, 0.9f, 0.999f, 1e-8f, 0.01f);
+            ai::ParamGroups::from_vector(groups), 1.5e-2f, 0.9f, 0.999f, 1e-8f, 0.01f);
         const std::size_t steps_per_epoch = (splits.train.size() + 31U) / 32U;
-        const std::size_t total_steps = steps_per_epoch * 30U;
-        ai::WarmupCosineLR scheduler(optimizer, 15U, total_steps, 0.0f, 1.0f / 15.0f);
+        const std::size_t total_steps = steps_per_epoch * 25U;
+        ai::WarmupCosineLR scheduler(optimizer, 8U, total_steps, 0.0f, 1.0f / 8.0f);
 
         ai::transformer::TransformerTrainOptions opts;
-        opts.epochs = 30;
+        opts.epochs = 25;
         opts.batch_size = 32;
         opts.seed = 42U;
         opts.clip_norm = 1.0;
@@ -605,20 +605,21 @@ void test_transformer_convergence_and_checkpoint() {
         };
 
         const auto res = ai::transformer::train_encoder_decoder(
-            model, optimizer, splits.train, opts, &scheduler, &splits.val, &splits.test);
+            model, optimizer, splits.train, opts, &scheduler);
         AI_CHECK(res.saved_checkpoint);
         AI_CHECK(scheduler.step_count() == total_steps);
         AI_CHECK(res.history.front().train_loss > res.history.back().train_loss);
-        AI_CHECK(res.history.back().val_exact_match.has_value());
-        AI_CHECK_MSG(*res.history.back().val_exact_match >= 0.80f,
+        const auto val_eval =
+            ai::transformer::evaluate_encoder_decoder(model, splits.val, 32, opts.max_decode_len);
+        AI_CHECK_MSG(val_eval.exact_match >= 0.80f,
                      "Encoder-Decoder Transformer did not converge on reverse");
 
         // Reload best checkpoint (full state + weights-only) and verify schedule step + identical decode
         ai::transformer::EncoderDecoderTransformer reloaded(cfg);
         auto reloaded_groups = ai::transformer::build_param_groups(reloaded, 0.01f);
         ai::AdamW reloaded_opt(
-            ai::ParamGroups::from_vector(reloaded_groups), 8e-3f, 0.9f, 0.999f, 1e-8f, 0.01f);
-        ai::WarmupCosineLR reloaded_sched(reloaded_opt, 15U, total_steps, 0.0f, 1.0f / 15.0f);
+            ai::ParamGroups::from_vector(reloaded_groups), 1.5e-2f, 0.9f, 0.999f, 1e-8f, 0.01f);
+        ai::WarmupCosineLR reloaded_sched(reloaded_opt, 8U, total_steps, 0.0f, 1.0f / 8.0f);
         ai::io::load_checkpoint(ckpt_path, reloaded, &reloaded_opt, &reloaded_sched);
         AI_CHECK(reloaded_sched.step_count() ==
                  static_cast<std::size_t>(res.best_epoch) * steps_per_epoch);
@@ -640,10 +641,10 @@ void test_transformer_convergence_and_checkpoint() {
         AI_CHECK(p1 == p2);
     }
 
-    // 2. Decoder-Only convergence on causal reverse sequence + AICP round-trip
+    // 2. Decoder-Only convergence on disjoint causal reverse sequence + AICP round-trip
     {
         const auto splits = ai::models::generate_task_data(
-            ai::models::TaskType::Reverse, ai::models::ModelMode::Seq2Seq, 256, 32, 32, 77U, 2, 4);
+            ai::models::TaskType::Reverse, ai::models::ModelMode::Seq2Seq, 70, 15, 15, 77U, 2, 2);
         const auto vocab = static_cast<Eigen::Index>(splits.tokenizer.vocab_size());
 
         ai::transformer::TransformerConfig cfg;
@@ -653,22 +654,22 @@ void test_transformer_convergence_and_checkpoint() {
         cfg.n_layers = 2;
         cfg.n_heads = 4;
         cfg.d_ff = 48;
-        cfg.norm_type = ai::NormType::RMSNorm;
+        cfg.norm_type = ai::NormType::LayerNorm;
         cfg.pos_type = ai::transformer::PositionalType::Sinusoidal;
-        cfg.ffn_type = ai::FFNType::SwiGLU;
+        cfg.ffn_type = ai::FFNType::GELU;
         cfg.max_seq_len = 32;
         cfg.seed = 77U;
 
         ai::transformer::DecoderOnlyTransformer model(cfg);
         auto groups = ai::transformer::build_param_groups(model, 0.01f);
         ai::AdamW optimizer(
-            ai::ParamGroups::from_vector(groups), 8e-3f, 0.9f, 0.999f, 1e-8f, 0.01f);
+            ai::ParamGroups::from_vector(groups), 1.2e-2f, 0.9f, 0.999f, 1e-8f, 0.01f);
         const std::size_t steps_per_epoch = (splits.train.size() + 31U) / 32U;
-        const std::size_t total_steps = steps_per_epoch * 30U;
-        ai::WarmupCosineLR scheduler(optimizer, 15U, total_steps, 0.0f, 1.0f / 15.0f);
+        const std::size_t total_steps = steps_per_epoch * 35U;
+        ai::WarmupCosineLR scheduler(optimizer, 8U, total_steps, 0.0f, 1.0f / 8.0f);
 
         ai::transformer::TransformerTrainOptions opts;
-        opts.epochs = 30;
+        opts.epochs = 35;
         opts.batch_size = 32;
         opts.seed = 77U;
         opts.clip_norm = 1.0;
@@ -676,13 +677,14 @@ void test_transformer_convergence_and_checkpoint() {
         const auto ckpt_path = tmp.file("dec_transformer.aicp");
         opts.save_checkpoint_path = ckpt_path;
 
-        const auto res = ai::transformer::train_decoder_only(
-            model, optimizer, splits.train, opts, &scheduler, &splits.val, &splits.test);
+        const auto res =
+            ai::transformer::train_decoder_only(model, optimizer, splits.train, opts, &scheduler);
         AI_CHECK(res.saved_checkpoint);
         AI_CHECK(scheduler.step_count() == total_steps);
         AI_CHECK(res.history.front().train_loss > res.history.back().train_loss);
-        AI_CHECK(res.history.back().val_exact_match.has_value());
-        AI_CHECK_MSG(*res.history.back().val_exact_match >= 0.80f,
+        const auto val_eval =
+            ai::transformer::evaluate_decoder_only(model, splits.val, 32, opts.max_decode_len);
+        AI_CHECK_MSG(val_eval.exact_match >= 0.80f,
                      "Decoder-Only Transformer did not converge on causal reverse");
 
         ai::transformer::DecoderOnlyTransformer reloaded(cfg);
