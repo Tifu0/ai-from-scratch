@@ -23,11 +23,12 @@
 namespace ai {
 
 /**
- * @brief Output context and applied attention weights returned by ScaledDotProductAttention.
+ * @brief Output context and optional applied attention weights returned by ScaledDotProductAttention.
  */
 struct SDPAOutput {
-    Tensor output;   ///< Output context Tensor of shape `(B, H, T_q, d_v)`.
-    Tensor weights;  ///< Applied (post-dropout) attention weights of shape `(B, H, T_q, T_k)`.
+    Tensor output;  ///< Output context Tensor of shape `(B, H, T_q, d_v)`.
+    Tensor
+        weights;  ///< Applied (post-dropout) attention weights `(B, H, T_q, T_k)`, or empty when `need_weights == false`.
 };
 
 /**
@@ -102,12 +103,26 @@ public:
     ScaledDotProductAttention& operator=(ScaledDotProductAttention&&) = delete;
 
     /**
+     * @brief Releases retained forward/backward caches and persistent per-thread scratch buffers.
+     */
+    ~ScaledDotProductAttention();
+
+    /**
      * @brief Computes scaled dot-product attention with optional causal and padding masks.
      *
      * @p query_position_offset expresses the position of `Q[0]` relative to `K[0]`. When
      * @p is_causal is true, requires `query_position_offset + T_q <= T_k` (overflow-safe) and
      * allows key `j` for query `i` iff `j <= query_position_offset + i`. All-masked query rows
      * safely emit strictly `0.0f` weights and outputs without `NaN` or `Inf`.
+     *
+     * Rank-4 views whose inner `(T, d)` planes are contiguous (such as `KVCache` slices along
+     * `axis = 2` where `strides[1] = max_seq_len * d != T_k * d`) are read directly via their
+     * outer batch/head strides without calling `.contiguous()`.
+     *
+     * Under `NoGradGuard`, existing backward caches are intentionally left untouched so
+     * evaluation helpers (for example `decode_greedy()`) can run during training without
+     * corrupting an active forward pass. Call `clear_cache()` explicitly to release retained
+     * `(B, H, T_q, T_k)` buffers when they are no longer needed.
      *
      * @param query Non-empty rank-4 Tensor of shape `(B, H, T_q, d_k)`.
      * @param key Non-empty rank-4 Tensor of shape `(B, H_kv, T_k, d_k)`.
@@ -116,7 +131,12 @@ public:
      * @param key_padding_mask Optional IntTensor of shape `(B, T_k)` with values strictly in
      *        `{0, 1}` (`1` = `<pad>`, `0` = valid).
      * @param query_position_offset Position of `Q[0]` relative to `K[0]` (validated when causal).
-     * @return SDPAOutput holding output `(B, H, T_q, d_v)` and applied weights `(B, H, T_q, T_k)`.
+     * @param need_weights When true, returns applied `(B, H, T_q, T_k)` weights; when false,
+     *        returns an empty `weights` tensor, avoids defensive cloning during grad-enabled
+     *        passes, and fuses row-wise softmax + context under `NoGradGuard` when dropout is
+     *        inactive to avoid allocating `(B, H, T_q, T_k)`.
+     * @return SDPAOutput holding output `(B, H, T_q, d_v)` and applied weights `(B, H, T_q, T_k)`
+     *         (or an empty `weights` tensor when @p need_weights is false).
      * @throws std::invalid_argument If shapes mismatch, `H % H_kv != 0`, mask entries are invalid,
      *         or `is_causal` with `query_position_offset + T_q > T_k`.
      */
@@ -125,16 +145,30 @@ public:
                        const Tensor& value,
                        bool is_causal = false,
                        const std::optional<IntTensor>& key_padding_mask = std::nullopt,
-                       std::size_t query_position_offset = 0);
+                       std::size_t query_position_offset = 0,
+                       bool need_weights = true);
 
     /**
      * @brief Computes exact analytical gradients with respect to query, key, and value.
+     *
+     * In causal and padding-masked paths, query rows whose upstream @p grad_output row is
+     * identically zero are skipped so `0.0f * NaN`/`±Inf` from unpadded future tokens outside
+     * loss support cannot contaminate earlier key/value gradients.
+     *
      * @param grad_output Upstream gradient Tensor matching `(B, H, T_q, d_v)`.
      * @return SDPABackward containing `grad_query`, `grad_key`, and `grad_value`.
-     * @throws std::logic_error If called before a grad-enabled forward().
+     * @throws std::logic_error If called before a grad-enabled forward() or after clear_cache().
      * @throws std::invalid_argument If grad_output.shape() differs from cached output shape.
      */
     SDPABackward backward(const Tensor& grad_output);
+
+    /**
+     * @brief Explicitly releases cached attention tensors and persistent per-thread scratch memory.
+     *
+     * Does not alter training mode or dropout probability. Calling `backward()` after
+     * `clear_cache()` without a new grad-enabled `forward()` throws `std::logic_error`.
+     */
+    void clear_cache() noexcept;
 
     /**
      * @brief Switches attention dropout between training and evaluation modes.
@@ -155,9 +189,29 @@ public:
     [[nodiscard]] float attn_dropout() const noexcept;
 
 private:
+    friend class MultiHeadAttention;
+    struct ScratchState;
+
+    SDPAOutput forward_validated(const Tensor& query,
+                                 const Tensor& key,
+                                 const Tensor& value,
+                                 bool is_causal,
+                                 const IntTensor* validated_mask,
+                                 std::size_t query_position_offset,
+                                 bool need_weights);
+
+    SDPAOutput forward_impl(const Tensor& query,
+                            const Tensor& key,
+                            const Tensor& value,
+                            bool is_causal,
+                            const IntTensor* validated_mask,
+                            std::size_t query_position_offset,
+                            bool need_weights);
+
     float attn_dropout_p_;
     bool training_{true};
     Dropout attn_dropout_;
+    std::unique_ptr<ScratchState> scratch_;
     Tensor cached_q_;
     Tensor cached_k_;
     Tensor cached_v_;
@@ -200,11 +254,13 @@ public:
     /**
      * @brief Computes self-attention over `(B, T, D)` using fused QKV projection.
      *
-     * Applies @p position_offset to RoPE (when enabled) and passes `0` as SDPA relative query
-     * offset because both `Q` and `K` start at the same sequence position without a KVCache.
+     * Validates @p key_padding_mask once against `(B, T_k)` (`T_k == T` without a `KVCache`)
+     * and validates RoPE position bounds before invoking `qkv_proj_`, ensuring validation
+     * errors leave projection backward caches intact. Applies @p position_offset to RoPE (when
+     * enabled) and passes `0` as SDPA relative query offset with `need_weights = false`.
      *
      * @param input Non-empty rank-3 Tensor of shape `(B, T, embed_dim())`.
-     * @param key_padding_mask Optional IntTensor `(B, T)` with values in `{0, 1}` (`1` = `<pad>`).
+     * @param key_padding_mask Optional IntTensor `(B, T_k)` with values in `{0, 1}` (`1` = `<pad>`).
      * @param position_offset Starting global sequence index for RoPE (ignored if !has_rope()).
      * @return Contiguous Row-Major output Tensor of shape `(B, T, embed_dim())`.
      * @throws std::logic_error If `is_cross_attention()` is true or parameter invariants fail.
@@ -217,6 +273,10 @@ public:
 
     /**
      * @brief Computes cross-attention from query `(B, T_q, D)` over key/value `(B, T_k, D)`.
+     *
+     * Validates @p key_padding_mask once against `(B, T_k)` before running projections and
+     * invokes SDPA with `need_weights = false`.
+     *
      * @param query Non-empty rank-3 query Tensor of shape `(B, T_q, embed_dim())`.
      * @param key Non-empty rank-3 key Tensor of shape `(B, T_k, embed_dim())`.
      * @param value Non-empty rank-3 value Tensor of shape `(B, T_k, embed_dim())`.
@@ -265,6 +325,14 @@ public:
      * @brief Resets gradients to zero across all owned projection parameters.
      */
     void zero_grad();
+
+    /**
+     * @brief Explicitly releases internal SDPA attention caches/scratch buffers and resets mode.
+     *
+     * Leaves trainable parameters and training mode untouched. Calling `backward()` or
+     * `backward_cross()` afterwards without a new grad-enabled forward throws `std::logic_error`.
+     */
+    void clear_cache() noexcept;
 
     /**
      * @brief Propagates training/evaluation mode to internal ScaledDotProductAttention dropout.

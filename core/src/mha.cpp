@@ -10,7 +10,9 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -22,16 +24,197 @@ namespace ai {
 
 namespace {
 
+using AlignedFloatVec = std::vector<float, detail::AlignedAllocator<float, kTensorAlignment>>;
+
 #ifdef _OPENMP
-int compute_parallel_threads(Eigen::Index work_items) noexcept {
-    if (work_items > 1) {
-        const int max_threads = omp_get_max_threads();
-        const Eigen::Index capped = static_cast<Eigen::Index>(max_threads > 0 ? max_threads : 1);
-        return static_cast<int>(std::min<Eigen::Index>(work_items, capped));
+// Minimum total work units to amortize OpenMP fork-join overhead on small tensors.
+constexpr std::size_t kMinOmpCopyElements = 16384;
+constexpr std::size_t kMinOmpAttentionOps = 32768;
+
+std::size_t saturating_add(std::size_t a, std::size_t b) noexcept {
+    constexpr std::size_t kMax = std::numeric_limits<std::size_t>::max();
+    return (a > kMax - b) ? kMax : (a + b);
+}
+
+std::size_t saturating_mul(std::size_t a, std::size_t b) noexcept {
+    if (a == 0 || b == 0) {
+        return 0;
     }
-    return 1;
+    constexpr std::size_t kMax = std::numeric_limits<std::size_t>::max();
+    return (a > kMax / b) ? kMax : (a * b);
+}
+
+std::size_t saturating_mul3(std::size_t a, std::size_t b, std::size_t c) noexcept {
+    return saturating_mul(saturating_mul(a, b), c);
+}
+
+int compute_parallel_threads(Eigen::Index work_items,
+                             std::size_t work_per_item,
+                             std::size_t min_total_work) noexcept {
+    if (work_items <= 1 || work_per_item == 0) {
+        return 1;
+    }
+    const std::size_t items = static_cast<std::size_t>(work_items);
+    if (saturating_mul(items, work_per_item) < min_total_work) {
+        return 1;
+    }
+    const int max_threads = omp_get_max_threads();
+    const Eigen::Index capped = static_cast<Eigen::Index>(max_threads > 0 ? max_threads : 1);
+    return static_cast<int>(std::min<Eigen::Index>(work_items, capped));
+}
+
+int current_thread_index() noexcept {
+    return omp_get_thread_num();
+}
+#else
+int current_thread_index() noexcept {
+    return 0;
 }
 #endif
+
+struct alignas(kTensorAlignment) ThreadScratch {
+    std::vector<std::size_t> valid_idx;
+    std::vector<std::size_t> active_q_idx;
+    std::vector<double> exp_d;
+    AlignedFloatVec scores_mat;
+    AlignedFloatVec scores_row;
+    AlignedFloatVec probs_row;
+    AlignedFloatVec k_valid;
+    AlignedFloatVec v_valid;
+    AlignedFloatVec w_valid;
+    AlignedFloatVec w_row;
+    AlignedFloatVec dp_valid;
+    AlignedFloatVec dp_row;
+    AlignedFloatVec ds_mat;
+    AlignedFloatVec ds_row;
+    AlignedFloatVec q_active;
+    AlignedFloatVec do_active;
+    AlignedFloatVec dq_active;
+    AlignedFloatVec dv_valid;
+    AlignedFloatVec dk_valid;
+};
+
+Eigen::Map<RowMajorMatrixXf> reserve_matrix_view(AlignedFloatVec& buf,
+                                                 Eigen::Index rows,
+                                                 Eigen::Index cols) {
+    const std::size_t needed = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+    if (buf.size() < needed) {
+        buf.resize(needed);
+    }
+    return Eigen::Map<RowMajorMatrixXf>(buf.data(), rows, cols);
+}
+
+Eigen::Map<Eigen::RowVectorXf> reserve_row_view(AlignedFloatVec& buf, Eigen::Index len) {
+    const std::size_t needed = static_cast<std::size_t>(len);
+    if (buf.size() < needed) {
+        buf.resize(needed);
+    }
+    return Eigen::Map<Eigen::RowVectorXf>(buf.data(), len);
+}
+
+void ensure_double_size(std::vector<double>& buf, std::size_t len) {
+    if (buf.size() < len) {
+        buf.resize(len);
+    }
+}
+
+bool has_contiguous_inner_2d(const Tensor& t) noexcept {
+    if (t.is_contiguous()) {
+        return true;
+    }
+    const auto s = t.strides();
+    const std::size_t seq = t.dim(2);
+    const std::size_t d = t.dim(3);
+    return (d <= 1 || s[3] == 1) && (seq <= 1 || s[2] == d);
+}
+
+template <typename RowExpr>
+bool is_row_all_zero(const RowExpr& row) noexcept {
+    return (row.array() == 0.0f).all();
+}
+
+void collect_valid_indices(const std::int32_t* mask_row,
+                           std::size_t seq_k,
+                           std::vector<std::size_t>& valid_idx) {
+    valid_idx.clear();
+    for (std::size_t j = 0; j < seq_k; ++j) {
+        if (mask_row[j] == 0) {
+            valid_idx.push_back(j);
+        }
+    }
+}
+
+void collect_active_query_rows(const Eigen::Map<const RowMajorMatrixXf>& do_mat,
+                               std::size_t seq_q,
+                               std::vector<std::size_t>& active_q_idx) {
+    active_q_idx.clear();
+    for (std::size_t i = 0; i < seq_q; ++i) {
+        if (!is_row_all_zero(do_mat.row(static_cast<Eigen::Index>(i)))) {
+            active_q_idx.push_back(i);
+        }
+    }
+}
+
+void gather_rows(const Eigen::Map<const RowMajorMatrixXf>& src,
+                 const std::vector<std::size_t>& indices,
+                 Eigen::Map<RowMajorMatrixXf>& dst) {
+    const std::size_t cols = static_cast<std::size_t>(src.cols());
+    const std::size_t bytes = cols * sizeof(float);
+    for (std::size_t u = 0; u < indices.size(); ++u) {
+        std::memcpy(dst.data() + u * cols, src.data() + indices[u] * cols, bytes);
+    }
+}
+
+void scatter_rows_memcpy(const Eigen::Map<RowMajorMatrixXf>& src,
+                         const std::vector<std::size_t>& indices,
+                         Eigen::Map<RowMajorMatrixXf>& dst) {
+    const std::size_t cols = static_cast<std::size_t>(dst.cols());
+    const std::size_t bytes = cols * sizeof(float);
+    for (std::size_t u = 0; u < indices.size(); ++u) {
+        std::memcpy(dst.data() + indices[u] * cols, src.data() + u * cols, bytes);
+    }
+}
+
+double softmax_scores_to_double(const float* scores,
+                                std::size_t len,
+                                double scale_d,
+                                std::vector<double>& exp_d) noexcept {
+    double max_s = static_cast<double>(scores[0]) * scale_d;
+    for (std::size_t j = 1; j < len; ++j) {
+        const double s = static_cast<double>(scores[j]) * scale_d;
+        if (s > max_s) {
+            max_s = s;
+        }
+    }
+    double sum_exp = 0.0;
+    for (std::size_t j = 0; j < len; ++j) {
+        const double s = static_cast<double>(scores[j]) * scale_d;
+        const double e = std::exp(s - max_s);
+        exp_d[j] = e;
+        sum_exp += e;
+    }
+    return 1.0 / sum_exp;
+}
+
+IntTensor validate_padding_mask_contiguous(const IntTensor& mask,
+                                           std::size_t batch,
+                                           std::size_t seq_k,
+                                           const char* caller) {
+    if (mask.empty() || mask.rank() != 2 || mask.dim(0) != batch || mask.dim(1) != seq_k) {
+        throw std::invalid_argument(std::string(caller) +
+                                    " key_padding_mask shape must match (B, T_k)");
+    }
+    IntTensor mask_c = mask.contiguous();
+    const std::int32_t* ptr = mask_c.data();
+    const std::size_t n = mask_c.numel();
+    for (std::size_t i = 0; i < n; ++i) {
+        if (ptr[i] != 0 && ptr[i] != 1) {
+            throw std::invalid_argument(std::string(caller) +
+                                        " key_padding_mask entries must be strictly 0 or 1");
+        }
+    }
+    return mask_c;
+}
 
 void validate_rank4_tensor(const Tensor& t, const char* name, const char* caller) {
     if (t.empty() || t.rank() != 4) {
@@ -48,6 +231,41 @@ void validate_rank3_tensor(const Tensor& t,
         throw std::invalid_argument(
             std::string(caller) + " " + name +
             " must be a non-empty rank-3 tensor with last dim == " + std::to_string(expected_dim));
+    }
+}
+
+void validate_sdpa_shapes(const Tensor& query,
+                          const Tensor& key,
+                          const Tensor& value,
+                          bool is_causal,
+                          std::size_t query_position_offset,
+                          const char* caller) {
+    validate_rank4_tensor(query, "query", caller);
+    validate_rank4_tensor(key, "key", caller);
+    validate_rank4_tensor(value, "value", caller);
+
+    const std::size_t batch = query.dim(0);
+    const std::size_t n_heads = query.dim(1);
+    const std::size_t seq_q = query.dim(2);
+    const std::size_t d_k = query.dim(3);
+    const std::size_t n_kv_heads = key.dim(1);
+    const std::size_t seq_k = key.dim(2);
+
+    if (key.dim(0) != batch || value.dim(0) != batch) {
+        throw std::invalid_argument(std::string(caller) + " batch dimensions must match");
+    }
+    if (key.dim(3) != d_k) {
+        throw std::invalid_argument(std::string(caller) + " query and key head dims must match");
+    }
+    if (value.dim(1) != n_kv_heads || value.dim(2) != seq_k) {
+        throw std::invalid_argument(std::string(caller) + " key and value (H_kv, T_k) must match");
+    }
+    if (n_heads % n_kv_heads != 0) {
+        throw std::invalid_argument(std::string(caller) + " H must be divisible by H_kv");
+    }
+    if (is_causal && (query_position_offset > seq_k || seq_q > seq_k - query_position_offset)) {
+        throw std::invalid_argument(std::string(caller) +
+                                    " causal query_position_offset + T_q exceeds T_k");
     }
 }
 
@@ -122,7 +340,8 @@ SplitQKV split_qkv_heads(const Tensor& qkv,
     const Eigen::Index batch_i = static_cast<Eigen::Index>(batch);
 
 #ifdef _OPENMP
-    const int num_threads = compute_parallel_threads(batch_i);
+    const int num_threads =
+        compute_parallel_threads(batch_i, saturating_mul(seq_len, qkv_width), kMinOmpCopyElements);
 #pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1)
 #endif
     for (Eigen::Index b_i = 0; b_i < batch_i; ++b_i) {
@@ -167,7 +386,8 @@ Tensor merge_qkv_heads_grad(const Tensor& dq,
     const Eigen::Index batch_i = static_cast<Eigen::Index>(batch);
 
 #ifdef _OPENMP
-    const int num_threads = compute_parallel_threads(batch_i);
+    const int num_threads =
+        compute_parallel_threads(batch_i, saturating_mul(seq_len, qkv_width), kMinOmpCopyElements);
 #pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1)
 #endif
     for (Eigen::Index b_i = 0; b_i < batch_i; ++b_i) {
@@ -203,7 +423,8 @@ Tensor split_heads(const Tensor& src,
     const Eigen::Index batch_i = static_cast<Eigen::Index>(batch);
 
 #ifdef _OPENMP
-    const int num_threads = compute_parallel_threads(batch_i);
+    const int num_threads = compute_parallel_threads(
+        batch_i, saturating_mul3(seq_len, num_heads, head_dim), kMinOmpCopyElements);
 #pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1)
 #endif
     for (Eigen::Index b_i = 0; b_i < batch_i; ++b_i) {
@@ -233,7 +454,8 @@ Tensor merge_heads(const Tensor& src,
     const Eigen::Index batch_i = static_cast<Eigen::Index>(batch);
 
 #ifdef _OPENMP
-    const int num_threads = compute_parallel_threads(batch_i);
+    const int num_threads = compute_parallel_threads(
+        batch_i, saturating_mul3(seq_len, num_heads, head_dim), kMinOmpCopyElements);
 #pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1)
 #endif
     for (Eigen::Index b_i = 0; b_i < batch_i; ++b_i) {
@@ -252,21 +474,63 @@ Tensor merge_heads(const Tensor& src,
 
 }  // namespace
 
+struct ScaledDotProductAttention::ScratchState {
+    std::vector<ThreadScratch> threads;
+
+    void ensure_threads(int num_threads) {
+        const std::size_t needed = static_cast<std::size_t>(num_threads > 0 ? num_threads : 1);
+        if (threads.size() < needed) {
+            threads.resize(needed);
+        }
+    }
+};
+
 ScaledDotProductAttention::ScaledDotProductAttention(float attn_dropout, std::uint32_t seed)
     : attn_dropout_p_(detail::validate_dropout_prob(attn_dropout, "ScaledDotProductAttention")),
       attn_dropout_(attn_dropout_p_, seed) {}
+
+ScaledDotProductAttention::~ScaledDotProductAttention() = default;
 
 SDPAOutput ScaledDotProductAttention::forward(const Tensor& query,
                                               const Tensor& key,
                                               const Tensor& value,
                                               bool is_causal,
                                               const std::optional<IntTensor>& key_padding_mask,
-                                              std::size_t query_position_offset) {
+                                              std::size_t query_position_offset,
+                                              bool need_weights) {
     constexpr const char* kCaller = "ScaledDotProductAttention::forward";
-    validate_rank4_tensor(query, "query", kCaller);
-    validate_rank4_tensor(key, "key", kCaller);
-    validate_rank4_tensor(value, "value", kCaller);
+    validate_sdpa_shapes(query, key, value, is_causal, query_position_offset, kCaller);
 
+    std::optional<IntTensor> validated_mask;
+    if (key_padding_mask.has_value()) {
+        validated_mask =
+            validate_padding_mask_contiguous(*key_padding_mask, query.dim(0), key.dim(2), kCaller);
+    }
+    const IntTensor* mask_ptr = validated_mask.has_value() ? &(*validated_mask) : nullptr;
+    return forward_impl(
+        query, key, value, is_causal, mask_ptr, query_position_offset, need_weights);
+}
+
+SDPAOutput ScaledDotProductAttention::forward_validated(const Tensor& query,
+                                                        const Tensor& key,
+                                                        const Tensor& value,
+                                                        bool is_causal,
+                                                        const IntTensor* validated_mask,
+                                                        std::size_t query_position_offset,
+                                                        bool need_weights) {
+    constexpr const char* kCaller = "ScaledDotProductAttention::forward";
+    validate_sdpa_shapes(query, key, value, is_causal, query_position_offset, kCaller);
+    return forward_impl(
+        query, key, value, is_causal, validated_mask, query_position_offset, need_weights);
+}
+
+SDPAOutput ScaledDotProductAttention::forward_impl(const Tensor& query,
+                                                   const Tensor& key,
+                                                   const Tensor& value,
+                                                   bool is_causal,
+                                                   const IntTensor* validated_mask,
+                                                   std::size_t query_position_offset,
+                                                   bool need_weights) {
     const std::size_t batch = query.dim(0);
     const std::size_t n_heads = query.dim(1);
     const std::size_t seq_q = query.dim(2);
@@ -274,42 +538,21 @@ SDPAOutput ScaledDotProductAttention::forward(const Tensor& query,
     const std::size_t n_kv_heads = key.dim(1);
     const std::size_t seq_k = key.dim(2);
     const std::size_t d_v = value.dim(3);
+    const bool has_mask = (validated_mask != nullptr);
 
-    if (key.dim(0) != batch || value.dim(0) != batch) {
-        throw std::invalid_argument(
-            "ScaledDotProductAttention::forward batch dimensions must match");
-    }
-    if (key.dim(3) != d_k) {
-        throw std::invalid_argument(
-            "ScaledDotProductAttention::forward query and key head dims must match");
-    }
-    if (value.dim(1) != n_kv_heads || value.dim(2) != seq_k) {
-        throw std::invalid_argument(
-            "ScaledDotProductAttention::forward key and value (H_kv, T_k) must match");
-    }
-    if (n_heads % n_kv_heads != 0) {
-        throw std::invalid_argument(
-            "ScaledDotProductAttention::forward H must be divisible by H_kv");
-    }
-    if (is_causal && (query_position_offset > seq_k || seq_q > seq_k - query_position_offset)) {
-        throw std::invalid_argument(
-            "ScaledDotProductAttention::forward causal query_position_offset + T_q exceeds T_k");
-    }
+    // Zero-copy views for rank-4 tensors whose inner (T, d) planes are contiguous (e.g. KVCache slices).
+    const Tensor q_view = has_contiguous_inner_2d(query) ? query : query.contiguous();
+    const Tensor k_view = has_contiguous_inner_2d(key) ? key : key.contiguous();
+    const Tensor v_view = has_contiguous_inner_2d(value) ? value : value.contiguous();
 
-    const bool has_mask = key_padding_mask.has_value();
-    IntTensor mask_c;
-    if (has_mask) {
-        detail::validate_padding_mask_values(*key_padding_mask, batch, seq_k, kCaller);
-        mask_c = key_padding_mask->contiguous();
-    }
+    const std::size_t q_batch_stride = q_view.strides()[0];
+    const std::size_t q_head_stride = q_view.strides()[1];
+    const std::size_t k_batch_stride = k_view.strides()[0];
+    const std::size_t k_head_stride = k_view.strides()[1];
+    const std::size_t v_batch_stride = v_view.strides()[0];
+    const std::size_t v_head_stride = v_view.strides()[1];
 
-    const Tensor q_c = query.contiguous();
-    const Tensor k_c = key.contiguous();
-    const Tensor v_c = value.contiguous();
-
-    const TensorShape weights_shape({batch, n_heads, seq_q, seq_k});
     const TensorShape output_shape({batch, n_heads, seq_q, d_v});
-    Tensor probs = Tensor::uninitialized(weights_shape);
     Tensor output = Tensor::uninitialized(output_shape);
 
     const std::size_t group_size = n_heads / n_kv_heads;
@@ -318,153 +561,329 @@ SDPAOutput ScaledDotProductAttention::forward(const Tensor& query,
     const Eigen::Index t_k_i = static_cast<Eigen::Index>(seq_k);
     const Eigen::Index d_k_i = static_cast<Eigen::Index>(d_k);
     const Eigen::Index d_v_i = static_cast<Eigen::Index>(d_v);
-    const std::size_t q_stride = seq_q * d_k;
-    const std::size_t k_stride = seq_k * d_k;
-    const std::size_t v_stride = seq_k * d_v;
     const std::size_t p_stride = seq_q * seq_k;
     const std::size_t o_stride = seq_q * d_v;
     const Eigen::Index total_bh = static_cast<Eigen::Index>(batch * n_heads);
+    const Eigen::Index total_bkv = static_cast<Eigen::Index>(batch * n_kv_heads);
 
-    const float* q_ptr = q_c.data();
-    const float* k_ptr = k_c.data();
-    const float* v_ptr = v_c.data();
-    const std::int32_t* mask_ptr = has_mask ? mask_c.data() : nullptr;
-    float* p_ptr = probs.data();
+    const float* q_ptr = q_view.data();
+    const float* k_ptr = k_view.data();
+    const float* v_ptr = v_view.data();
+    const std::int32_t* mask_ptr = has_mask ? validated_mask->data() : nullptr;
+    float* o_ptr = output.data();
 
-    // Step 1: Compute pre-dropout probabilities in parallel over (b, h).
+    const bool grad_enabled = is_grad_enabled();
+    const bool active_dropout = is_training() && attn_dropout_p_ > 0.0f;
+    const bool fused_online = !grad_enabled && !need_weights && !active_dropout;
+
+    if (!scratch_) {
+        scratch_ = std::make_unique<ScratchState>();
+    }
+
+    // Fused no-grad, no-weights, no-dropout path avoids materializing (B, H, T_q, T_k).
+    if (fused_online) {
+        if (!has_mask) {
 #ifdef _OPENMP
-    const int num_threads = compute_parallel_threads(total_bh);
+            const int num_threads =
+                compute_parallel_threads(total_bh,
+                                         saturating_mul3(seq_q, seq_k, saturating_add(d_k, d_v)),
+                                         kMinOmpAttentionOps);
+#else
+            const int num_threads = 1;
+#endif
+            scratch_->ensure_threads(num_threads);
+#ifdef _OPENMP
 #pragma omp parallel num_threads(num_threads) if (num_threads > 1)
 #endif
-    {
-        std::vector<std::size_t> valid_idx;
-        std::vector<double> scores_d;
-        std::vector<double> exp_d;
-        exp_d.resize(seq_k);
-        if (has_mask) {
-            valid_idx.reserve(seq_k);
-            scores_d.resize(seq_k);
-        }
-        RowMajorMatrixXf scores_mat;
-        Eigen::RowVectorXf scores_row;
-        if (!has_mask && !is_causal) {
-            scores_mat.resize(t_q_i, t_k_i);
-        } else if (!has_mask && is_causal) {
-            scores_row.resize(t_k_i);
-        }
+            {
+                ThreadScratch& ws =
+                    scratch_->threads[static_cast<std::size_t>(current_thread_index())];
+                ensure_double_size(ws.exp_d, seq_k);
+                auto scores_row = reserve_row_view(ws.scores_row, t_k_i);
+                auto probs_row = reserve_row_view(ws.probs_row, t_k_i);
 
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
-        for (Eigen::Index bh_i = 0; bh_i < total_bh; ++bh_i) {
-            const std::size_t bh = static_cast<std::size_t>(bh_i);
-            const std::size_t b = bh / n_heads;
-            const std::size_t h = bh % n_heads;
-            const std::size_t kv_h = h / group_size;
-            const std::size_t bkv = b * n_kv_heads + kv_h;
+                for (Eigen::Index bh_i = 0; bh_i < total_bh; ++bh_i) {
+                    const std::size_t bh = static_cast<std::size_t>(bh_i);
+                    const std::size_t b = bh / n_heads;
+                    const std::size_t h = bh % n_heads;
+                    const std::size_t kv_h = h / group_size;
 
-            const Eigen::Map<const RowMajorMatrixXf> q_mat(q_ptr + bh * q_stride, t_q_i, d_k_i);
-            const Eigen::Map<const RowMajorMatrixXf> k_mat(k_ptr + bkv * k_stride, t_k_i, d_k_i);
-            Eigen::Map<RowMajorMatrixXf> p_mat(p_ptr + bh * p_stride, t_q_i, t_k_i);
+                    const Eigen::Map<const RowMajorMatrixXf> q_mat(
+                        q_ptr + b * q_batch_stride + h * q_head_stride, t_q_i, d_k_i);
+                    const Eigen::Map<const RowMajorMatrixXf> k_mat(
+                        k_ptr + b * k_batch_stride + kv_h * k_head_stride, t_k_i, d_k_i);
+                    const Eigen::Map<const RowMajorMatrixXf> v_mat(
+                        v_ptr + b * v_batch_stride + kv_h * v_head_stride, t_k_i, d_v_i);
+                    Eigen::Map<RowMajorMatrixXf> o_mat(o_ptr + bh * o_stride, t_q_i, d_v_i);
 
-            if (!has_mask && !is_causal) {
-                scores_mat.noalias() = q_mat * k_mat.transpose();
-                for (std::size_t i = 0; i < seq_q; ++i) {
-                    const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
-                    double max_s = static_cast<double>(scores_mat(i_idx, 0)) * scale_d;
-                    for (std::size_t j = 1; j < seq_k; ++j) {
-                        const double s =
-                            static_cast<double>(scores_mat(i_idx, static_cast<Eigen::Index>(j))) *
-                            scale_d;
-                        if (s > max_s) {
-                            max_s = s;
+                    for (std::size_t i = 0; i < seq_q; ++i) {
+                        const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
+                        const std::size_t valid_len =
+                            is_causal ? std::min(seq_k, query_position_offset + i + 1) : seq_k;
+                        const Eigen::Index valid_len_i = static_cast<Eigen::Index>(valid_len);
+                        scores_row.head(valid_len_i).noalias() =
+                            q_mat.row(i_idx) * k_mat.topRows(valid_len_i).transpose();
+                        const double inv_sum = softmax_scores_to_double(
+                            scores_row.data(), valid_len, scale_d, ws.exp_d);
+                        for (std::size_t j = 0; j < valid_len; ++j) {
+                            probs_row(static_cast<Eigen::Index>(j)) =
+                                static_cast<float>(ws.exp_d[j] * inv_sum);
                         }
-                    }
-                    double sum_exp = 0.0;
-                    for (std::size_t j = 0; j < seq_k; ++j) {
-                        const double s =
-                            static_cast<double>(scores_mat(i_idx, static_cast<Eigen::Index>(j))) *
-                            scale_d;
-                        const double e = std::exp(s - max_s);
-                        exp_d[j] = e;
-                        sum_exp += e;
-                    }
-                    const double inv_sum = 1.0 / sum_exp;
-                    for (std::size_t j = 0; j < seq_k; ++j) {
-                        p_mat(i_idx, static_cast<Eigen::Index>(j)) =
-                            static_cast<float>(exp_d[j] * inv_sum);
+                        o_mat.row(i_idx).noalias() =
+                            probs_row.head(valid_len_i) * v_mat.topRows(valid_len_i);
                     }
                 }
-            } else if (!has_mask && is_causal) {
-                for (std::size_t i = 0; i < seq_q; ++i) {
-                    const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
-                    const std::size_t valid_len = std::min(seq_k, query_position_offset + i + 1);
-                    const Eigen::Index valid_len_i = static_cast<Eigen::Index>(valid_len);
-                    scores_row.head(valid_len_i).noalias() =
-                        q_mat.row(i_idx) * k_mat.topRows(valid_len_i).transpose();
+            }
+        } else {
+#ifdef _OPENMP
+            const int num_threads = compute_parallel_threads(
+                total_bkv,
+                saturating_mul3(group_size, seq_q, saturating_mul(seq_k, saturating_add(d_k, d_v))),
+                kMinOmpAttentionOps);
+#else
+            const int num_threads = 1;
+#endif
+            scratch_->ensure_threads(num_threads);
+#ifdef _OPENMP
+#pragma omp parallel num_threads(num_threads) if (num_threads > 1)
+#endif
+            {
+                ThreadScratch& ws =
+                    scratch_->threads[static_cast<std::size_t>(current_thread_index())];
+                ensure_double_size(ws.exp_d, seq_k);
+                ws.valid_idx.reserve(seq_k);
+                auto scores_row = reserve_row_view(ws.scores_row, t_k_i);
+                auto probs_row = reserve_row_view(ws.probs_row, t_k_i);
 
-                    double max_s = static_cast<double>(scores_row(0)) * scale_d;
-                    for (std::size_t j = 1; j < valid_len; ++j) {
-                        const double s =
-                            static_cast<double>(scores_row(static_cast<Eigen::Index>(j))) * scale_d;
-                        if (s > max_s) {
-                            max_s = s;
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+                for (Eigen::Index bkv_i = 0; bkv_i < total_bkv; ++bkv_i) {
+                    const std::size_t bkv = static_cast<std::size_t>(bkv_i);
+                    const std::size_t b = bkv / n_kv_heads;
+                    const std::size_t kv_h = bkv % n_kv_heads;
+                    collect_valid_indices(mask_ptr + b * seq_k, seq_k, ws.valid_idx);
+                    const std::size_t n_valid = ws.valid_idx.size();
+                    if (n_valid == 0) {
+                        for (std::size_t g = 0; g < group_size; ++g) {
+                            const std::size_t h = kv_h * group_size + g;
+                            const std::size_t bh = b * n_heads + h;
+                            Eigen::Map<RowMajorMatrixXf>(o_ptr + bh * o_stride, t_q_i, d_v_i)
+                                .setZero();
                         }
-                    }
-                    double sum_exp = 0.0;
-                    for (std::size_t j = 0; j < valid_len; ++j) {
-                        const double s =
-                            static_cast<double>(scores_row(static_cast<Eigen::Index>(j))) * scale_d;
-                        const double e = std::exp(s - max_s);
-                        exp_d[j] = e;
-                        sum_exp += e;
-                    }
-                    const double inv_sum = 1.0 / sum_exp;
-                    for (std::size_t j = 0; j < valid_len; ++j) {
-                        p_mat(i_idx, static_cast<Eigen::Index>(j)) =
-                            static_cast<float>(exp_d[j] * inv_sum);
-                    }
-                    if (valid_len < seq_k) {
-                        p_mat.row(i_idx).tail(t_k_i - valid_len_i).setZero();
-                    }
-                }
-            } else {
-                const std::int32_t* mask_row = mask_ptr + b * seq_k;
-                for (std::size_t i = 0; i < seq_q; ++i) {
-                    const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
-                    const std::size_t key_limit =
-                        is_causal ? std::min(seq_k, query_position_offset + i + 1) : seq_k;
-                    valid_idx.clear();
-                    for (std::size_t j = 0; j < key_limit; ++j) {
-                        if (mask_row[j] == 0) {
-                            valid_idx.push_back(j);
-                        }
-                    }
-                    p_mat.row(i_idx).setZero();
-                    if (valid_idx.empty()) {
                         continue;
                     }
-                    const std::size_t valid_count = valid_idx.size();
-                    double max_s = -std::numeric_limits<double>::infinity();
-                    for (std::size_t u = 0; u < valid_count; ++u) {
-                        const Eigen::Index j_idx = static_cast<Eigen::Index>(valid_idx[u]);
-                        const double s =
-                            static_cast<double>(q_mat.row(i_idx).dot(k_mat.row(j_idx))) * scale_d;
-                        scores_d[u] = s;
-                        if (s > max_s) {
-                            max_s = s;
+
+                    const Eigen::Index n_valid_i = static_cast<Eigen::Index>(n_valid);
+                    const Eigen::Map<const RowMajorMatrixXf> k_mat(
+                        k_ptr + b * k_batch_stride + kv_h * k_head_stride, t_k_i, d_k_i);
+                    const Eigen::Map<const RowMajorMatrixXf> v_mat(
+                        v_ptr + b * v_batch_stride + kv_h * v_head_stride, t_k_i, d_v_i);
+                    auto k_valid = reserve_matrix_view(ws.k_valid, n_valid_i, d_k_i);
+                    auto v_valid = reserve_matrix_view(ws.v_valid, n_valid_i, d_v_i);
+                    gather_rows(k_mat, ws.valid_idx, k_valid);
+                    gather_rows(v_mat, ws.valid_idx, v_valid);
+
+                    for (std::size_t g = 0; g < group_size; ++g) {
+                        const std::size_t h = kv_h * group_size + g;
+                        const std::size_t bh = b * n_heads + h;
+                        const Eigen::Map<const RowMajorMatrixXf> q_mat(
+                            q_ptr + b * q_batch_stride + h * q_head_stride, t_q_i, d_k_i);
+                        Eigen::Map<RowMajorMatrixXf> o_mat(o_ptr + bh * o_stride, t_q_i, d_v_i);
+
+                        std::size_t valid_prefix = is_causal ? 0 : n_valid;
+                        for (std::size_t i = 0; i < seq_q; ++i) {
+                            const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
+                            if (is_causal) {
+                                const std::size_t key_limit =
+                                    std::min(seq_k, query_position_offset + i + 1);
+                                while (valid_prefix < n_valid &&
+                                       ws.valid_idx[valid_prefix] < key_limit) {
+                                    ++valid_prefix;
+                                }
+                            }
+                            if (valid_prefix == 0) {
+                                o_mat.row(i_idx).setZero();
+                                continue;
+                            }
+                            const Eigen::Index vp_i = static_cast<Eigen::Index>(valid_prefix);
+                            scores_row.head(vp_i).noalias() =
+                                q_mat.row(i_idx) * k_valid.topRows(vp_i).transpose();
+                            const double inv_sum = softmax_scores_to_double(
+                                scores_row.data(), valid_prefix, scale_d, ws.exp_d);
+                            for (std::size_t u = 0; u < valid_prefix; ++u) {
+                                probs_row(static_cast<Eigen::Index>(u)) =
+                                    static_cast<float>(ws.exp_d[u] * inv_sum);
+                            }
+                            o_mat.row(i_idx).noalias() =
+                                probs_row.head(vp_i) * v_valid.topRows(vp_i);
                         }
                     }
-                    double sum_exp = 0.0;
-                    for (std::size_t u = 0; u < valid_count; ++u) {
-                        const double e = std::exp(scores_d[u] - max_s);
-                        exp_d[u] = e;
-                        sum_exp += e;
+                }
+            }
+        }
+        return SDPAOutput{std::move(output), Tensor{}};
+    }
+
+    const TensorShape weights_shape({batch, n_heads, seq_q, seq_k});
+    Tensor probs = Tensor::uninitialized(weights_shape);
+    float* p_ptr = probs.data();
+
+    // Step 1: Compute pre-dropout probabilities.
+    if (!has_mask) {
+#ifdef _OPENMP
+        const int num_threads_p = compute_parallel_threads(
+            total_bh, saturating_mul3(seq_q, seq_k, d_k), kMinOmpAttentionOps);
+#else
+        const int num_threads_p = 1;
+#endif
+        scratch_->ensure_threads(num_threads_p);
+#ifdef _OPENMP
+#pragma omp parallel num_threads(num_threads_p) if (num_threads_p > 1)
+#endif
+        {
+            ThreadScratch& ws = scratch_->threads[static_cast<std::size_t>(current_thread_index())];
+            ensure_double_size(ws.exp_d, seq_k);
+
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (Eigen::Index bh_i = 0; bh_i < total_bh; ++bh_i) {
+                const std::size_t bh = static_cast<std::size_t>(bh_i);
+                const std::size_t b = bh / n_heads;
+                const std::size_t h = bh % n_heads;
+                const std::size_t kv_h = h / group_size;
+
+                const Eigen::Map<const RowMajorMatrixXf> q_mat(
+                    q_ptr + b * q_batch_stride + h * q_head_stride, t_q_i, d_k_i);
+                const Eigen::Map<const RowMajorMatrixXf> k_mat(
+                    k_ptr + b * k_batch_stride + kv_h * k_head_stride, t_k_i, d_k_i);
+                Eigen::Map<RowMajorMatrixXf> p_mat(p_ptr + bh * p_stride, t_q_i, t_k_i);
+
+                if (!is_causal) {
+                    auto scores_mat = reserve_matrix_view(ws.scores_mat, t_q_i, t_k_i);
+                    scores_mat.noalias() = q_mat * k_mat.transpose();
+                    for (std::size_t i = 0; i < seq_q; ++i) {
+                        const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
+                        const double inv_sum = softmax_scores_to_double(
+                            scores_mat.data() + i * seq_k, seq_k, scale_d, ws.exp_d);
+                        for (std::size_t j = 0; j < seq_k; ++j) {
+                            p_mat(i_idx, static_cast<Eigen::Index>(j)) =
+                                static_cast<float>(ws.exp_d[j] * inv_sum);
+                        }
                     }
-                    const double inv_sum = 1.0 / sum_exp;
-                    for (std::size_t u = 0; u < valid_count; ++u) {
-                        p_mat(i_idx, static_cast<Eigen::Index>(valid_idx[u])) =
-                            static_cast<float>(exp_d[u] * inv_sum);
+                } else {
+                    auto scores_row = reserve_row_view(ws.scores_row, t_k_i);
+                    for (std::size_t i = 0; i < seq_q; ++i) {
+                        const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
+                        const std::size_t valid_len =
+                            std::min(seq_k, query_position_offset + i + 1);
+                        const Eigen::Index valid_len_i = static_cast<Eigen::Index>(valid_len);
+                        scores_row.head(valid_len_i).noalias() =
+                            q_mat.row(i_idx) * k_mat.topRows(valid_len_i).transpose();
+                        const double inv_sum = softmax_scores_to_double(
+                            scores_row.data(), valid_len, scale_d, ws.exp_d);
+                        for (std::size_t j = 0; j < valid_len; ++j) {
+                            p_mat(i_idx, static_cast<Eigen::Index>(j)) =
+                                static_cast<float>(ws.exp_d[j] * inv_sum);
+                        }
+                        if (valid_len < seq_k) {
+                            p_mat.row(i_idx).tail(t_k_i - valid_len_i).setZero();
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+#ifdef _OPENMP
+        const int num_threads_p =
+            compute_parallel_threads(total_bkv,
+                                     saturating_mul3(group_size, seq_q, saturating_mul(seq_k, d_k)),
+                                     kMinOmpAttentionOps);
+#else
+        const int num_threads_p = 1;
+#endif
+        scratch_->ensure_threads(num_threads_p);
+#ifdef _OPENMP
+#pragma omp parallel num_threads(num_threads_p) if (num_threads_p > 1)
+#endif
+        {
+            ThreadScratch& ws = scratch_->threads[static_cast<std::size_t>(current_thread_index())];
+            ensure_double_size(ws.exp_d, seq_k);
+            ws.valid_idx.reserve(seq_k);
+
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (Eigen::Index bkv_i = 0; bkv_i < total_bkv; ++bkv_i) {
+                const std::size_t bkv = static_cast<std::size_t>(bkv_i);
+                const std::size_t b = bkv / n_kv_heads;
+                const std::size_t kv_h = bkv % n_kv_heads;
+                collect_valid_indices(mask_ptr + b * seq_k, seq_k, ws.valid_idx);
+                const std::size_t n_valid = ws.valid_idx.size();
+                if (n_valid == 0) {
+                    for (std::size_t g = 0; g < group_size; ++g) {
+                        const std::size_t h = kv_h * group_size + g;
+                        const std::size_t bh = b * n_heads + h;
+                        Eigen::Map<RowMajorMatrixXf>(p_ptr + bh * p_stride, t_q_i, t_k_i).setZero();
+                    }
+                    continue;
+                }
+
+                const Eigen::Index n_valid_i = static_cast<Eigen::Index>(n_valid);
+                const Eigen::Map<const RowMajorMatrixXf> k_mat(
+                    k_ptr + b * k_batch_stride + kv_h * k_head_stride, t_k_i, d_k_i);
+                auto k_valid = reserve_matrix_view(ws.k_valid, n_valid_i, d_k_i);
+                gather_rows(k_mat, ws.valid_idx, k_valid);
+
+                for (std::size_t g = 0; g < group_size; ++g) {
+                    const std::size_t h = kv_h * group_size + g;
+                    const std::size_t bh = b * n_heads + h;
+                    const Eigen::Map<const RowMajorMatrixXf> q_mat(
+                        q_ptr + b * q_batch_stride + h * q_head_stride, t_q_i, d_k_i);
+                    Eigen::Map<RowMajorMatrixXf> p_mat(p_ptr + bh * p_stride, t_q_i, t_k_i);
+
+                    if (!is_causal) {
+                        auto scores_mat = reserve_matrix_view(ws.scores_mat, t_q_i, n_valid_i);
+                        scores_mat.noalias() = q_mat * k_valid.transpose();
+                        for (std::size_t i = 0; i < seq_q; ++i) {
+                            const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
+                            p_mat.row(i_idx).setZero();
+                            const double inv_sum = softmax_scores_to_double(
+                                scores_mat.data() + i * n_valid, n_valid, scale_d, ws.exp_d);
+                            for (std::size_t u = 0; u < n_valid; ++u) {
+                                p_mat(i_idx, static_cast<Eigen::Index>(ws.valid_idx[u])) =
+                                    static_cast<float>(ws.exp_d[u] * inv_sum);
+                            }
+                        }
+                    } else {
+                        auto scores_row = reserve_row_view(ws.scores_row, n_valid_i);
+                        std::size_t valid_prefix = 0;
+                        for (std::size_t i = 0; i < seq_q; ++i) {
+                            const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
+                            const std::size_t key_limit =
+                                std::min(seq_k, query_position_offset + i + 1);
+                            while (valid_prefix < n_valid &&
+                                   ws.valid_idx[valid_prefix] < key_limit) {
+                                ++valid_prefix;
+                            }
+                            p_mat.row(i_idx).setZero();
+                            if (valid_prefix == 0) {
+                                continue;
+                            }
+                            const Eigen::Index vp_i = static_cast<Eigen::Index>(valid_prefix);
+                            scores_row.head(vp_i).noalias() =
+                                q_mat.row(i_idx) * k_valid.topRows(vp_i).transpose();
+                            const double inv_sum = softmax_scores_to_double(
+                                scores_row.data(), valid_prefix, scale_d, ws.exp_d);
+                            for (std::size_t u = 0; u < valid_prefix; ++u) {
+                                p_mat(i_idx, static_cast<Eigen::Index>(ws.valid_idx[u])) =
+                                    static_cast<float>(ws.exp_d[u] * inv_sum);
+                            }
+                        }
                     }
                 }
             }
@@ -472,56 +891,129 @@ SDPAOutput ScaledDotProductAttention::forward(const Tensor& query,
     }
 
     // Step 2: Run attention dropout serially outside OpenMP for thread-invariant determinism.
-    const bool grad_enabled = is_grad_enabled();
-    const bool active_dropout = is_training() && attn_dropout_p_ > 0.0f;
+    // Avoid cloning probs/weights when the caller sets need_weights == false.
     Tensor weights;
+    const float* w_ptr = nullptr;
     if (active_dropout) {
         weights = attn_dropout_.forward(probs);
-    } else if (grad_enabled) {
+        w_ptr = weights.data();
+    } else if (need_weights && grad_enabled) {
         weights = probs.clone();
+        w_ptr = weights.data();
     } else {
-        weights = std::move(probs);
+        w_ptr = probs.data();
     }
 
-    const float* w_ptr = weights.data();
-    float* o_ptr = output.data();
-
-    // Step 3: Compute context output in parallel over (b, h).
+    // Step 3: Compute context output.
+    if (!has_mask) {
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1)
+        const int num_threads_o = compute_parallel_threads(
+            total_bh, saturating_mul3(seq_q, seq_k, d_v), kMinOmpAttentionOps);
+#pragma omp parallel for schedule(static) num_threads(num_threads_o) if (num_threads_o > 1)
 #endif
-    for (Eigen::Index bh_i = 0; bh_i < total_bh; ++bh_i) {
-        const std::size_t bh = static_cast<std::size_t>(bh_i);
-        const std::size_t b = bh / n_heads;
-        const std::size_t h = bh % n_heads;
-        const std::size_t kv_h = h / group_size;
-        const std::size_t bkv = b * n_kv_heads + kv_h;
+        for (Eigen::Index bh_i = 0; bh_i < total_bh; ++bh_i) {
+            const std::size_t bh = static_cast<std::size_t>(bh_i);
+            const std::size_t b = bh / n_heads;
+            const std::size_t h = bh % n_heads;
+            const std::size_t kv_h = h / group_size;
 
-        const Eigen::Map<const RowMajorMatrixXf> w_mat(w_ptr + bh * p_stride, t_q_i, t_k_i);
-        const Eigen::Map<const RowMajorMatrixXf> v_mat(v_ptr + bkv * v_stride, t_k_i, d_v_i);
-        Eigen::Map<RowMajorMatrixXf> o_mat(o_ptr + bh * o_stride, t_q_i, d_v_i);
+            const Eigen::Map<const RowMajorMatrixXf> w_mat(w_ptr + bh * p_stride, t_q_i, t_k_i);
+            const Eigen::Map<const RowMajorMatrixXf> v_mat(
+                v_ptr + b * v_batch_stride + kv_h * v_head_stride, t_k_i, d_v_i);
+            Eigen::Map<RowMajorMatrixXf> o_mat(o_ptr + bh * o_stride, t_q_i, d_v_i);
 
-        if (!has_mask && !is_causal) {
-            o_mat.noalias() = w_mat * v_mat;
-        } else if (!has_mask && is_causal) {
-            for (std::size_t i = 0; i < seq_q; ++i) {
-                const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
-                const Eigen::Index valid_len_i =
-                    static_cast<Eigen::Index>(std::min(seq_k, query_position_offset + i + 1));
-                o_mat.row(i_idx).noalias() =
-                    w_mat.row(i_idx).head(valid_len_i) * v_mat.topRows(valid_len_i);
+            if (!is_causal) {
+                o_mat.noalias() = w_mat * v_mat;
+            } else {
+                for (std::size_t i = 0; i < seq_q; ++i) {
+                    const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
+                    const Eigen::Index valid_len_i =
+                        static_cast<Eigen::Index>(std::min(seq_k, query_position_offset + i + 1));
+                    o_mat.row(i_idx).noalias() =
+                        w_mat.row(i_idx).head(valid_len_i) * v_mat.topRows(valid_len_i);
+                }
             }
-        } else {
-            const std::int32_t* mask_row = mask_ptr + b * seq_k;
-            for (std::size_t i = 0; i < seq_q; ++i) {
-                const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
-                const std::size_t key_limit =
-                    is_causal ? std::min(seq_k, query_position_offset + i + 1) : seq_k;
-                o_mat.row(i_idx).setZero();
-                for (std::size_t j = 0; j < key_limit; ++j) {
-                    if (mask_row[j] == 0) {
-                        const Eigen::Index j_idx = static_cast<Eigen::Index>(j);
-                        o_mat.row(i_idx).noalias() += w_mat(i_idx, j_idx) * v_mat.row(j_idx);
+        }
+    } else {
+#ifdef _OPENMP
+        const int num_threads_o =
+            compute_parallel_threads(total_bkv,
+                                     saturating_mul3(group_size, seq_q, saturating_mul(seq_k, d_v)),
+                                     kMinOmpAttentionOps);
+#else
+        const int num_threads_o = 1;
+#endif
+        scratch_->ensure_threads(num_threads_o);
+#ifdef _OPENMP
+#pragma omp parallel num_threads(num_threads_o) if (num_threads_o > 1)
+#endif
+        {
+            ThreadScratch& ws = scratch_->threads[static_cast<std::size_t>(current_thread_index())];
+            ws.valid_idx.reserve(seq_k);
+
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (Eigen::Index bkv_i = 0; bkv_i < total_bkv; ++bkv_i) {
+                const std::size_t bkv = static_cast<std::size_t>(bkv_i);
+                const std::size_t b = bkv / n_kv_heads;
+                const std::size_t kv_h = bkv % n_kv_heads;
+                collect_valid_indices(mask_ptr + b * seq_k, seq_k, ws.valid_idx);
+                const std::size_t n_valid = ws.valid_idx.size();
+                if (n_valid == 0) {
+                    for (std::size_t g = 0; g < group_size; ++g) {
+                        const std::size_t h = kv_h * group_size + g;
+                        const std::size_t bh = b * n_heads + h;
+                        Eigen::Map<RowMajorMatrixXf>(o_ptr + bh * o_stride, t_q_i, d_v_i).setZero();
+                    }
+                    continue;
+                }
+
+                const Eigen::Index n_valid_i = static_cast<Eigen::Index>(n_valid);
+                const Eigen::Map<const RowMajorMatrixXf> v_mat(
+                    v_ptr + b * v_batch_stride + kv_h * v_head_stride, t_k_i, d_v_i);
+                auto v_valid = reserve_matrix_view(ws.v_valid, n_valid_i, d_v_i);
+                gather_rows(v_mat, ws.valid_idx, v_valid);
+
+                for (std::size_t g = 0; g < group_size; ++g) {
+                    const std::size_t h = kv_h * group_size + g;
+                    const std::size_t bh = b * n_heads + h;
+                    const Eigen::Map<const RowMajorMatrixXf> w_mat(
+                        w_ptr + bh * p_stride, t_q_i, t_k_i);
+                    Eigen::Map<RowMajorMatrixXf> o_mat(o_ptr + bh * o_stride, t_q_i, d_v_i);
+
+                    if (!is_causal) {
+                        auto w_valid = reserve_matrix_view(ws.w_valid, t_q_i, n_valid_i);
+                        for (std::size_t i = 0; i < seq_q; ++i) {
+                            const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
+                            for (std::size_t u = 0; u < n_valid; ++u) {
+                                w_valid(i_idx, static_cast<Eigen::Index>(u)) =
+                                    w_mat(i_idx, static_cast<Eigen::Index>(ws.valid_idx[u]));
+                            }
+                        }
+                        o_mat.noalias() = w_valid * v_valid;
+                    } else {
+                        auto w_row = reserve_row_view(ws.w_row, n_valid_i);
+                        std::size_t valid_prefix = 0;
+                        for (std::size_t i = 0; i < seq_q; ++i) {
+                            const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
+                            const std::size_t key_limit =
+                                std::min(seq_k, query_position_offset + i + 1);
+                            while (valid_prefix < n_valid &&
+                                   ws.valid_idx[valid_prefix] < key_limit) {
+                                ++valid_prefix;
+                            }
+                            if (valid_prefix == 0) {
+                                o_mat.row(i_idx).setZero();
+                                continue;
+                            }
+                            const Eigen::Index vp_i = static_cast<Eigen::Index>(valid_prefix);
+                            for (std::size_t u = 0; u < valid_prefix; ++u) {
+                                w_row(static_cast<Eigen::Index>(u)) =
+                                    w_mat(i_idx, static_cast<Eigen::Index>(ws.valid_idx[u]));
+                            }
+                            o_mat.row(i_idx).noalias() = w_row.head(vp_i) * v_valid.topRows(vp_i);
+                        }
                     }
                 }
             }
@@ -529,14 +1021,12 @@ SDPAOutput ScaledDotProductAttention::forward(const Tensor& query,
     }
 
     if (grad_enabled) {
-        cached_q_.copy_from(q_c);
-        cached_k_.copy_from(k_c);
-        cached_v_.copy_from(v_c);
-        // Keep caches isolated from returned weights so caller mutations cannot corrupt backward.
+        cached_q_.copy_from(q_view);
+        cached_k_.copy_from(k_view);
+        cached_v_.copy_from(v_view);
         cached_probs_ = std::move(probs);
-        cached_weights_ = active_dropout ? weights.clone() : cached_probs_;
         if (has_mask) {
-            cached_mask_.copy_from(mask_c);
+            cached_mask_.copy_from(*validated_mask);
         } else {
             cached_mask_ = IntTensor{};
         }
@@ -545,9 +1035,20 @@ SDPAOutput ScaledDotProductAttention::forward(const Tensor& query,
         cached_had_active_dropout_ = active_dropout;
         cached_query_position_offset_ = query_position_offset;
         cached_output_shape_ = output_shape;
+
+        if (!need_weights) {
+            cached_weights_ = active_dropout ? std::move(weights) : cached_probs_;
+            return SDPAOutput{std::move(output), Tensor{}};
+        }
+        // Isolate cached weights from caller mutations when returning weights.
+        cached_weights_ = active_dropout ? weights.clone() : cached_probs_;
+        return SDPAOutput{std::move(output), std::move(weights)};
     }
 
-    return SDPAOutput{std::move(output), std::move(weights)};
+    if (!need_weights) {
+        return SDPAOutput{std::move(output), Tensor{}};
+    }
+    return SDPAOutput{std::move(output), active_dropout ? std::move(weights) : std::move(probs)};
 }
 
 SDPABackward ScaledDotProductAttention::backward(const Tensor& grad_output) {
@@ -593,55 +1094,181 @@ SDPABackward ScaledDotProductAttention::backward(const Tensor& grad_output) {
     float* dv_ptr = grad_v.data();
     float* dp_drop_ptr = d_p_drop.data();
 
+    if (!scratch_) {
+        scratch_ = std::make_unique<ScratchState>();
+    }
+
+#ifdef _OPENMP
+    const int num_threads_dv =
+        compute_parallel_threads(total_bkv,
+                                 saturating_mul3(group_size, seq_q, saturating_mul(seq_k, d_v)),
+                                 kMinOmpAttentionOps);
+    const int num_threads_dk =
+        compute_parallel_threads(total_bkv,
+                                 saturating_mul3(group_size, seq_q, saturating_mul(seq_k, d_k)),
+                                 kMinOmpAttentionOps);
+#else
+    const int num_threads_dv = 1;
+    const int num_threads_dk = 1;
+#endif
+    scratch_->ensure_threads(std::max(num_threads_dv, num_threads_dk));
+
     // Step 1: Compute dP_drop and dV in parallel over (b, kv_h) with zero atomics.
 #ifdef _OPENMP
-    const int num_threads = compute_parallel_threads(total_bkv);
-#pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1)
+#pragma omp parallel num_threads(num_threads_dv) if (num_threads_dv > 1)
 #endif
-    for (Eigen::Index bkv_i = 0; bkv_i < total_bkv; ++bkv_i) {
-        const std::size_t bkv = static_cast<std::size_t>(bkv_i);
-        const std::size_t b = bkv / n_kv_heads;
-        const std::size_t kv_h = bkv % n_kv_heads;
+    {
+        ThreadScratch& ws = scratch_->threads[static_cast<std::size_t>(current_thread_index())];
+        if (has_cached_mask_) {
+            ws.valid_idx.reserve(seq_k);
+            ws.active_q_idx.reserve(seq_q);
+        }
 
-        const Eigen::Map<const RowMajorMatrixXf> v_mat(v_ptr + bkv * v_stride, t_k_i, d_v_i);
-        Eigen::Map<RowMajorMatrixXf> dv_mat(dv_ptr + bkv * v_stride, t_k_i, d_v_i);
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+        for (Eigen::Index bkv_i = 0; bkv_i < total_bkv; ++bkv_i) {
+            const std::size_t bkv = static_cast<std::size_t>(bkv_i);
+            const std::size_t b = bkv / n_kv_heads;
+            const std::size_t kv_h = bkv % n_kv_heads;
 
-        for (std::size_t g = 0; g < group_size; ++g) {
-            const std::size_t h = kv_h * group_size + g;
-            const std::size_t bh = b * n_heads + h;
+            const Eigen::Map<const RowMajorMatrixXf> v_mat(v_ptr + bkv * v_stride, t_k_i, d_v_i);
+            Eigen::Map<RowMajorMatrixXf> dv_mat(dv_ptr + bkv * v_stride, t_k_i, d_v_i);
 
-            const Eigen::Map<const RowMajorMatrixXf> do_mat(do_ptr + bh * o_stride, t_q_i, d_v_i);
-            const Eigen::Map<const RowMajorMatrixXf> w_mat(w_ptr + bh * p_stride, t_q_i, t_k_i);
-            Eigen::Map<RowMajorMatrixXf> dp_drop_mat(dp_drop_ptr + bh * p_stride, t_q_i, t_k_i);
+            if (!has_cached_mask_) {
+                for (std::size_t g = 0; g < group_size; ++g) {
+                    const std::size_t h = kv_h * group_size + g;
+                    const std::size_t bh = b * n_heads + h;
 
-            if (!has_cached_mask_ && !cached_is_causal_) {
-                dp_drop_mat.noalias() = do_mat * v_mat.transpose();
-                dv_mat.noalias() += w_mat.transpose() * do_mat;
-            } else if (!has_cached_mask_ && cached_is_causal_) {
-                for (std::size_t i = 0; i < seq_q; ++i) {
-                    const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
-                    const Eigen::Index valid_len_i = static_cast<Eigen::Index>(
-                        std::min(seq_k, cached_query_position_offset_ + i + 1));
-                    dp_drop_mat.row(i_idx).head(valid_len_i).noalias() =
-                        do_mat.row(i_idx) * v_mat.topRows(valid_len_i).transpose();
-                    dv_mat.topRows(valid_len_i).noalias() +=
-                        w_mat.row(i_idx).head(valid_len_i).transpose() * do_mat.row(i_idx);
-                }
-            } else {
-                const std::int32_t* mask_row = mask_ptr + b * seq_k;
-                for (std::size_t i = 0; i < seq_q; ++i) {
-                    const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
-                    const std::size_t key_limit =
-                        cached_is_causal_ ? std::min(seq_k, cached_query_position_offset_ + i + 1)
-                                          : seq_k;
-                    for (std::size_t j = 0; j < key_limit; ++j) {
-                        if (mask_row[j] == 0) {
-                            const Eigen::Index j_idx = static_cast<Eigen::Index>(j);
-                            dp_drop_mat(i_idx, j_idx) = do_mat.row(i_idx).dot(v_mat.row(j_idx));
-                            dv_mat.row(j_idx).noalias() += w_mat(i_idx, j_idx) * do_mat.row(i_idx);
+                    const Eigen::Map<const RowMajorMatrixXf> do_mat(
+                        do_ptr + bh * o_stride, t_q_i, d_v_i);
+                    const Eigen::Map<const RowMajorMatrixXf> w_mat(
+                        w_ptr + bh * p_stride, t_q_i, t_k_i);
+                    Eigen::Map<RowMajorMatrixXf> dp_drop_mat(
+                        dp_drop_ptr + bh * p_stride, t_q_i, t_k_i);
+
+                    if (!cached_is_causal_) {
+                        dp_drop_mat.noalias() = do_mat * v_mat.transpose();
+                        dv_mat.noalias() += w_mat.transpose() * do_mat;
+                    } else {
+                        for (std::size_t i = 0; i < seq_q; ++i) {
+                            const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
+                            // Skip zero-gradient rows so 0.0f * NaN/Inf in future tokens cannot leak.
+                            if (is_row_all_zero(do_mat.row(i_idx))) {
+                                continue;
+                            }
+                            const Eigen::Index valid_len_i = static_cast<Eigen::Index>(
+                                std::min(seq_k, cached_query_position_offset_ + i + 1));
+                            dp_drop_mat.row(i_idx).head(valid_len_i).noalias() =
+                                do_mat.row(i_idx) * v_mat.topRows(valid_len_i).transpose();
+                            dv_mat.topRows(valid_len_i).noalias() +=
+                                w_mat.row(i_idx).head(valid_len_i).transpose() * do_mat.row(i_idx);
                         }
                     }
                 }
+            } else {
+                collect_valid_indices(mask_ptr + b * seq_k, seq_k, ws.valid_idx);
+                const std::size_t n_valid = ws.valid_idx.size();
+                if (n_valid == 0) {
+                    continue;
+                }
+                const Eigen::Index n_valid_i = static_cast<Eigen::Index>(n_valid);
+                auto v_valid = reserve_matrix_view(ws.v_valid, n_valid_i, d_v_i);
+                auto dv_valid = reserve_matrix_view(ws.dv_valid, n_valid_i, d_v_i);
+                gather_rows(v_mat, ws.valid_idx, v_valid);
+                dv_valid.setZero();
+
+                for (std::size_t g = 0; g < group_size; ++g) {
+                    const std::size_t h = kv_h * group_size + g;
+                    const std::size_t bh = b * n_heads + h;
+
+                    const Eigen::Map<const RowMajorMatrixXf> do_mat(
+                        do_ptr + bh * o_stride, t_q_i, d_v_i);
+                    const Eigen::Map<const RowMajorMatrixXf> w_mat(
+                        w_ptr + bh * p_stride, t_q_i, t_k_i);
+                    Eigen::Map<RowMajorMatrixXf> dp_drop_mat(
+                        dp_drop_ptr + bh * p_stride, t_q_i, t_k_i);
+
+                    if (!cached_is_causal_) {
+                        collect_active_query_rows(do_mat, seq_q, ws.active_q_idx);
+                        const std::size_t n_active = ws.active_q_idx.size();
+                        if (n_active == 0) {
+                            continue;
+                        }
+                        const Eigen::Index n_active_i = static_cast<Eigen::Index>(n_active);
+                        auto dp_valid = reserve_matrix_view(ws.dp_valid, n_active_i, n_valid_i);
+                        auto w_valid = reserve_matrix_view(ws.w_valid, n_active_i, n_valid_i);
+                        if (n_active == seq_q) {
+                            dp_valid.noalias() = do_mat * v_valid.transpose();
+                            for (std::size_t i = 0; i < seq_q; ++i) {
+                                const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
+                                for (std::size_t u = 0; u < n_valid; ++u) {
+                                    w_valid(i_idx, static_cast<Eigen::Index>(u)) =
+                                        w_mat(i_idx, static_cast<Eigen::Index>(ws.valid_idx[u]));
+                                }
+                            }
+                            dv_valid.noalias() += w_valid.transpose() * do_mat;
+                            for (std::size_t i = 0; i < seq_q; ++i) {
+                                const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
+                                for (std::size_t u = 0; u < n_valid; ++u) {
+                                    dp_drop_mat(i_idx, static_cast<Eigen::Index>(ws.valid_idx[u])) =
+                                        dp_valid(i_idx, static_cast<Eigen::Index>(u));
+                                }
+                            }
+                        } else {
+                            auto do_active = reserve_matrix_view(ws.do_active, n_active_i, d_v_i);
+                            gather_rows(do_mat, ws.active_q_idx, do_active);
+                            dp_valid.noalias() = do_active * v_valid.transpose();
+                            for (std::size_t r = 0; r < n_active; ++r) {
+                                const Eigen::Index r_idx = static_cast<Eigen::Index>(r);
+                                const Eigen::Index q_idx =
+                                    static_cast<Eigen::Index>(ws.active_q_idx[r]);
+                                for (std::size_t u = 0; u < n_valid; ++u) {
+                                    w_valid(r_idx, static_cast<Eigen::Index>(u)) =
+                                        w_mat(q_idx, static_cast<Eigen::Index>(ws.valid_idx[u]));
+                                }
+                            }
+                            dv_valid.noalias() += w_valid.transpose() * do_active;
+                            for (std::size_t r = 0; r < n_active; ++r) {
+                                const Eigen::Index r_idx = static_cast<Eigen::Index>(r);
+                                const Eigen::Index q_idx =
+                                    static_cast<Eigen::Index>(ws.active_q_idx[r]);
+                                for (std::size_t u = 0; u < n_valid; ++u) {
+                                    dp_drop_mat(q_idx, static_cast<Eigen::Index>(ws.valid_idx[u])) =
+                                        dp_valid(r_idx, static_cast<Eigen::Index>(u));
+                                }
+                            }
+                        }
+                    } else {
+                        auto dp_row = reserve_row_view(ws.dp_row, n_valid_i);
+                        auto w_row = reserve_row_view(ws.w_row, n_valid_i);
+                        std::size_t valid_prefix = 0;
+                        for (std::size_t i = 0; i < seq_q; ++i) {
+                            const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
+                            const std::size_t key_limit =
+                                std::min(seq_k, cached_query_position_offset_ + i + 1);
+                            while (valid_prefix < n_valid &&
+                                   ws.valid_idx[valid_prefix] < key_limit) {
+                                ++valid_prefix;
+                            }
+                            if (valid_prefix == 0 || is_row_all_zero(do_mat.row(i_idx))) {
+                                continue;
+                            }
+                            const Eigen::Index vp_i = static_cast<Eigen::Index>(valid_prefix);
+                            dp_row.head(vp_i).noalias() =
+                                do_mat.row(i_idx) * v_valid.topRows(vp_i).transpose();
+                            for (std::size_t u = 0; u < valid_prefix; ++u) {
+                                w_row(static_cast<Eigen::Index>(u)) =
+                                    w_mat(i_idx, static_cast<Eigen::Index>(ws.valid_idx[u]));
+                                dp_drop_mat(i_idx, static_cast<Eigen::Index>(ws.valid_idx[u])) =
+                                    dp_row(static_cast<Eigen::Index>(u));
+                            }
+                            dv_valid.topRows(vp_i).noalias() +=
+                                w_row.head(vp_i).transpose() * do_mat.row(i_idx);
+                        }
+                    }
+                }
+                scatter_rows_memcpy(dv_valid, ws.valid_idx, dv_mat);
             }
         }
     }
@@ -652,15 +1279,13 @@ SDPABackward ScaledDotProductAttention::backward(const Tensor& grad_output) {
 
     // Step 3: Compute softmax Jacobian, dQ, and dK in parallel over (b, kv_h) with zero atomics.
 #ifdef _OPENMP
-#pragma omp parallel num_threads(num_threads) if (num_threads > 1)
+#pragma omp parallel num_threads(num_threads_dk) if (num_threads_dk > 1)
 #endif
     {
-        RowMajorMatrixXf ds_mat;
-        Eigen::RowVectorXf ds_row;
-        if (!has_cached_mask_ && !cached_is_causal_) {
-            ds_mat.resize(t_q_i, t_k_i);
-        } else if (!has_cached_mask_ && cached_is_causal_) {
-            ds_row.resize(t_k_i);
+        ThreadScratch& ws = scratch_->threads[static_cast<std::size_t>(current_thread_index())];
+        if (has_cached_mask_) {
+            ws.valid_idx.reserve(seq_k);
+            ws.active_q_idx.reserve(seq_q);
         }
 
 #ifdef _OPENMP
@@ -674,97 +1299,194 @@ SDPABackward ScaledDotProductAttention::backward(const Tensor& grad_output) {
             const Eigen::Map<const RowMajorMatrixXf> k_mat(k_ptr + bkv * k_stride, t_k_i, d_k_i);
             Eigen::Map<RowMajorMatrixXf> dk_mat(dk_ptr + bkv * k_stride, t_k_i, d_k_i);
 
-            for (std::size_t g = 0; g < group_size; ++g) {
-                const std::size_t h = kv_h * group_size + g;
-                const std::size_t bh = b * n_heads + h;
+            if (!has_cached_mask_) {
+                for (std::size_t g = 0; g < group_size; ++g) {
+                    const std::size_t h = kv_h * group_size + g;
+                    const std::size_t bh = b * n_heads + h;
 
-                const Eigen::Map<const RowMajorMatrixXf> q_mat(q_ptr + bh * q_stride, t_q_i, d_k_i);
-                const Eigen::Map<const RowMajorMatrixXf> p_mat(p_ptr + bh * p_stride, t_q_i, t_k_i);
-                const Eigen::Map<const RowMajorMatrixXf> dp_mat(
-                    dp_ptr + bh * p_stride, t_q_i, t_k_i);
-                Eigen::Map<RowMajorMatrixXf> dq_mat(dq_ptr + bh * q_stride, t_q_i, d_k_i);
+                    const Eigen::Map<const RowMajorMatrixXf> q_mat(
+                        q_ptr + bh * q_stride, t_q_i, d_k_i);
+                    const Eigen::Map<const RowMajorMatrixXf> p_mat(
+                        p_ptr + bh * p_stride, t_q_i, t_k_i);
+                    const Eigen::Map<const RowMajorMatrixXf> dp_mat(
+                        dp_ptr + bh * p_stride, t_q_i, t_k_i);
+                    const Eigen::Map<const RowMajorMatrixXf> do_mat(
+                        do_ptr + bh * o_stride, t_q_i, d_v_i);
+                    Eigen::Map<RowMajorMatrixXf> dq_mat(dq_ptr + bh * q_stride, t_q_i, d_k_i);
 
-                if (!has_cached_mask_ && !cached_is_causal_) {
-                    for (std::size_t i = 0; i < seq_q; ++i) {
-                        const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
-                        double dot_i = 0.0;
-                        for (std::size_t j = 0; j < seq_k; ++j) {
-                            const Eigen::Index j_idx = static_cast<Eigen::Index>(j);
-                            dot_i += static_cast<double>(p_mat(i_idx, j_idx)) *
-                                     static_cast<double>(dp_mat(i_idx, j_idx));
-                        }
-                        for (std::size_t j = 0; j < seq_k; ++j) {
-                            const Eigen::Index j_idx = static_cast<Eigen::Index>(j);
-                            const double p_val = static_cast<double>(p_mat(i_idx, j_idx));
-                            const double dp_val = static_cast<double>(dp_mat(i_idx, j_idx));
-                            ds_mat(i_idx, j_idx) =
-                                static_cast<float>(scale_d * p_val * (dp_val - dot_i));
-                        }
-                    }
-                    dq_mat.noalias() = ds_mat * k_mat;
-                    dk_mat.noalias() += ds_mat.transpose() * q_mat;
-                } else if (!has_cached_mask_ && cached_is_causal_) {
-                    for (std::size_t i = 0; i < seq_q; ++i) {
-                        const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
-                        const std::size_t valid_len =
-                            std::min(seq_k, cached_query_position_offset_ + i + 1);
-                        const Eigen::Index valid_len_i = static_cast<Eigen::Index>(valid_len);
-                        double dot_i = 0.0;
-                        for (std::size_t j = 0; j < valid_len; ++j) {
-                            const Eigen::Index j_idx = static_cast<Eigen::Index>(j);
-                            dot_i += static_cast<double>(p_mat(i_idx, j_idx)) *
-                                     static_cast<double>(dp_mat(i_idx, j_idx));
-                        }
-                        for (std::size_t j = 0; j < valid_len; ++j) {
-                            const Eigen::Index j_idx = static_cast<Eigen::Index>(j);
-                            const double p_val = static_cast<double>(p_mat(i_idx, j_idx));
-                            const double dp_val = static_cast<double>(dp_mat(i_idx, j_idx));
-                            ds_row(j_idx) = static_cast<float>(scale_d * p_val * (dp_val - dot_i));
-                        }
-                        dq_mat.row(i_idx).noalias() =
-                            ds_row.head(valid_len_i) * k_mat.topRows(valid_len_i);
-                        dk_mat.topRows(valid_len_i).noalias() +=
-                            ds_row.head(valid_len_i).transpose() * q_mat.row(i_idx);
-                    }
-                } else {
-                    const std::int32_t* mask_row = mask_ptr + b * seq_k;
-                    for (std::size_t i = 0; i < seq_q; ++i) {
-                        const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
-                        const std::size_t key_limit =
-                            cached_is_causal_
-                                ? std::min(seq_k, cached_query_position_offset_ + i + 1)
-                                : seq_k;
-                        double dot_i = 0.0;
-                        bool any_valid = false;
-                        for (std::size_t j = 0; j < key_limit; ++j) {
-                            if (mask_row[j] == 0) {
+                    if (!cached_is_causal_) {
+                        auto ds_mat = reserve_matrix_view(ws.ds_mat, t_q_i, t_k_i);
+                        for (std::size_t i = 0; i < seq_q; ++i) {
+                            const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
+                            double dot_i = 0.0;
+                            for (std::size_t j = 0; j < seq_k; ++j) {
                                 const Eigen::Index j_idx = static_cast<Eigen::Index>(j);
                                 dot_i += static_cast<double>(p_mat(i_idx, j_idx)) *
                                          static_cast<double>(dp_mat(i_idx, j_idx));
-                                any_valid = true;
                             }
-                        }
-                        if (!any_valid) {
-                            continue;
-                        }
-                        for (std::size_t j = 0; j < key_limit; ++j) {
-                            if (mask_row[j] == 0) {
+                            for (std::size_t j = 0; j < seq_k; ++j) {
                                 const Eigen::Index j_idx = static_cast<Eigen::Index>(j);
                                 const double p_val = static_cast<double>(p_mat(i_idx, j_idx));
                                 const double dp_val = static_cast<double>(dp_mat(i_idx, j_idx));
-                                const float ds_val =
+                                ds_mat(i_idx, j_idx) =
                                     static_cast<float>(scale_d * p_val * (dp_val - dot_i));
-                                dq_mat.row(i_idx).noalias() += ds_val * k_mat.row(j_idx);
-                                dk_mat.row(j_idx).noalias() += ds_val * q_mat.row(i_idx);
                             }
+                        }
+                        dq_mat.noalias() = ds_mat * k_mat;
+                        dk_mat.noalias() += ds_mat.transpose() * q_mat;
+                    } else {
+                        auto ds_row = reserve_row_view(ws.ds_row, t_k_i);
+                        for (std::size_t i = 0; i < seq_q; ++i) {
+                            const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
+                            // Skip zero-gradient rows so 0.0f * NaN/Inf in future tokens cannot leak.
+                            if (is_row_all_zero(do_mat.row(i_idx))) {
+                                continue;
+                            }
+                            const std::size_t valid_len =
+                                std::min(seq_k, cached_query_position_offset_ + i + 1);
+                            const Eigen::Index valid_len_i = static_cast<Eigen::Index>(valid_len);
+                            double dot_i = 0.0;
+                            for (std::size_t j = 0; j < valid_len; ++j) {
+                                const Eigen::Index j_idx = static_cast<Eigen::Index>(j);
+                                dot_i += static_cast<double>(p_mat(i_idx, j_idx)) *
+                                         static_cast<double>(dp_mat(i_idx, j_idx));
+                            }
+                            for (std::size_t j = 0; j < valid_len; ++j) {
+                                const Eigen::Index j_idx = static_cast<Eigen::Index>(j);
+                                const double p_val = static_cast<double>(p_mat(i_idx, j_idx));
+                                const double dp_val = static_cast<double>(dp_mat(i_idx, j_idx));
+                                ds_row(j_idx) =
+                                    static_cast<float>(scale_d * p_val * (dp_val - dot_i));
+                            }
+                            dq_mat.row(i_idx).noalias() =
+                                ds_row.head(valid_len_i) * k_mat.topRows(valid_len_i);
+                            dk_mat.topRows(valid_len_i).noalias() +=
+                                ds_row.head(valid_len_i).transpose() * q_mat.row(i_idx);
                         }
                     }
                 }
+            } else {
+                collect_valid_indices(mask_ptr + b * seq_k, seq_k, ws.valid_idx);
+                const std::size_t n_valid = ws.valid_idx.size();
+                if (n_valid == 0) {
+                    continue;
+                }
+                const Eigen::Index n_valid_i = static_cast<Eigen::Index>(n_valid);
+                auto k_valid = reserve_matrix_view(ws.k_valid, n_valid_i, d_k_i);
+                auto dk_valid = reserve_matrix_view(ws.dk_valid, n_valid_i, d_k_i);
+                gather_rows(k_mat, ws.valid_idx, k_valid);
+                dk_valid.setZero();
+
+                for (std::size_t g = 0; g < group_size; ++g) {
+                    const std::size_t h = kv_h * group_size + g;
+                    const std::size_t bh = b * n_heads + h;
+
+                    const Eigen::Map<const RowMajorMatrixXf> q_mat(
+                        q_ptr + bh * q_stride, t_q_i, d_k_i);
+                    const Eigen::Map<const RowMajorMatrixXf> p_mat(
+                        p_ptr + bh * p_stride, t_q_i, t_k_i);
+                    const Eigen::Map<const RowMajorMatrixXf> dp_mat(
+                        dp_ptr + bh * p_stride, t_q_i, t_k_i);
+                    const Eigen::Map<const RowMajorMatrixXf> do_mat(
+                        do_ptr + bh * o_stride, t_q_i, d_v_i);
+                    Eigen::Map<RowMajorMatrixXf> dq_mat(dq_ptr + bh * q_stride, t_q_i, d_k_i);
+
+                    if (!cached_is_causal_) {
+                        collect_active_query_rows(do_mat, seq_q, ws.active_q_idx);
+                        const std::size_t n_active = ws.active_q_idx.size();
+                        if (n_active == 0) {
+                            continue;
+                        }
+                        const Eigen::Index n_active_i = static_cast<Eigen::Index>(n_active);
+                        auto ds_valid = reserve_matrix_view(ws.ds_mat, n_active_i, n_valid_i);
+                        for (std::size_t r = 0; r < n_active; ++r) {
+                            const Eigen::Index r_idx = static_cast<Eigen::Index>(r);
+                            const Eigen::Index i_idx =
+                                static_cast<Eigen::Index>(ws.active_q_idx[r]);
+                            double dot_i = 0.0;
+                            for (std::size_t u = 0; u < n_valid; ++u) {
+                                const Eigen::Index j_idx =
+                                    static_cast<Eigen::Index>(ws.valid_idx[u]);
+                                dot_i += static_cast<double>(p_mat(i_idx, j_idx)) *
+                                         static_cast<double>(dp_mat(i_idx, j_idx));
+                            }
+                            for (std::size_t u = 0; u < n_valid; ++u) {
+                                const Eigen::Index j_idx =
+                                    static_cast<Eigen::Index>(ws.valid_idx[u]);
+                                const double p_val = static_cast<double>(p_mat(i_idx, j_idx));
+                                const double dp_val = static_cast<double>(dp_mat(i_idx, j_idx));
+                                ds_valid(r_idx, static_cast<Eigen::Index>(u)) =
+                                    static_cast<float>(scale_d * p_val * (dp_val - dot_i));
+                            }
+                        }
+                        if (n_active == seq_q) {
+                            dq_mat.noalias() = ds_valid * k_valid;
+                            dk_valid.noalias() += ds_valid.transpose() * q_mat;
+                        } else {
+                            auto q_active = reserve_matrix_view(ws.q_active, n_active_i, d_k_i);
+                            auto dq_active = reserve_matrix_view(ws.dq_active, n_active_i, d_k_i);
+                            gather_rows(q_mat, ws.active_q_idx, q_active);
+                            dq_active.noalias() = ds_valid * k_valid;
+                            dk_valid.noalias() += ds_valid.transpose() * q_active;
+                            scatter_rows_memcpy(dq_active, ws.active_q_idx, dq_mat);
+                        }
+                    } else {
+                        auto ds_row = reserve_row_view(ws.ds_row, n_valid_i);
+                        std::size_t valid_prefix = 0;
+                        for (std::size_t i = 0; i < seq_q; ++i) {
+                            const Eigen::Index i_idx = static_cast<Eigen::Index>(i);
+                            const std::size_t key_limit =
+                                std::min(seq_k, cached_query_position_offset_ + i + 1);
+                            while (valid_prefix < n_valid &&
+                                   ws.valid_idx[valid_prefix] < key_limit) {
+                                ++valid_prefix;
+                            }
+                            if (valid_prefix == 0 || is_row_all_zero(do_mat.row(i_idx))) {
+                                continue;
+                            }
+                            const Eigen::Index vp_i = static_cast<Eigen::Index>(valid_prefix);
+                            double dot_i = 0.0;
+                            for (std::size_t u = 0; u < valid_prefix; ++u) {
+                                const Eigen::Index j_idx =
+                                    static_cast<Eigen::Index>(ws.valid_idx[u]);
+                                dot_i += static_cast<double>(p_mat(i_idx, j_idx)) *
+                                         static_cast<double>(dp_mat(i_idx, j_idx));
+                            }
+                            for (std::size_t u = 0; u < valid_prefix; ++u) {
+                                const Eigen::Index j_idx =
+                                    static_cast<Eigen::Index>(ws.valid_idx[u]);
+                                const double p_val = static_cast<double>(p_mat(i_idx, j_idx));
+                                const double dp_val = static_cast<double>(dp_mat(i_idx, j_idx));
+                                ds_row(static_cast<Eigen::Index>(u)) =
+                                    static_cast<float>(scale_d * p_val * (dp_val - dot_i));
+                            }
+                            dq_mat.row(i_idx).noalias() = ds_row.head(vp_i) * k_valid.topRows(vp_i);
+                            dk_valid.topRows(vp_i).noalias() +=
+                                ds_row.head(vp_i).transpose() * q_mat.row(i_idx);
+                        }
+                    }
+                }
+                scatter_rows_memcpy(dk_valid, ws.valid_idx, dk_mat);
             }
         }
     }
 
     return SDPABackward{std::move(grad_q), std::move(grad_k), std::move(grad_v)};
+}
+
+void ScaledDotProductAttention::clear_cache() noexcept {
+    cached_q_ = Tensor{};
+    cached_k_ = Tensor{};
+    cached_v_ = Tensor{};
+    cached_probs_ = Tensor{};
+    cached_weights_ = Tensor{};
+    cached_mask_ = IntTensor{};
+    cached_output_shape_ = TensorShape{};
+    has_cached_mask_ = false;
+    cached_is_causal_ = false;
+    cached_had_active_dropout_ = false;
+    cached_query_position_offset_ = 0;
+    scratch_.reset();
 }
 
 void ScaledDotProductAttention::set_training(bool training) {
@@ -830,9 +1552,16 @@ Tensor MultiHeadAttention::forward(const Tensor& input,
     const std::size_t n_heads = static_cast<std::size_t>(n_heads_);
     const std::size_t n_kv_heads = static_cast<std::size_t>(n_kv_heads_);
     const std::size_t head_dim = static_cast<std::size_t>(head_dim_);
+    // In Phase 4 (no KVCache), T_k == T_q; with a KVCache in Stage 5, validate against cache_len + T_q.
+    const std::size_t seq_k = seq_len;
 
+    std::optional<IntTensor> validated_mask;
     if (key_padding_mask.has_value()) {
-        detail::validate_padding_mask_values(*key_padding_mask, batch, seq_len, kCaller);
+        validated_mask = validate_padding_mask_contiguous(*key_padding_mask, batch, seq_k, kCaller);
+    }
+    if (rope_ != nullptr) {
+        detail::validate_seq_offset_bounds(
+            position_offset, seq_len, static_cast<std::size_t>(rope_->max_seq_len()), kCaller);
     }
 
     const Tensor qkv = qkv_proj_->forward(input);
@@ -844,7 +1573,8 @@ Tensor MultiHeadAttention::forward(const Tensor& input,
     }
 
     // Phase 5 KVCache insertion seam: append k/v and pass cache_len as query_position_offset.
-    auto sdpa_out = sdpa_.forward(q, k, v, is_causal_, key_padding_mask, 0);
+    const IntTensor* mask_ptr = validated_mask.has_value() ? &(*validated_mask) : nullptr;
+    auto sdpa_out = sdpa_.forward_validated(q, k, v, is_causal_, mask_ptr, 0, false);
     const Tensor merged = merge_heads(sdpa_out.output, batch, n_heads, seq_len, head_dim);
     Tensor output = o_proj_.forward(merged);
 
@@ -853,7 +1583,7 @@ Tensor MultiHeadAttention::forward(const Tensor& input,
         cached_output_shape_ = output.shape();
         cached_batch_ = batch;
         cached_seq_q_ = seq_len;
-        cached_seq_k_ = seq_len;
+        cached_seq_k_ = seq_k;
         cached_position_offset_ = position_offset;
     }
 
@@ -884,8 +1614,9 @@ Tensor MultiHeadAttention::forward_cross(const Tensor& query,
         throw std::invalid_argument(
             "MultiHeadAttention::forward_cross key and value sequence lengths must match");
     }
+    std::optional<IntTensor> validated_mask;
     if (key_padding_mask.has_value()) {
-        detail::validate_padding_mask_values(*key_padding_mask, batch, seq_k, kCaller);
+        validated_mask = validate_padding_mask_contiguous(*key_padding_mask, batch, seq_k, kCaller);
     }
 
     const std::size_t n_heads = static_cast<std::size_t>(n_heads_);
@@ -900,7 +1631,8 @@ Tensor MultiHeadAttention::forward_cross(const Tensor& query,
     const Tensor k = split_heads(k_lin, batch, seq_k, n_kv_heads, head_dim);
     const Tensor v = split_heads(v_lin, batch, seq_k, n_kv_heads, head_dim);
 
-    auto sdpa_out = sdpa_.forward(q, k, v, is_causal_, key_padding_mask, 0);
+    const IntTensor* mask_ptr = validated_mask.has_value() ? &(*validated_mask) : nullptr;
+    auto sdpa_out = sdpa_.forward_validated(q, k, v, is_causal_, mask_ptr, 0, false);
     const Tensor merged = merge_heads(sdpa_out.output, batch, n_heads, seq_q, head_dim);
     Tensor output = o_proj_.forward(merged);
 
@@ -1017,6 +1749,16 @@ void MultiHeadAttention::zero_grad() {
         qkv_proj_->zero_grad();
     }
     o_proj_.zero_grad();
+}
+
+void MultiHeadAttention::clear_cache() noexcept {
+    sdpa_.clear_cache();
+    cached_mode_ = CachedMode::None;
+    cached_output_shape_ = TensorShape{};
+    cached_batch_ = 0;
+    cached_seq_q_ = 0;
+    cached_seq_k_ = 0;
+    cached_position_offset_ = 0;
 }
 
 void MultiHeadAttention::set_training(bool training) {
