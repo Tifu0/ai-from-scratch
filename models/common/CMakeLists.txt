@@ -1,6 +1,7 @@
 add_library(ai_models_common STATIC
     checkpoint_utils.cpp
     cli_utils.cpp
+    sequence_task_data.cpp
 )
 
 target_include_directories(ai_models_common
