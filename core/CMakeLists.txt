@@ -12,11 +12,13 @@ add_library(ai_core STATIC
     src/losses.cpp
     src/lstm.cpp
     src/metrics.cpp
+    src/mha.cpp
     src/module.cpp
     src/normalization.cpp
     src/optimizers.cpp
     src/parameter.cpp
     src/pooling.cpp
+    src/positional.cpp
     src/regularization.cpp
     src/rnn.cpp
     src/schedulers.cpp
@@ -27,6 +29,7 @@ add_library(ai_core STATIC
     src/tensor.cpp
     src/tokenizer.cpp
     src/trainer.cpp
+    src/transformer.cpp
     src/transforms.cpp
 )
 

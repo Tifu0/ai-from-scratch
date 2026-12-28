@@ -1,4 +1,5 @@
 #include "ai/normalization.hpp"
+#include "transformer_common.hpp"
 #include "validation.hpp"
 
 #include <algorithm>
@@ -407,6 +408,432 @@ const Tensor& BatchNorm2D::running_mean() const noexcept {
 
 const Tensor& BatchNorm2D::running_var() const noexcept {
     return running_var_;
+}
+
+namespace {
+
+void validate_last_axis_input(const Tensor& input,
+                              Eigen::Index normalized_dim,
+                              const char* caller) {
+    if (input.empty() || input.rank() < 1) {
+        throw std::invalid_argument(std::string(caller) +
+                                    " input tensor must be non-empty with rank >= 1");
+    }
+    if (input.dim(input.rank() - 1) != static_cast<std::size_t>(normalized_dim)) {
+        throw std::invalid_argument(std::string(caller) +
+                                    " input trailing dimension must match normalized_dim");
+    }
+}
+
+void validate_last_axis_cached_state(const TensorShape& cached_shape,
+                                     const Tensor& cached_x_hat,
+                                     const std::vector<double>& cached_inv,
+                                     std::size_t dim_u,
+                                     const char* message) {
+    if (cached_shape.rank() < 1 || cached_shape[cached_shape.rank() - 1] != dim_u ||
+        cached_x_hat.shape() != cached_shape || !cached_x_hat.is_contiguous()) {
+        throw std::logic_error(message);
+    }
+    const std::size_t num_rows = cached_x_hat.numel() / dim_u;
+    if (cached_inv.size() != num_rows) {
+        throw std::logic_error(message);
+    }
+}
+
+}  // namespace
+
+LayerNorm::LayerNorm(Eigen::Index normalized_dim, float eps, bool use_affine)
+    : normalized_dim_(detail::require_positive_dim(normalized_dim,
+                                                   "LayerNorm normalized_dim must be positive")),
+      eps_(detail::validate_positive_eps(eps, "LayerNorm")),
+      use_affine_(use_affine) {
+    if (use_affine_) {
+        const TensorShape feature_shape = make_feature_shape(normalized_dim_);
+        gamma_ = Parameter(Tensor(feature_shape, 1.0f));
+        beta_ = Parameter(Tensor(feature_shape, 0.0f));
+    }
+}
+
+Tensor LayerNorm::forward(const Tensor& input) {
+    validate_last_axis_input(input, normalized_dim_, "LayerNorm::forward");
+
+    if (use_affine_) {
+        const TensorShape feature_shape = make_feature_shape(normalized_dim_);
+        validate_parameter_invariant(
+            gamma_, feature_shape, "LayerNorm::forward gamma Parameter invariant violated");
+        validate_parameter_invariant(
+            beta_, feature_shape, "LayerNorm::forward beta Parameter invariant violated");
+    }
+
+    const Tensor src = input.contiguous();
+    Tensor output(src.shape());
+
+    const Eigen::Index dim = normalized_dim_;
+    const std::size_t dim_u = static_cast<std::size_t>(dim);
+    const std::size_t num_rows = src.numel() / dim_u;
+    const double dim_d = static_cast<double>(dim_u);
+    const double eps_d = static_cast<double>(eps_);
+
+    const bool grad_enabled = is_grad_enabled();
+    float* xhat_base = nullptr;
+    double* inv_std_ptr = nullptr;
+    if (grad_enabled) {
+        cached_x_hat_.resize_in_place(src.shape());
+        xhat_base = cached_x_hat_.data();
+        if (cached_inv_std_.size() != num_rows) {
+            cached_inv_std_.resize(num_rows);
+        }
+        inv_std_ptr = cached_inv_std_.data();
+    }
+
+    const float* src_ptr = src.data();
+    float* out_ptr = output.data();
+
+    if (use_affine_) {
+        const Eigen::Map<const Eigen::ArrayXf> gamma_arr(gamma_.data.data(), dim);
+        const Eigen::Map<const Eigen::ArrayXf> beta_arr(beta_.data.data(), dim);
+        for (std::size_t r = 0; r < num_rows; ++r) {
+            const Eigen::Index row_offset = static_cast<Eigen::Index>(r) * dim;
+            const Eigen::Map<const Eigen::ArrayXf> row(src_ptr + row_offset, dim);
+            Eigen::Map<Eigen::ArrayXf> out_row(out_ptr + row_offset, dim);
+
+            const double mean_d = row.cast<double>().sum() / dim_d;
+            const double var_d = (row.cast<double>() - mean_d).square().sum() / dim_d;
+            const double inv_std_d = 1.0 / std::sqrt(var_d + eps_d);
+            if (inv_std_ptr != nullptr) {
+                inv_std_ptr[r] = inv_std_d;
+            }
+            if (xhat_base != nullptr) {
+                Eigen::Map<Eigen::ArrayXf> xhat_row(xhat_base + row_offset, dim);
+                xhat_row = ((row.cast<double>() - mean_d) * inv_std_d).cast<float>();
+            }
+            out_row = ((row.cast<double>() - mean_d) * inv_std_d * gamma_arr.cast<double>() +
+                       beta_arr.cast<double>())
+                          .cast<float>();
+        }
+    } else {
+        for (std::size_t r = 0; r < num_rows; ++r) {
+            const Eigen::Index row_offset = static_cast<Eigen::Index>(r) * dim;
+            const Eigen::Map<const Eigen::ArrayXf> row(src_ptr + row_offset, dim);
+            Eigen::Map<Eigen::ArrayXf> out_row(out_ptr + row_offset, dim);
+
+            const double mean_d = row.cast<double>().sum() / dim_d;
+            const double var_d = (row.cast<double>() - mean_d).square().sum() / dim_d;
+            const double inv_std_d = 1.0 / std::sqrt(var_d + eps_d);
+            if (inv_std_ptr != nullptr) {
+                inv_std_ptr[r] = inv_std_d;
+            }
+            if (xhat_base != nullptr) {
+                Eigen::Map<Eigen::ArrayXf> xhat_row(xhat_base + row_offset, dim);
+                xhat_row = ((row.cast<double>() - mean_d) * inv_std_d).cast<float>();
+            }
+            out_row = ((row.cast<double>() - mean_d) * inv_std_d).cast<float>();
+        }
+    }
+
+    if (grad_enabled) {
+        cached_shape_ = src.shape();
+    }
+
+    return output;
+}
+
+Tensor LayerNorm::backward(const Tensor& grad_output) {
+    detail::validate_backward_input(cached_shape_, grad_output, "LayerNorm");
+
+    const Eigen::Index dim = normalized_dim_;
+    const std::size_t dim_u = static_cast<std::size_t>(dim);
+    validate_last_axis_cached_state(cached_shape_,
+                                    cached_x_hat_,
+                                    cached_inv_std_,
+                                    dim_u,
+                                    "LayerNorm::backward cached state invariant violated");
+
+    if (use_affine_) {
+        const TensorShape feature_shape = make_feature_shape(dim);
+        validate_parameter_invariant(
+            gamma_, feature_shape, "LayerNorm::backward gamma Parameter invariant violated");
+        validate_parameter_invariant(
+            beta_, feature_shape, "LayerNorm::backward beta Parameter invariant violated");
+    }
+
+    const Tensor dy_c = grad_output.contiguous();
+    Tensor grad_input(cached_shape_);
+
+    const std::size_t num_rows = cached_x_hat_.numel() / dim_u;
+    const double dim_d = static_cast<double>(dim_u);
+    const float* dy_ptr = dy_c.data();
+    const float* xhat_ptr = cached_x_hat_.data();
+    const double* inv_std_ptr = cached_inv_std_.data();
+    float* dx_ptr = grad_input.data();
+
+    if (use_affine_) {
+        if (dgamma_scratch_.size() != dim_u) {
+            dgamma_scratch_.resize(dim_u);
+        }
+        if (dbeta_scratch_.size() != dim_u) {
+            dbeta_scratch_.resize(dim_u);
+        }
+        std::fill(dgamma_scratch_.begin(), dgamma_scratch_.end(), 0.0);
+        std::fill(dbeta_scratch_.begin(), dbeta_scratch_.end(), 0.0);
+
+        Eigen::Map<Eigen::ArrayXd> dgamma_acc(dgamma_scratch_.data(), dim);
+        Eigen::Map<Eigen::ArrayXd> dbeta_acc(dbeta_scratch_.data(), dim);
+        const Eigen::Map<const Eigen::ArrayXf> gamma_arr(gamma_.data.data(), dim);
+
+        for (std::size_t r = 0; r < num_rows; ++r) {
+            const Eigen::Index row_offset = static_cast<Eigen::Index>(r) * dim;
+            const Eigen::Map<const Eigen::ArrayXf> dy_row(dy_ptr + row_offset, dim);
+            const Eigen::Map<const Eigen::ArrayXf> xhat_row(xhat_ptr + row_offset, dim);
+            Eigen::Map<Eigen::ArrayXf> dx_row(dx_ptr + row_offset, dim);
+
+            const double coeff = inv_std_ptr[r] / dim_d;
+            dgamma_acc += dy_row.cast<double>() * xhat_row.cast<double>();
+            dbeta_acc += dy_row.cast<double>();
+
+            const auto dy_tilde = dy_row.cast<double>() * gamma_arr.cast<double>();
+            const double s1 = dy_tilde.sum();
+            const double s2 = (dy_tilde * xhat_row.cast<double>()).sum();
+            dx_row = (coeff * (dim_d * dy_tilde - s1 - xhat_row.cast<double>() * s2)).cast<float>();
+        }
+
+        Eigen::Map<Eigen::ArrayXf> dgamma_out(gamma_.grad.data(), dim);
+        Eigen::Map<Eigen::ArrayXf> dbeta_out(beta_.grad.data(), dim);
+        dgamma_out = (dgamma_out.cast<double>() + dgamma_acc).cast<float>();
+        dbeta_out = (dbeta_out.cast<double>() + dbeta_acc).cast<float>();
+    } else {
+        for (std::size_t r = 0; r < num_rows; ++r) {
+            const Eigen::Index row_offset = static_cast<Eigen::Index>(r) * dim;
+            const Eigen::Map<const Eigen::ArrayXf> dy_row(dy_ptr + row_offset, dim);
+            const Eigen::Map<const Eigen::ArrayXf> xhat_row(xhat_ptr + row_offset, dim);
+            Eigen::Map<Eigen::ArrayXf> dx_row(dx_ptr + row_offset, dim);
+
+            const double coeff = inv_std_ptr[r] / dim_d;
+            const double s1 = dy_row.cast<double>().sum();
+            const double s2 = (dy_row.cast<double>() * xhat_row.cast<double>()).sum();
+            dx_row = (coeff * (dim_d * dy_row.cast<double>() - s1 - xhat_row.cast<double>() * s2))
+                         .cast<float>();
+        }
+    }
+
+    return grad_input;
+}
+
+std::vector<Parameter*> LayerNorm::parameters() {
+    if (use_affine_) {
+        return {&gamma_, &beta_};
+    }
+    return {};
+}
+
+std::vector<NamedParameter> LayerNorm::named_parameters() {
+    if (use_affine_) {
+        return {{"gamma", &gamma_}, {"beta", &beta_}};
+    }
+    return {};
+}
+
+Eigen::Index LayerNorm::normalized_dim() const noexcept {
+    return normalized_dim_;
+}
+
+float LayerNorm::eps() const noexcept {
+    return eps_;
+}
+
+bool LayerNorm::has_affine() const noexcept {
+    return use_affine_;
+}
+
+const Parameter& LayerNorm::gamma() const noexcept {
+    return gamma_;
+}
+
+const Parameter& LayerNorm::beta() const noexcept {
+    return beta_;
+}
+
+RMSNorm::RMSNorm(Eigen::Index normalized_dim, float eps, bool use_affine)
+    : normalized_dim_(
+          detail::require_positive_dim(normalized_dim, "RMSNorm normalized_dim must be positive")),
+      eps_(detail::validate_positive_eps(eps, "RMSNorm")),
+      use_affine_(use_affine) {
+    if (use_affine_) {
+        gamma_ = Parameter(Tensor(make_feature_shape(normalized_dim_), 1.0f));
+    }
+}
+
+Tensor RMSNorm::forward(const Tensor& input) {
+    validate_last_axis_input(input, normalized_dim_, "RMSNorm::forward");
+
+    if (use_affine_) {
+        const TensorShape feature_shape = make_feature_shape(normalized_dim_);
+        validate_parameter_invariant(
+            gamma_, feature_shape, "RMSNorm::forward gamma Parameter invariant violated");
+    }
+
+    const Tensor src = input.contiguous();
+    Tensor output(src.shape());
+
+    const Eigen::Index dim = normalized_dim_;
+    const std::size_t dim_u = static_cast<std::size_t>(dim);
+    const std::size_t num_rows = src.numel() / dim_u;
+    const double dim_d = static_cast<double>(dim_u);
+    const double eps_d = static_cast<double>(eps_);
+
+    const bool grad_enabled = is_grad_enabled();
+    float* xhat_base = nullptr;
+    double* inv_rms_ptr = nullptr;
+    if (grad_enabled) {
+        cached_x_hat_.resize_in_place(src.shape());
+        xhat_base = cached_x_hat_.data();
+        if (cached_inv_rms_.size() != num_rows) {
+            cached_inv_rms_.resize(num_rows);
+        }
+        inv_rms_ptr = cached_inv_rms_.data();
+    }
+
+    const float* src_ptr = src.data();
+    float* out_ptr = output.data();
+
+    if (use_affine_) {
+        const Eigen::Map<const Eigen::ArrayXf> gamma_arr(gamma_.data.data(), dim);
+        for (std::size_t r = 0; r < num_rows; ++r) {
+            const Eigen::Index row_offset = static_cast<Eigen::Index>(r) * dim;
+            const Eigen::Map<const Eigen::ArrayXf> row(src_ptr + row_offset, dim);
+            Eigen::Map<Eigen::ArrayXf> out_row(out_ptr + row_offset, dim);
+
+            const double ms_d = row.cast<double>().square().sum() / dim_d;
+            const double inv_rms_d = 1.0 / std::sqrt(ms_d + eps_d);
+            if (inv_rms_ptr != nullptr) {
+                inv_rms_ptr[r] = inv_rms_d;
+            }
+            if (xhat_base != nullptr) {
+                Eigen::Map<Eigen::ArrayXf> xhat_row(xhat_base + row_offset, dim);
+                xhat_row = (row.cast<double>() * inv_rms_d).cast<float>();
+            }
+            out_row = (row.cast<double>() * inv_rms_d * gamma_arr.cast<double>()).cast<float>();
+        }
+    } else {
+        for (std::size_t r = 0; r < num_rows; ++r) {
+            const Eigen::Index row_offset = static_cast<Eigen::Index>(r) * dim;
+            const Eigen::Map<const Eigen::ArrayXf> row(src_ptr + row_offset, dim);
+            Eigen::Map<Eigen::ArrayXf> out_row(out_ptr + row_offset, dim);
+
+            const double ms_d = row.cast<double>().square().sum() / dim_d;
+            const double inv_rms_d = 1.0 / std::sqrt(ms_d + eps_d);
+            if (inv_rms_ptr != nullptr) {
+                inv_rms_ptr[r] = inv_rms_d;
+            }
+            if (xhat_base != nullptr) {
+                Eigen::Map<Eigen::ArrayXf> xhat_row(xhat_base + row_offset, dim);
+                xhat_row = (row.cast<double>() * inv_rms_d).cast<float>();
+            }
+            out_row = (row.cast<double>() * inv_rms_d).cast<float>();
+        }
+    }
+
+    if (grad_enabled) {
+        cached_shape_ = src.shape();
+    }
+
+    return output;
+}
+
+Tensor RMSNorm::backward(const Tensor& grad_output) {
+    detail::validate_backward_input(cached_shape_, grad_output, "RMSNorm");
+
+    const Eigen::Index dim = normalized_dim_;
+    const std::size_t dim_u = static_cast<std::size_t>(dim);
+    validate_last_axis_cached_state(cached_shape_,
+                                    cached_x_hat_,
+                                    cached_inv_rms_,
+                                    dim_u,
+                                    "RMSNorm::backward cached state invariant violated");
+
+    if (use_affine_) {
+        const TensorShape feature_shape = make_feature_shape(dim);
+        validate_parameter_invariant(
+            gamma_, feature_shape, "RMSNorm::backward gamma Parameter invariant violated");
+    }
+
+    const Tensor dy_c = grad_output.contiguous();
+    Tensor grad_input(cached_shape_);
+
+    const std::size_t num_rows = cached_x_hat_.numel() / dim_u;
+    const double dim_d = static_cast<double>(dim_u);
+    const float* dy_ptr = dy_c.data();
+    const float* xhat_ptr = cached_x_hat_.data();
+    const double* inv_rms_ptr = cached_inv_rms_.data();
+    float* dx_ptr = grad_input.data();
+
+    if (use_affine_) {
+        if (dgamma_scratch_.size() != dim_u) {
+            dgamma_scratch_.resize(dim_u);
+        }
+        std::fill(dgamma_scratch_.begin(), dgamma_scratch_.end(), 0.0);
+
+        Eigen::Map<Eigen::ArrayXd> dgamma_acc(dgamma_scratch_.data(), dim);
+        const Eigen::Map<const Eigen::ArrayXf> gamma_arr(gamma_.data.data(), dim);
+
+        for (std::size_t r = 0; r < num_rows; ++r) {
+            const Eigen::Index row_offset = static_cast<Eigen::Index>(r) * dim;
+            const Eigen::Map<const Eigen::ArrayXf> dy_row(dy_ptr + row_offset, dim);
+            const Eigen::Map<const Eigen::ArrayXf> xhat_row(xhat_ptr + row_offset, dim);
+            Eigen::Map<Eigen::ArrayXf> dx_row(dx_ptr + row_offset, dim);
+
+            dgamma_acc += dy_row.cast<double>() * xhat_row.cast<double>();
+            const auto dy_tilde = dy_row.cast<double>() * gamma_arr.cast<double>();
+            const double c = (dy_tilde * xhat_row.cast<double>()).sum() / dim_d;
+            dx_row = (inv_rms_ptr[r] * (dy_tilde - xhat_row.cast<double>() * c)).cast<float>();
+        }
+
+        Eigen::Map<Eigen::ArrayXf> dgamma_out(gamma_.grad.data(), dim);
+        dgamma_out = (dgamma_out.cast<double>() + dgamma_acc).cast<float>();
+    } else {
+        for (std::size_t r = 0; r < num_rows; ++r) {
+            const Eigen::Index row_offset = static_cast<Eigen::Index>(r) * dim;
+            const Eigen::Map<const Eigen::ArrayXf> dy_row(dy_ptr + row_offset, dim);
+            const Eigen::Map<const Eigen::ArrayXf> xhat_row(xhat_ptr + row_offset, dim);
+            Eigen::Map<Eigen::ArrayXf> dx_row(dx_ptr + row_offset, dim);
+
+            const double c = (dy_row.cast<double>() * xhat_row.cast<double>()).sum() / dim_d;
+            dx_row = (inv_rms_ptr[r] * (dy_row.cast<double>() - xhat_row.cast<double>() * c))
+                         .cast<float>();
+        }
+    }
+
+    return grad_input;
+}
+
+std::vector<Parameter*> RMSNorm::parameters() {
+    if (use_affine_) {
+        return {&gamma_};
+    }
+    return {};
+}
+
+std::vector<NamedParameter> RMSNorm::named_parameters() {
+    if (use_affine_) {
+        return {{"gamma", &gamma_}};
+    }
+    return {};
+}
+
+Eigen::Index RMSNorm::normalized_dim() const noexcept {
+    return normalized_dim_;
+}
+
+float RMSNorm::eps() const noexcept {
+    return eps_;
+}
+
+bool RMSNorm::has_affine() const noexcept {
+    return use_affine_;
+}
+
+const Parameter& RMSNorm::gamma() const noexcept {
+    return gamma_;
 }
 
 }  // namespace ai
