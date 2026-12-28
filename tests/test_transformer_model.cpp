@@ -16,7 +16,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -89,7 +93,12 @@ public:
         : weight_(ai::TensorShape({4, 3})),
           bias_(ai::TensorShape({4})),
           proj_bias_(ai::TensorShape({3})),
-          norm_gamma_(ai::TensorShape({4})) {}
+          norm_gamma_(ai::TensorShape({4})) {
+        std::fill_n(weight_.data.data(), weight_.data.numel(), 0.75f);
+        std::fill_n(bias_.data.data(), bias_.data.numel(), -0.5f);
+        std::fill_n(proj_bias_.data.data(), proj_bias_.data.numel(), 0.25f);
+        std::fill_n(norm_gamma_.data.data(), norm_gamma_.data.numel(), 1.0f);
+    }
 
     ai::Tensor forward(const ai::Tensor& input) override {
         return input;
@@ -282,13 +291,17 @@ void test_transformer_cli() {
         [&]() { (void)ai::transformer::parse_args(1, null_argv); }, "null argv[0] rejected");
 }
 
+float require_opt_float(const std::optional<float>& opt, const char* msg) {
+    AI_CHECK_MSG(opt.has_value(), msg);
+    return opt.value_or(std::numeric_limits<float>::quiet_NaN());
+}
+
 void verify_param_group_exclusion(ai::Module& model, float configured_wd) {
     const auto groups = ai::transformer::build_param_groups(model, configured_wd);
     AI_CHECK(groups.size() == 2U);
-    AI_CHECK(groups[0].weight_decay.has_value() &&
-             ai::test::approx_equal(*groups[0].weight_decay, configured_wd));
-    AI_CHECK(groups[1].weight_decay.has_value() &&
-             ai::test::approx_equal(*groups[1].weight_decay, 0.0f));
+    AI_CHECK(ai::test::approx_equal(require_opt_float(groups[0].weight_decay, "group 0 wd"),
+                                    configured_wd));
+    AI_CHECK(ai::test::approx_equal(require_opt_float(groups[1].weight_decay, "group 1 wd"), 0.0f));
 
     std::unordered_set<const ai::Parameter*> decay_set(groups[0].parameters.begin(),
                                                        groups[0].parameters.end());
@@ -313,12 +326,56 @@ void verify_param_group_exclusion(ai::Module& model, float configured_wd) {
         }
     }
 
-    ai::AdamW opt(ai::ParamGroups::from_vector(groups), 1e-3f, 0.9f, 0.999f, 1e-8f, configured_wd);
+    constexpr float kStepLr = 1e-1f;
+    ai::AdamW opt(
+        ai::ParamGroups::from_vector(groups), kStepLr, 0.9f, 0.999f, 1e-8f, configured_wd);
     AI_CHECK(opt.num_param_groups() == 2U);
-    AI_CHECK(opt.param_groups()[0].weight_decay.has_value() &&
-             ai::test::approx_equal(*opt.param_groups()[0].weight_decay, configured_wd));
-    AI_CHECK(opt.param_groups()[1].weight_decay.has_value() &&
-             ai::test::approx_equal(*opt.param_groups()[1].weight_decay, 0.0f));
+    AI_CHECK(ai::test::approx_equal(
+        require_opt_float(opt.param_groups()[0].weight_decay, "opt group 0 wd"), configured_wd));
+    AI_CHECK(ai::test::approx_equal(
+        require_opt_float(opt.param_groups()[1].weight_decay, "opt group 1 wd"), 0.0f));
+
+    // Execute a real AdamW::step() with zero gradients: 2D decay params shrink, biases and 1D
+    // norm weights remain bitwise identical.
+    opt.zero_grad();
+    std::vector<std::vector<std::uint8_t>> raw_before;
+    raw_before.reserve(named.size());
+    for (const auto& [name, ptr] : named) {
+        (void)name;
+        const std::size_t nbytes = ptr->data.numel() * sizeof(float);
+        std::vector<std::uint8_t> buf(nbytes);
+        std::memcpy(buf.data(), ptr->data.data(), nbytes);
+        raw_before.push_back(std::move(buf));
+    }
+
+    opt.step();
+    AI_CHECK(opt.step_count() == 1U);
+    const float decay_factor = 1.0f - kStepLr * configured_wd;
+
+    for (std::size_t idx = 0; idx < named.size(); ++idx) {
+        const auto& [name, ptr] = named[idx];
+        const std::size_t n = ptr->data.numel();
+        const std::size_t nbytes = n * sizeof(float);
+        if (no_decay_set.contains(ptr)) {
+            AI_CHECK_MSG(std::memcmp(ptr->data.data(), raw_before[idx].data(), nbytes) == 0,
+                         name.c_str());
+        } else {
+            bool any_changed = false;
+            std::vector<float> before_vals(n);
+            std::memcpy(before_vals.data(), raw_before[idx].data(), nbytes);
+            const float* after_vals = ptr->data.data();
+            for (std::size_t i = 0; i < n; ++i) {
+                const float expected = decay_factor * before_vals[i];
+                AI_CHECK_MSG(ai::test::approx_equal(after_vals[i], expected, 1e-6f, 1e-6f),
+                             name.c_str());
+                if (std::abs(before_vals[i]) > 1e-6f) {
+                    AI_CHECK_MSG(std::abs(after_vals[i]) < std::abs(before_vals[i]), name.c_str());
+                    any_changed = true;
+                }
+            }
+            AI_CHECK_MSG(any_changed, name.c_str());
+        }
+    }
 }
 
 void test_transformer_param_groups() {
@@ -572,10 +629,21 @@ void test_transformer_models_and_grad_checks() {
         ai::test::expect_throws<std::out_of_range>(
             [&]() { (void)model.decode_greedy({long_prompt}, 5U, ai::kEosTokenId); },
             "prompt.size() + max_new_tokens > max_seq_len must throw");
+        std::vector<std::int32_t> full_prompt(16U, 4);
+        const auto zero_full = model.decode_greedy({full_prompt}, 0U, ai::kEosTokenId);
+        AI_CHECK(zero_full.size() == 1U && zero_full[0].empty());
+        ai::test::expect_throws<std::out_of_range>(
+            [&]() { (void)model.decode_greedy({full_prompt}, 1U, ai::kEosTokenId); },
+            "prompt.size() == max_seq_len with max_new_tokens == 1 must throw");
+        std::vector<std::int32_t> over_prompt(17U, 4);
+        const auto zero_over = model.decode_greedy({over_prompt}, 0U, ai::kEosTokenId);
+        AI_CHECK(zero_over.size() == 1U && zero_over[0].empty());
 
-        // Verify DecoderOnlyTransformer::decode_greedy omits ai::kBosTokenId when emitted.
+        // Verify DecoderOnlyTransformer::decode_greedy omits ai::kBosTokenId when emitted
+        // and restores training mode.
         {
             ai::transformer::DecoderOnlyTransformer bos_model(cfg);
+            bos_model.set_training(true);
             const ai::IntTensor p_tensor = make_int_tensor(ai::TensorShape({1, 2}), {4, 5});
             const ai::Tensor base_logits = bos_model.forward_tokens(p_tensor, std::nullopt);
             ai::Parameter* lm_w = nullptr;
@@ -619,28 +687,43 @@ void test_transformer_models_and_grad_checks() {
             AI_CHECK(forced_argmax == static_cast<std::size_t>(ai::kBosTokenId));
             const auto bos_out = bos_model.decode_greedy({{4, 5}}, 1U, ai::kEosTokenId);
             AI_CHECK(bos_out.size() == 1U && bos_out[0].empty());
+            AI_CHECK(bos_model.is_training());
         }
     }
 }
 
-std::pair<ai::SequenceDataset, ai::SequenceDataset> make_small_reverse_splits(
-    std::size_t n_train, std::size_t n_val, std::uint32_t seed, ai::CharTokenizer& tokenizer) {
+struct ReverseSplits {
+    ai::SequenceDataset train;
+    ai::SequenceDataset val;
+    ai::SequenceDataset test;
+};
+
+ReverseSplits make_varlen_reverse_splits(std::size_t n_train,
+                                         std::size_t n_val,
+                                         std::size_t n_test,
+                                         std::uint32_t seed,
+                                         ai::CharTokenizer& tokenizer) {
     const std::vector<std::string> corpus = {"0", "1", "2", "3"};
     tokenizer = ai::CharTokenizer(corpus);
     static constexpr char kAlpha[] = {'0', '1', '2', '3'};
+
     std::vector<std::string> all;
-    all.reserve(256U);
+    all.reserve(16U + 64U + 256U);
     for (const char a : kAlpha) {
         for (const char b : kAlpha) {
+            all.push_back(std::string{a, b});
             for (const char c : kAlpha) {
+                all.push_back(std::string{a, b, c});
                 for (const char d : kAlpha) {
                     all.push_back(std::string{a, b, c, d});
                 }
             }
         }
     }
+    AI_CHECK(n_train + n_val + n_test <= all.size());
     std::mt19937 rng(seed);
     std::shuffle(all.begin(), all.end(), rng);
+
     auto build_split = [&](std::size_t start, std::size_t count) {
         std::vector<ai::SequenceSample> samples;
         samples.reserve(count);
@@ -653,16 +736,69 @@ std::pair<ai::SequenceDataset, ai::SequenceDataset> make_small_reverse_splits(
         }
         return ai::SequenceDataset(std::move(samples));
     };
-    return {build_split(0U, n_train), build_split(n_train, n_val)};
+    return ReverseSplits{build_split(0U, n_train),
+                         build_split(n_train, n_val),
+                         build_split(n_train + n_val, n_test)};
+}
+
+void assert_has_variable_lengths_and_pad(const ai::SequenceDataset& ds) {
+    std::size_t min_len = std::numeric_limits<std::size_t>::max();
+    std::size_t max_len = 0U;
+    std::vector<std::size_t> idxs;
+    idxs.reserve(ds.size());
+    for (std::size_t i = 0; i < ds.size(); ++i) {
+        const std::size_t len = ds.at(i).input.size();
+        min_len = std::min(min_len, len);
+        max_len = std::max(max_len, len);
+        idxs.push_back(i);
+    }
+    AI_CHECK(min_len < max_len);
+    const ai::PaddedBatch batch = ds.get_batch(idxs, ai::kPadTokenId, ai::kPadTokenId);
+    bool has_pad_mask = false;
+    for (std::size_t i = 0; i < batch.padding_mask.numel(); ++i) {
+        if (batch.padding_mask.data()[i] == 1) {
+            has_pad_mask = true;
+            break;
+        }
+    }
+    AI_CHECK(has_pad_mask);
+}
+
+std::vector<std::uint8_t> read_binary_file(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    AI_CHECK(in.is_open());
+    return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in),
+                                     std::istreambuf_iterator<char>());
+}
+
+void verify_full_aicp_opt_sched_state(const ai::AdamW& opt,
+                                      const ai::WarmupCosineLR& sched,
+                                      std::size_t expected_steps,
+                                      float expected_wd) {
+    AI_CHECK(opt.step_count() == expected_steps);
+    AI_CHECK(sched.step_count() == expected_steps);
+    AI_CHECK(opt.num_param_groups() == 2U);
+    AI_CHECK(ai::test::approx_equal(
+        require_opt_float(opt.param_groups()[0].weight_decay, "reloaded opt group 0 wd"),
+        expected_wd));
+    AI_CHECK(ai::test::approx_equal(
+        require_opt_float(opt.param_groups()[1].weight_decay, "reloaded opt group 1 wd"), 0.0f));
+    const auto last_lrs = sched.get_last_lr();
+    AI_CHECK(!last_lrs.empty());
+    AI_CHECK(ai::test::approx_equal(opt.lr(), last_lrs[0]));
 }
 
 void test_transformer_convergence_and_checkpoint() {
     ai::test::TempDirGuard tmp("transformer_ckpt");
 
-    // 1. Encoder-Decoder convergence on disjoint 4-symbol reverse + AICP round-trip
+    // 1. Encoder-Decoder (LayerNorm + Sinusoidal + GELU) convergence on variable-length
+    //    reverse (lengths 2..4 with <pad> masks) + full AICP round-trip
     {
         ai::CharTokenizer tokenizer;
-        const auto [train_ds, val_ds] = make_small_reverse_splits(192U, 32U, 42U, tokenizer);
+        const auto splits = make_varlen_reverse_splits(192U, 24U, 24U, 42U, tokenizer);
+        assert_has_variable_lengths_and_pad(splits.train);
+        assert_has_variable_lengths_and_pad(splits.val);
+        assert_has_variable_lengths_and_pad(splits.test);
         const auto vocab = static_cast<Eigen::Index>(tokenizer.vocab_size());
 
         ai::transformer::TransformerConfig cfg;
@@ -683,12 +819,12 @@ void test_transformer_convergence_and_checkpoint() {
         auto groups = ai::transformer::build_param_groups(model, 0.01f);
         ai::AdamW optimizer(
             ai::ParamGroups::from_vector(groups), 1e-2f, 0.9f, 0.999f, 1e-8f, 0.01f);
-        const std::size_t steps_per_epoch = (train_ds.size() + 31U) / 32U;
-        const std::size_t total_steps = steps_per_epoch * 30U;
-        ai::WarmupCosineLR scheduler(optimizer, 10U, total_steps, 0.0f, 0.1f);
+        const std::size_t steps_per_epoch = (splits.train.size() + 31U) / 32U;
+        const std::size_t total_steps = steps_per_epoch * 25U;
+        ai::WarmupCosineLR scheduler(optimizer, 8U, total_steps, 0.0f, 1.0f / 8.0f);
 
         ai::transformer::TransformerTrainOptions opts;
-        opts.epochs = 30;
+        opts.epochs = 25;
         opts.batch_size = 32;
         opts.seed = 42U;
         opts.clip_norm = 1.0;
@@ -700,29 +836,40 @@ void test_transformer_convergence_and_checkpoint() {
             {"vocab_bytes_hex", ai::models::encode_vocab_bytes_hex(tokenizer)},
         };
 
-        const auto res =
-            ai::transformer::train_encoder_decoder(model, optimizer, train_ds, opts, &scheduler);
+        const auto res = ai::transformer::train_encoder_decoder(
+            model, optimizer, splits.train, opts, &scheduler, &splits.val, &splits.test);
         AI_CHECK(res.saved_checkpoint);
         AI_CHECK(scheduler.step_count() == total_steps);
         AI_CHECK(res.history.front().train_loss > res.history.back().train_loss);
-        const auto val_eval =
-            ai::transformer::evaluate_encoder_decoder(model, val_ds, 32, opts.max_decode_len);
-        std::cout << "[test_transformer_model] ED val_exact=" << val_eval.exact_match << "\n";
-        AI_CHECK_MSG(val_eval.exact_match >= 0.85f,
-                     "Encoder-Decoder Transformer did not converge on reverse");
+        AI_CHECK(res.history.back().val_loss.has_value());
+        AI_CHECK(res.history.back().val_exact_match.has_value());
+        AI_CHECK(res.final_test_loss.has_value());
+        AI_CHECK(res.final_test_exact_match.has_value());
+        const float ed_val_exact =
+            require_opt_float(res.history.back().val_exact_match, "ED val_exact_match missing");
+        const float ed_test_exact =
+            require_opt_float(res.final_test_exact_match, "ED final_test_exact_match missing");
+        std::cout << "[test_transformer_model] ED varlen val_exact=" << ed_val_exact
+                  << " test_exact=" << ed_test_exact << "\n";
+        AI_CHECK_MSG(ed_val_exact >= 0.80f,
+                     "Encoder-Decoder Transformer did not converge on variable-length reverse");
+        AI_CHECK_MSG(ed_test_exact >= 0.80f,
+                     "Encoder-Decoder Transformer test exact match below threshold");
 
-        // Reload best checkpoint (full state + weights-only) and verify schedule step + identical decode
+        // Reload best full AICP checkpoint and verify optimizer + scheduler + decode parity.
         ai::transformer::EncoderDecoderTransformer reloaded(cfg);
         auto reloaded_groups = ai::transformer::build_param_groups(reloaded, 0.01f);
         ai::AdamW reloaded_opt(
             ai::ParamGroups::from_vector(reloaded_groups), 1e-2f, 0.9f, 0.999f, 1e-8f, 0.01f);
-        ai::WarmupCosineLR reloaded_sched(reloaded_opt, 10U, total_steps, 0.0f, 0.1f);
+        ai::WarmupCosineLR reloaded_sched(reloaded_opt, 8U, total_steps, 0.0f, 1.0f / 8.0f);
         ai::io::load_checkpoint(ckpt_path, reloaded, &reloaded_opt, &reloaded_sched);
-        AI_CHECK(reloaded_sched.step_count() ==
-                 static_cast<std::size_t>(res.best_epoch) * steps_per_epoch);
+        verify_full_aicp_opt_sched_state(reloaded_opt,
+                                         reloaded_sched,
+                                         static_cast<std::size_t>(res.best_epoch) * steps_per_epoch,
+                                         0.01f);
 
         std::vector<std::size_t> idx = {0, 1, 2, 3, 4, 5, 6, 7};
-        const ai::PaddedBatch batch = val_ds.get_batch(idx, ai::kPadTokenId, ai::kPadTokenId);
+        const ai::PaddedBatch batch = splits.val.get_batch(idx, ai::kPadTokenId, ai::kPadTokenId);
         ai::transformer::EncoderDecoderTransformer reloaded2(cfg);
         ai::io::load_checkpoint(ckpt_path, reloaded2);
         const auto p1 = reloaded.decode_greedy(batch.inputs,
@@ -738,10 +885,14 @@ void test_transformer_convergence_and_checkpoint() {
         AI_CHECK(p1 == p2);
     }
 
-    // 2. Decoder-Only convergence on disjoint causal 4-symbol reverse + AICP round-trip
+    // 2. Decoder-Only (RMSNorm + RoPE + GQA + SwiGLU) convergence on variable-length
+    //    causal reverse (lengths 2..4 with <pad> masks) + full AICP round-trip
     {
         ai::CharTokenizer tokenizer;
-        const auto [train_ds, val_ds] = make_small_reverse_splits(192U, 32U, 77U, tokenizer);
+        const auto splits = make_varlen_reverse_splits(192U, 24U, 24U, 42U, tokenizer);
+        assert_has_variable_lengths_and_pad(splits.train);
+        assert_has_variable_lengths_and_pad(splits.val);
+        assert_has_variable_lengths_and_pad(splits.test);
         const auto vocab = static_cast<Eigen::Index>(tokenizer.vocab_size());
 
         ai::transformer::TransformerConfig cfg;
@@ -750,67 +901,181 @@ void test_transformer_convergence_and_checkpoint() {
         cfg.d_model = 24;
         cfg.n_layers = 2;
         cfg.n_heads = 4;
+        cfg.n_kv_heads = 2;
         cfg.d_ff = 48;
-        cfg.norm_type = ai::NormType::LayerNorm;
-        cfg.pos_type = ai::transformer::PositionalType::Sinusoidal;
-        cfg.ffn_type = ai::FFNType::GELU;
+        cfg.norm_type = ai::NormType::RMSNorm;
+        cfg.pos_type = ai::transformer::PositionalType::RoPE;
+        cfg.ffn_type = ai::FFNType::SwiGLU;
         cfg.max_seq_len = 16;
-        cfg.seed = 77U;
+        cfg.seed = 42U;
 
         ai::transformer::DecoderOnlyTransformer model(cfg);
         auto groups = ai::transformer::build_param_groups(model, 0.01f);
         ai::AdamW optimizer(
-            ai::ParamGroups::from_vector(groups), 1e-2f, 0.9f, 0.999f, 1e-8f, 0.01f);
-        const std::size_t steps_per_epoch = (train_ds.size() + 31U) / 32U;
+            ai::ParamGroups::from_vector(groups), 1.5e-2f, 0.9f, 0.999f, 1e-8f, 0.01f);
+        const std::size_t steps_per_epoch = (splits.train.size() + 31U) / 32U;
         const std::size_t total_steps = steps_per_epoch * 30U;
-        ai::WarmupCosineLR scheduler(optimizer, 10U, total_steps, 0.0f, 0.1f);
+        const std::size_t warmup_steps = std::max<std::size_t>(1U, total_steps / 12U);
+        ai::WarmupCosineLR scheduler(
+            optimizer, warmup_steps, total_steps, 0.0f, 1.0f / static_cast<float>(warmup_steps));
 
         ai::transformer::TransformerTrainOptions opts;
         opts.epochs = 30;
         opts.batch_size = 32;
-        opts.seed = 77U;
+        opts.seed = 42U;
         opts.clip_norm = 1.0;
         opts.max_decode_len = 6U;
         const auto ckpt_path = tmp.file("dec_transformer.aicp");
         opts.save_checkpoint_path = ckpt_path;
+        opts.checkpoint_metadata = {
+            {"arch", "decoder_only"},
+            {"vocab_bytes_hex", ai::models::encode_vocab_bytes_hex(tokenizer)},
+        };
 
-        const auto res =
-            ai::transformer::train_decoder_only(model, optimizer, train_ds, opts, &scheduler);
+        const auto res = ai::transformer::train_decoder_only(
+            model, optimizer, splits.train, opts, &scheduler, &splits.val, &splits.test);
         AI_CHECK(res.saved_checkpoint);
         AI_CHECK(scheduler.step_count() == total_steps);
         AI_CHECK(res.history.front().train_loss > res.history.back().train_loss);
-        const auto val_eval =
-            ai::transformer::evaluate_decoder_only(model, val_ds, 32, opts.max_decode_len);
-        std::cout << "[test_transformer_model] DEC val_exact=" << val_eval.exact_match << "\n";
-        AI_CHECK_MSG(val_eval.exact_match >= 0.85f,
-                     "Decoder-Only Transformer did not converge on causal reverse");
+        AI_CHECK(res.history.back().val_loss.has_value());
+        AI_CHECK(res.history.back().val_exact_match.has_value());
+        AI_CHECK(res.final_test_loss.has_value());
+        AI_CHECK(res.final_test_exact_match.has_value());
+        const float dec_val_exact =
+            require_opt_float(res.history.back().val_exact_match, "DEC val_exact_match missing");
+        const float dec_test_exact =
+            require_opt_float(res.final_test_exact_match, "DEC final_test_exact_match missing");
+        std::cout << "[test_transformer_model] DEC modern varlen val_exact=" << dec_val_exact
+                  << " test_exact=" << dec_test_exact << "\n";
+        AI_CHECK_MSG(dec_val_exact >= 0.80f,
+                     "Modern Decoder-Only Transformer did not converge on causal reverse");
+        AI_CHECK_MSG(dec_test_exact >= 0.80f,
+                     "Modern Decoder-Only Transformer test exact match below threshold");
 
+        // Reload the saved full AICP checkpoint without overwriting it with weights-only save.
         ai::transformer::DecoderOnlyTransformer reloaded(cfg);
-        const auto causal_val = ai::transformer::build_causal_samples(val_ds);
+        auto reloaded_groups = ai::transformer::build_param_groups(reloaded, 0.01f);
+        ai::AdamW reloaded_opt(
+            ai::ParamGroups::from_vector(reloaded_groups), 1.5e-2f, 0.9f, 0.999f, 1e-8f, 0.01f);
+        ai::WarmupCosineLR reloaded_sched(
+            reloaded_opt, warmup_steps, total_steps, 0.0f, 1.0f / static_cast<float>(warmup_steps));
+        ai::io::load_checkpoint(ckpt_path, reloaded, &reloaded_opt, &reloaded_sched);
+        verify_full_aicp_opt_sched_state(reloaded_opt,
+                                         reloaded_sched,
+                                         static_cast<std::size_t>(res.best_epoch) * steps_per_epoch,
+                                         0.01f);
+
+        const auto causal_val = ai::transformer::build_causal_samples(splits.val);
         std::vector<std::vector<std::int32_t>> prompts;
         for (std::size_t i = 0; i < 8U; ++i) {
             prompts.push_back(causal_val[i].prompt);
         }
-        ai::io::save_checkpoint(ckpt_path, model);
-        ai::io::load_checkpoint(ckpt_path, reloaded);
-        AI_CHECK(model.decode_greedy(prompts, opts.max_decode_len) ==
-                 reloaded.decode_greedy(prompts, opts.max_decode_len));
+        ai::transformer::DecoderOnlyTransformer reloaded2(cfg);
+        ai::io::load_checkpoint(ckpt_path, reloaded2);
+        AI_CHECK(reloaded.decode_greedy(prompts, opts.max_decode_len) ==
+                 reloaded2.decode_greedy(prompts, opts.max_decode_len));
+        if (res.best_epoch == opts.epochs) {
+            AI_CHECK(model.decode_greedy(prompts, opts.max_decode_len) ==
+                     reloaded.decode_greedy(prompts, opts.max_decode_len));
+        }
+    }
+}
+
+void test_build_causal_samples() {
+    // Reject empty dataset.
+    {
+        ai::SequenceDataset empty_ds({});
+        ai::test::expect_throws<std::invalid_argument>(
+            [&]() { (void)ai::transformer::build_causal_samples(empty_ds); },
+            "build_causal_samples rejects empty dataset");
+    }
+    // Reject combined sequence length < 2.
+    {
+        ai::SequenceDataset short_a({ai::SequenceSample{{}, {4}}});
+        ai::SequenceDataset short_b({ai::SequenceSample{{4}, {}}});
+        ai::test::expect_throws<std::invalid_argument>(
+            [&]() { (void)ai::transformer::build_causal_samples(short_a); },
+            "build_causal_samples rejects combined length < 2 (empty input)");
+        ai::test::expect_throws<std::invalid_argument>(
+            [&]() { (void)ai::transformer::build_causal_samples(short_b); },
+            "build_causal_samples rejects combined length < 2 (empty target)");
+    }
+    // Reject empty prompt prefix when target does not start with <bos>.
+    {
+        ai::SequenceDataset bad_prompt({ai::SequenceSample{{}, {4, 5}}});
+        ai::test::expect_throws<std::invalid_argument>(
+            [&]() { (void)ai::transformer::build_causal_samples(bad_prompt); },
+            "build_causal_samples rejects empty prompt prefix");
+    }
+
+    // Standard Seq2Seq pair, empty-input <bos>-prefixed target, no-<bos> target, and trailing
+    // tokens after <eos> / embedded <pad>.
+    const ai::SequenceDataset ds({
+        ai::SequenceSample{{4, 5, ai::kEosTokenId}, {ai::kBosTokenId, 6, 7, ai::kEosTokenId}},
+        ai::SequenceSample{{}, {ai::kBosTokenId, 4, 5, ai::kEosTokenId}},
+        ai::SequenceSample{{4, 5, ai::kEosTokenId}, {6, 7, ai::kEosTokenId}},
+        ai::SequenceSample{{4, ai::kEosTokenId},
+                           {ai::kBosTokenId, ai::kPadTokenId, 6, ai::kEosTokenId, 7}},
+    });
+    const auto pairs = ai::transformer::build_causal_samples(ds);
+    AI_CHECK(pairs.size() == 4U);
+
+    AI_CHECK(
+        (pairs[0].full_sequence ==
+         std::vector<std::int32_t>{4, 5, ai::kEosTokenId, ai::kBosTokenId, 6, 7, ai::kEosTokenId}));
+    AI_CHECK(
+        (pairs[0].prompt == std::vector<std::int32_t>{4, 5, ai::kEosTokenId, ai::kBosTokenId}));
+    AI_CHECK((pairs[0].expected_completion == std::vector<std::int32_t>{6, 7}));
+
+    AI_CHECK((pairs[1].full_sequence ==
+              std::vector<std::int32_t>{ai::kBosTokenId, 4, 5, ai::kEosTokenId}));
+    AI_CHECK((pairs[1].prompt == std::vector<std::int32_t>{ai::kBosTokenId}));
+    AI_CHECK((pairs[1].expected_completion == std::vector<std::int32_t>{4, 5}));
+
+    AI_CHECK((pairs[2].full_sequence ==
+              std::vector<std::int32_t>{4, 5, ai::kEosTokenId, 6, 7, ai::kEosTokenId}));
+    AI_CHECK((pairs[2].prompt == std::vector<std::int32_t>{4, 5, ai::kEosTokenId}));
+    AI_CHECK((pairs[2].expected_completion == std::vector<std::int32_t>{6, 7}));
+
+    AI_CHECK((pairs[3].expected_completion == std::vector<std::int32_t>{6}));
+
+    // Verify shifted causal collation matches Stage 4 spec: pure causal next-token labels over
+    // all non-pad positions (no prefix masking) with ai::kPadTokenId as padding / ignore_index.
+    const std::vector<ai::SequenceSample> raw = {
+        ai::SequenceSample{pairs[0].full_sequence, {}},
+        ai::SequenceSample{pairs[1].full_sequence, {}},
+    };
+    const ai::PaddedBatch padded = ai::pad_collate(raw, ai::kPadTokenId, ai::kPadTokenId);
+    const std::size_t seq_len = padded.inputs.dim(1);
+    AI_CHECK(seq_len == 7U);
+    const ai::IntTensor inputs = padded.inputs.slice(1, 0, seq_len - 1U).contiguous();
+    const ai::IntTensor input_mask = padded.padding_mask.slice(1, 0, seq_len - 1U).contiguous();
+    const ai::IntTensor labels = padded.inputs.slice(1, 1, seq_len).contiguous();
+
+    const std::vector<std::int32_t> expected_in0 = {4, 5, ai::kEosTokenId, ai::kBosTokenId, 6, 7};
+    const std::vector<std::int32_t> expected_lbl0 = {
+        5, ai::kEosTokenId, ai::kBosTokenId, 6, 7, ai::kEosTokenId};
+    const std::vector<std::int32_t> expected_in1 = {
+        ai::kBosTokenId, 4, 5, ai::kEosTokenId, ai::kPadTokenId, ai::kPadTokenId};
+    const std::vector<std::int32_t> expected_mask1 = {0, 0, 0, 0, 1, 1};
+    const std::vector<std::int32_t> expected_lbl1 = {
+        4, 5, ai::kEosTokenId, ai::kPadTokenId, ai::kPadTokenId, ai::kPadTokenId};
+    for (std::size_t t = 0; t < seq_len - 1U; ++t) {
+        AI_CHECK(inputs.at({0, t}) == expected_in0[t]);
+        AI_CHECK(labels.at({0, t}) == expected_lbl0[t]);
+        AI_CHECK(inputs.at({1, t}) == expected_in1[t]);
+        AI_CHECK(input_mask.at({1, t}) == expected_mask1[t]);
+        AI_CHECK(labels.at({1, t}) == expected_lbl1[t]);
     }
 }
 
 void test_transformer_trainer_hardening() {
     ai::test::TempDirGuard tmp("transformer_hardening");
     ai::CharTokenizer tokenizer;
-    const auto [train_ds, val_ds] = make_small_reverse_splits(64U, 16U, 99U, tokenizer);
+    const auto splits = make_varlen_reverse_splits(64U, 16U, 16U, 99U, tokenizer);
+    const auto& train_ds = splits.train;
+    const auto& val_ds = splits.val;
     const auto vocab = static_cast<Eigen::Index>(tokenizer.vocab_size());
-
-    // build_causal_samples rejects empty prompt prefix.
-    {
-        ai::SequenceDataset bad_ds({ai::SequenceSample{{}, {4, 5}}});
-        ai::test::expect_throws<std::invalid_argument>(
-            [&]() { (void)ai::transformer::build_causal_samples(bad_ds); },
-            "build_causal_samples rejects empty prompt prefix");
-    }
 
     auto make_cfg = [&](ai::transformer::TransformerArch arch) {
         ai::transformer::TransformerConfig cfg;
@@ -856,52 +1121,122 @@ void test_transformer_trainer_hardening() {
         }
     };
 
-    // 1. M5: Non-finite gradient skips optimizer.step() and scheduler->step() (EncoderDecoder)
+    auto snapshot_params_bytes = [](ai::Module& model) {
+        std::vector<std::vector<std::uint8_t>> snap;
+        for (const ai::Parameter* p : model.parameters()) {
+            const std::size_t nbytes = p->data.numel() * sizeof(float);
+            std::vector<std::uint8_t> buf(nbytes);
+            std::memcpy(buf.data(), p->data.data(), nbytes);
+            snap.push_back(std::move(buf));
+        }
+        return snap;
+    };
+
+    auto params_bytes_equal = [](ai::Module& model,
+                                 const std::vector<std::vector<std::uint8_t>>& snap) {
+        const auto params = model.parameters();
+        if (params.size() != snap.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < params.size(); ++i) {
+            const std::size_t nbytes = params[i]->data.numel() * sizeof(float);
+            if (snap[i].size() != nbytes ||
+                std::memcmp(params[i]->data.data(), snap[i].data(), nbytes) != 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // 1. M5: Non-finite (Inf & NaN) gradients after a valid step skip optimizer.step() and
+    //    scheduler->step() while preserving weights AND non-zero AdamW moments bit-for-bit.
     {
         ai::transformer::EncoderDecoderTransformer model(
             make_cfg(ai::transformer::TransformerArch::EncoderDecoder));
-        poison_lm_head_finite_overflow(model);
-        const auto before = snapshot_params(model);
         auto groups = ai::transformer::build_param_groups(model, 0.01f);
         ai::AdamW opt(ai::ParamGroups::from_vector(groups), 1e-3f, 0.9f, 0.999f, 1e-8f, 0.01f);
-        ai::WarmupCosineLR sched(opt, 1U, 2U, 0.0f, 0.5f);
+        ai::WarmupCosineLR sched(opt, 1U, 4U, 0.0f, 0.5f);
         ai::transformer::TransformerTrainOptions opts;
         opts.epochs = 1;
         opts.batch_size = 32;
         opts.clip_norm = 1.0;
         opts.max_decode_len = 6U;
-        opts.save_checkpoint_path = tmp.file("never_saved_ed.aicp");
-        const auto res =
+        const auto warmup_res =
             ai::transformer::train_encoder_decoder(model, opt, train_ds, opts, &sched, &val_ds);
-        AI_CHECK(res.history[0].skipped_steps == 2U);
-        AI_CHECK(opt.step_count() == 0U);
-        AI_CHECK(sched.step_count() == 0U);
-        AI_CHECK(!res.saved_checkpoint);
-        AI_CHECK(params_equal(model, before));
+        AI_CHECK(warmup_res.history[0].skipped_steps == 0U);
+        AI_CHECK(opt.step_count() == 2U);
+        AI_CHECK(sched.step_count() == 2U);
+
+        // Inf gradient norm via finite overflow weight.
+        poison_lm_head_finite_overflow(model);
+        const auto before_inf = snapshot_params_bytes(model);
+        const auto snap_before_inf = tmp.file("m5_ed_before_inf.aicp");
+        const auto snap_after_inf = tmp.file("m5_ed_after_inf.aicp");
+        ai::io::save_checkpoint(snap_before_inf, model, &opt, &sched);
+
+        opts.save_checkpoint_path = tmp.file("never_saved_ed.aicp");
+        const auto inf_res =
+            ai::transformer::train_encoder_decoder(model, opt, train_ds, opts, &sched, &val_ds);
+        AI_CHECK(inf_res.history[0].skipped_steps == 2U);
+        AI_CHECK(opt.step_count() == 2U);
+        AI_CHECK(sched.step_count() == 2U);
+        AI_CHECK(!inf_res.saved_checkpoint);
+        AI_CHECK(params_bytes_equal(model, before_inf));
+        ai::io::save_checkpoint(snap_after_inf, model, &opt, &sched);
+        AI_CHECK(read_binary_file(snap_before_inf) == read_binary_file(snap_after_inf));
+
+        // NaN gradient norm via quiet_NaN weight.
+        for (const auto& [name, ptr] : model.named_parameters()) {
+            if (name == "lm_head.weight") {
+                std::fill_n(
+                    ptr->data.data(), ptr->data.numel(), std::numeric_limits<float>::quiet_NaN());
+            }
+        }
+        const auto before_nan = snapshot_params_bytes(model);
+        const auto nan_res =
+            ai::transformer::train_encoder_decoder(model, opt, train_ds, opts, &sched, &val_ds);
+        AI_CHECK(nan_res.history[0].skipped_steps == 2U);
+        AI_CHECK(opt.step_count() == 2U);
+        AI_CHECK(sched.step_count() == 2U);
+        AI_CHECK(!nan_res.saved_checkpoint);
+        AI_CHECK(params_bytes_equal(model, before_nan));
     }
 
     // 2. M5: Non-finite gradient skips optimizer.step() and scheduler->step() (DecoderOnly)
+    //    while preserving weights and non-zero AdamW moments bit-for-bit.
     {
         ai::transformer::DecoderOnlyTransformer model(
             make_cfg(ai::transformer::TransformerArch::DecoderOnly));
-        poison_lm_head_finite_overflow(model);
-        const auto before = snapshot_params(model);
         auto groups = ai::transformer::build_param_groups(model, 0.01f);
         ai::AdamW opt(ai::ParamGroups::from_vector(groups), 1e-3f, 0.9f, 0.999f, 1e-8f, 0.01f);
-        ai::WarmupCosineLR sched(opt, 1U, 2U, 0.0f, 0.5f);
+        ai::WarmupCosineLR sched(opt, 1U, 4U, 0.0f, 0.5f);
         ai::transformer::TransformerTrainOptions opts;
         opts.epochs = 1;
         opts.batch_size = 32;
         opts.clip_norm = 1.0;
         opts.max_decode_len = 6U;
+        const auto warmup_res =
+            ai::transformer::train_decoder_only(model, opt, train_ds, opts, &sched, &val_ds);
+        AI_CHECK(warmup_res.history[0].skipped_steps == 0U);
+        AI_CHECK(opt.step_count() == 2U);
+        AI_CHECK(sched.step_count() == 2U);
+
+        poison_lm_head_finite_overflow(model);
+        const auto before = snapshot_params_bytes(model);
+        const auto snap_before = tmp.file("m5_dec_before_inf.aicp");
+        const auto snap_after = tmp.file("m5_dec_after_inf.aicp");
+        ai::io::save_checkpoint(snap_before, model, &opt, &sched);
+
         opts.save_checkpoint_path = tmp.file("never_saved_dec.aicp");
         const auto res =
             ai::transformer::train_decoder_only(model, opt, train_ds, opts, &sched, &val_ds);
         AI_CHECK(res.history[0].skipped_steps == 2U);
-        AI_CHECK(opt.step_count() == 0U);
-        AI_CHECK(sched.step_count() == 0U);
+        AI_CHECK(opt.step_count() == 2U);
+        AI_CHECK(sched.step_count() == 2U);
         AI_CHECK(!res.saved_checkpoint);
-        AI_CHECK(params_equal(model, before));
+        AI_CHECK(params_bytes_equal(model, before));
+        ai::io::save_checkpoint(snap_after, model, &opt, &sched);
+        AI_CHECK(read_binary_file(snap_before) == read_binary_file(snap_after));
     }
 
     // 3. M6 & M7: Resume shuffle parity + non-zero effective metrics.lr on final epoch
@@ -1013,6 +1348,7 @@ int main() {
     test_transformer_param_groups();
     test_transformer_models_and_grad_checks();
     test_transformer_convergence_and_checkpoint();
+    test_build_causal_samples();
     test_transformer_trainer_hardening();
     std::cout << "test_transformer_model: PASS\n";
     return 0;
