@@ -72,6 +72,10 @@ int current_thread_index() noexcept {
 }
 #endif
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
 struct alignas(kTensorAlignment) ThreadScratch {
     std::vector<std::size_t> valid_idx;
     std::vector<std::size_t> active_q_idx;
@@ -93,6 +97,9 @@ struct alignas(kTensorAlignment) ThreadScratch {
     AlignedFloatVec dv_valid;
     AlignedFloatVec dk_valid;
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 Eigen::Map<RowMajorMatrixXf> reserve_matrix_view(AlignedFloatVec& buf,
                                                  Eigen::Index rows,
