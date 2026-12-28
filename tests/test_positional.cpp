@@ -93,6 +93,43 @@ void test_sinusoidal_even_odd_and_offsets() {
         AI_CHECK(ai::test::tensors_approx_equal(dx, dy, 0.0f, 0.0f));
         dy.data()[0] += 10.0f;
         AI_CHECK(dx.data()[0] != dy.data()[0]);  // isolated clone
+
+        // Non-contiguous input and upstream gradient parity + isolation
+        const ai::Tensor raw_x =
+            make_random_tensor(ai::TensorShape({2, static_cast<std::size_t>(d_model), 4}), 103U);
+        const ai::Tensor x_view = raw_x.permute({0, 2, 1});
+        AI_CHECK(!x_view.is_contiguous());
+        const ai::Tensor y_view = pe.forward(x_view, 4);
+        const ai::Tensor y_contig = pe.forward(x_view.contiguous(), 4);
+        AI_CHECK(y_view.is_contiguous());
+        AI_CHECK(ai::test::tensors_approx_equal(y_view, y_contig, 0.0f, 0.0f));
+
+        const ai::Tensor raw_dy =
+            make_random_tensor(ai::TensorShape({2, static_cast<std::size_t>(d_model), 4}), 104U);
+        const ai::Tensor dy_view = raw_dy.permute({0, 2, 1});
+        AI_CHECK(!dy_view.is_contiguous());
+        const ai::Tensor dx_view = pe.backward(dy_view);
+        AI_CHECK(dx_view.is_contiguous());
+        AI_CHECK(ai::test::tensors_approx_equal(dx_view, dy_view.contiguous(), 0.0f, 0.0f));
+    }
+}
+
+void test_sinusoidal_finite_difference_gradients() {
+    for (Eigen::Index d_model : {Eigen::Index{8}, Eigen::Index{7}}) {
+        ai::SinusoidalPositionalEncoding pe(d_model, 16, 10000.0f);
+        const ai::TensorShape shape({2, 3, static_cast<std::size_t>(d_model)});
+        ai::Tensor x = make_random_tensor(shape, 151U + static_cast<std::uint32_t>(d_model));
+        const ai::Tensor weights =
+            make_random_tensor(shape, 161U + static_cast<std::uint32_t>(d_model));
+        constexpr std::size_t kOffset = 5;
+
+        static_cast<void>(pe.forward(x, kOffset));
+        const ai::Tensor dx = pe.backward(weights);
+        auto eval_loss = [&]() {
+            ai::NoGradGuard guard;
+            return ai::test::weighted_loss(pe.forward(x, kOffset), weights);
+        };
+        ai::test::check_finite_diff(x, dx, eval_loss, 1e-3f, 1e-3f, 2e-3f, "SinusoidalPE dX");
     }
 }
 
@@ -118,11 +155,31 @@ void test_sinusoidal_errors_and_no_grad() {
         [&] { static_cast<void>(pe.forward(ai::Tensor(ai::TensorShape({1, 11, 8})))); },
         "T > max_len must throw");
     ai::test::expect_throws<std::out_of_range>(
+        [&] { static_cast<void>(pe.forward(ai::Tensor(ai::TensorShape({1, 1, 8})), 10)); },
+        "offset == max_len must throw");
+    ai::test::expect_throws<std::out_of_range>(
+        [&] { static_cast<void>(pe.forward(ai::Tensor(ai::TensorShape({1, 4, 8})), 7)); },
+        "offset + T > max_len must throw");
+    ai::test::expect_throws<std::out_of_range>(
+        [&] {
+            static_cast<void>(pe.forward(ai::Tensor(ai::TensorShape({1, 1, 8})),
+                                         std::numeric_limits<std::size_t>::max()));
+        },
+        "max size_t position_offset must throw");
+    ai::test::expect_throws<std::out_of_range>(
+        [&] {
+            static_cast<void>(pe.forward(ai::Tensor(ai::TensorShape({1, 4, 8})),
+                                         std::numeric_limits<std::size_t>::max() - 2));
+        },
+        "wrap-around overflow position_offset must throw");
+    ai::test::expect_throws<std::out_of_range>(
         [&] {
             static_cast<void>(pe.forward(ai::Tensor(ai::TensorShape({1, 4, 8})),
                                          std::numeric_limits<std::size_t>::max() - 1));
         },
         "overflow position_offset must throw");
+    ai::test::expect_throws<std::invalid_argument>(
+        [&] { static_cast<void>(pe.forward(ai::Tensor())); }, "empty input must throw");
     {
         ai::NoGradGuard guard;
         static_cast<void>(pe.forward(ai::Tensor(ai::TensorShape({1, 4, 8}))));
@@ -130,6 +187,10 @@ void test_sinusoidal_errors_and_no_grad() {
     ai::test::expect_throws<std::logic_error>(
         [&] { static_cast<void>(pe.backward(ai::Tensor(ai::TensorShape({1, 4, 8})))); },
         "backward after NoGradGuard must throw");
+    static_cast<void>(pe.forward(ai::Tensor(ai::TensorShape({1, 4, 8}))));
+    ai::test::expect_throws<std::invalid_argument>(
+        [&] { static_cast<void>(pe.backward(ai::Tensor(ai::TensorShape({1, 3, 8})))); },
+        "backward shape mismatch must throw");
 }
 
 void test_rope_exact_values_and_errors() {
@@ -170,18 +231,28 @@ void test_rope_exact_values_and_errors() {
         }
     }
 
-    // Non-contiguous input & T == 1 decode offset
+    // Non-contiguous input/grad & T == 1 decode offset
     const ai::Tensor raw = make_random_tensor(ai::TensorShape({2, 4, 3, 8}), 202U);
     const ai::Tensor view = raw.permute({0, 2, 1, 3});
     AI_CHECK(!view.is_contiguous());
     AI_CHECK(ai::test::tensors_approx_equal(
         rope.forward(view, 3), rope.forward(view.contiguous(), 3), 0.0f, 0.0f));
+    AI_CHECK(ai::test::tensors_approx_equal(
+        rope.backward(view, 3), rope.backward(view.contiguous(), 3), 0.0f, 0.0f));
     const ai::Tensor single = make_random_tensor(ai::TensorShape({2, 1, 1, 8}), 203U);
     AI_CHECK(rope.forward(single, 31).shape() == single.shape());
 
-    // Bounds & overflow errors
+    // Bounds & overflow errors (forward)
     ai::test::expect_throws<std::out_of_range>([&] { static_cast<void>(rope.forward(single, 32)); },
                                                "offset == max_seq_len must throw");
+    ai::test::expect_throws<std::out_of_range>([&] { static_cast<void>(rope.forward(x, 29)); },
+                                               "offset + T > max_seq_len must throw");
+    ai::test::expect_throws<std::out_of_range>(
+        [&] { static_cast<void>(rope.forward(single, std::numeric_limits<std::size_t>::max())); },
+        "max size_t position_offset must throw");
+    ai::test::expect_throws<std::out_of_range>(
+        [&] { static_cast<void>(rope.forward(x, std::numeric_limits<std::size_t>::max() - 4)); },
+        "wrap-around overflow position_offset must throw");
     ai::test::expect_throws<std::out_of_range>(
         [&] { static_cast<void>(rope.forward(x, std::numeric_limits<std::size_t>::max() - 2)); },
         "overflow position_offset must throw");
@@ -191,6 +262,25 @@ void test_rope_exact_values_and_errors() {
     ai::test::expect_throws<std::invalid_argument>(
         [&] { static_cast<void>(rope.forward(ai::Tensor(ai::TensorShape({2, 3, 4, 6})))); },
         "wrong head_dim must throw");
+
+    // Bounds, overflow & validation errors (backward)
+    ai::test::expect_throws<std::out_of_range>(
+        [&] { static_cast<void>(rope.backward(single, 32)); },
+        "backward offset == max_seq_len must throw");
+    ai::test::expect_throws<std::out_of_range>([&] { static_cast<void>(rope.backward(x, 29)); },
+                                               "backward offset + T > max_seq_len must throw");
+    ai::test::expect_throws<std::out_of_range>(
+        [&] { static_cast<void>(rope.backward(single, std::numeric_limits<std::size_t>::max())); },
+        "backward max size_t position_offset must throw");
+    ai::test::expect_throws<std::out_of_range>(
+        [&] { static_cast<void>(rope.backward(x, std::numeric_limits<std::size_t>::max() - 4)); },
+        "backward wrap-around overflow position_offset must throw");
+    ai::test::expect_throws<std::invalid_argument>(
+        [&] { static_cast<void>(rope.backward(ai::Tensor(ai::TensorShape({2, 3, 8})))); },
+        "backward rank != 4 must throw");
+    ai::test::expect_throws<std::invalid_argument>(
+        [&] { static_cast<void>(rope.backward(ai::Tensor(ai::TensorShape({2, 3, 4, 6})))); },
+        "backward wrong head_dim must throw");
 }
 
 void test_rope_properties() {
@@ -246,6 +336,7 @@ void test_rope_finite_difference_gradients() {
 
 int main() {
     test_sinusoidal_even_odd_and_offsets();
+    test_sinusoidal_finite_difference_gradients();
     test_sinusoidal_errors_and_no_grad();
     test_rope_exact_values_and_errors();
     test_rope_properties();

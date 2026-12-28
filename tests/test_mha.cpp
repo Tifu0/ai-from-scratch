@@ -363,11 +363,111 @@ void test_sdpa_finite_difference() {
     check_case(2, 2, 2, 3, 3, 4, 3, false, std::nullopt, 0, 50U, "SDPA unmasked");
     check_case(2, 2, 2, 3, 3, 4, 3, true, std::nullopt, 0, 60U, "SDPA causal");
     check_case(2, 4, 2, 2, 5, 4, 3, true, std::nullopt, 3, 70U, "SDPA GQA causal kv-offset");
+    check_case(1, 2, 1, 1, 1, 4, 3, false, std::nullopt, 0, 75U, "SDPA B=1 T=1 unmasked");
+    check_case(1, 2, 1, 1, 1, 4, 3, true, std::nullopt, 0, 76U, "SDPA B=1 T=1 causal");
 
     ai::IntTensor mask(ai::TensorShape({2, 4}), 0);
     mask.at({0, 0}) = 1;  // empty causal prefix at i=0
     mask.at({1, 3}) = 1;
     check_case(2, 4, 2, 4, 4, 4, 3, true, mask, 0, 80U, "SDPA GQA causal+padding");
+}
+
+void test_sdpa_and_mha_dropout_finite_difference() {
+    // 1. SDPA finite-diff with active dropout (replaying the exact fixed-seed mask on each eval).
+    auto check_sdpa_drop = [](bool causal,
+                              const std::optional<ai::IntTensor>& mask,
+                              std::uint32_t data_seed,
+                              const char* tag) {
+        constexpr float kDropP = 0.5f;
+        constexpr std::uint32_t kDropSeed = 778U;
+        ai::ScaledDotProductAttention sdpa(kDropP, kDropSeed);
+        ai::ScaledDotProductAttention sdpa_nodrop(0.0f, kDropSeed);
+        ai::Tensor q = make_random_tensor({2, 4, 4, 4}, data_seed);
+        ai::Tensor k = make_random_tensor({2, 2, 4, 4}, data_seed + 1U);
+        ai::Tensor v = make_random_tensor({2, 2, 4, 3}, data_seed + 2U);
+        const ai::Tensor w = make_random_tensor({2, 4, 4, 3}, data_seed + 3U);
+
+        const auto out = sdpa.forward(q, k, v, causal, mask, 0, true);
+        const auto out_nodrop = sdpa_nodrop.forward(q, k, v, causal, mask, 0, true);
+        AI_CHECK(!ai::test::tensors_approx_equal(out.output, out_nodrop.output, 1e-6f, 0.0f));
+        const auto g = sdpa.backward(w);
+
+        auto eval_loss = [&]() {
+            ai::ScaledDotProductAttention sdpa_eval(kDropP, kDropSeed);
+            ai::NoGradGuard guard;
+            return ai::test::weighted_loss(
+                sdpa_eval.forward(q, k, v, causal, mask, 0, false).output, w);
+        };
+        ai::test::check_finite_diff(q, g.grad_query, eval_loss, 1e-3f, 2e-3f, 3e-3f, tag);
+        ai::test::check_finite_diff(k, g.grad_key, eval_loss, 1e-3f, 2e-3f, 3e-3f, tag);
+        ai::test::check_finite_diff(v, g.grad_value, eval_loss, 1e-3f, 2e-3f, 3e-3f, tag);
+    };
+
+    check_sdpa_drop(false, std::nullopt, 810U, "SDPA dropout unmasked");
+    ai::IntTensor drop_mask(ai::TensorShape({2, 4}), 0);
+    drop_mask.at({0, 3}) = 1;
+    drop_mask.at({1, 0}) = 1;
+    check_sdpa_drop(true, drop_mask, 820U, "SDPA dropout causal+padding");
+
+    // 2. MHA finite-diff with active attn_dropout, GQA, RoPE, causal, mask, and offset > 0.
+    const ai::MultiHeadAttentionConfig cfg{
+        .embed_dim = 8,
+        .n_heads = 4,
+        .n_kv_heads = 2,
+        .is_causal = true,
+        .attn_dropout = 0.4f,
+        .use_bias = true,
+        .use_rope = true,
+        .rope_max_seq_len = 16,
+        .seed = 830U,
+    };
+    ai::MultiHeadAttentionConfig nodrop_cfg = cfg;
+    nodrop_cfg.attn_dropout = 0.0f;
+    ai::MultiHeadAttention mha(cfg);
+    ai::MultiHeadAttention mha_nodrop(nodrop_cfg);
+    auto params = mha.parameters();
+    auto nodrop_params = mha_nodrop.parameters();
+    for (std::size_t i = 0; i < params.size(); ++i) {
+        nodrop_params[i]->data.copy_from(params[i]->data);
+    }
+
+    ai::Tensor x = make_random_tensor({2, 3, 8}, 831U);
+    const ai::Tensor w = make_random_tensor({2, 3, 8}, 832U);
+    ai::IntTensor mask(ai::TensorShape({2, 3}), 0);
+    mask.at({1, 2}) = 1;
+    constexpr std::size_t kOffset = 3;
+
+    mha.zero_grad();
+    const ai::Tensor y_drop = mha.forward(x, mask, kOffset);
+    const ai::Tensor y_nodrop = mha_nodrop.forward(x, mask, kOffset);
+    AI_CHECK(!ai::test::tensors_approx_equal(y_drop, y_nodrop, 1e-6f, 0.0f));
+    const ai::Tensor dx = mha.backward(w);
+    const auto named = mha.named_parameters();
+    std::vector<ai::Tensor> param_grads;
+    for (const auto& [name, p] : named) {
+        static_cast<void>(name);
+        param_grads.push_back(p->grad.clone());
+    }
+
+    auto eval_mha = [&]() {
+        ai::MultiHeadAttention mha_eval(cfg);
+        auto dst = mha_eval.parameters();
+        for (std::size_t i = 0; i < params.size(); ++i) {
+            dst[i]->data.copy_from(params[i]->data);
+        }
+        ai::NoGradGuard guard;
+        return ai::test::weighted_loss(mha_eval.forward(x, mask, kOffset), w);
+    };
+    ai::test::check_finite_diff(x, dx, eval_mha, 1e-3f, 2e-3f, 4e-3f, "MHA dropout dX");
+    for (std::size_t i = 0; i < named.size(); ++i) {
+        ai::test::check_finite_diff(named[i].second->data,
+                                    param_grads[i],
+                                    eval_mha,
+                                    1e-3f,
+                                    2e-3f,
+                                    4e-3f,
+                                    named[i].first.c_str());
+    }
 }
 
 void test_mha_gqa_equivalence_rope_offset_and_cross_seeds() {
@@ -414,7 +514,7 @@ void test_mha_gqa_equivalence_rope_offset_and_cross_seeds() {
         AI_CHECK(y1.at({0, 0, d}) == y_mut.at({0, 0, d}));
     }
 
-    // Re-run clean forward before backward comparison
+    // Re-run clean forward before backward comparison and check exact causality of dX.
     static_cast<void>(mha_default.forward(x, std::nullopt, 6));
     const ai::Tensor dx1 = mha_default.backward(dy);
     const ai::Tensor dx2 = mha_explicit.backward(dy);
@@ -424,6 +524,54 @@ void test_mha_gqa_equivalence_rope_offset_and_cross_seeds() {
     AI_CHECK(p1.size() == p2.size());
     for (std::size_t i = 0; i < p1.size(); ++i) {
         AI_CHECK(ai::test::tensors_approx_equal(p1[i]->grad, p2[i]->grad, 0.0f, 0.0f));
+    }
+
+    // Strict causality of forward output and backward dX in MHA (GQA + RoPE + offset > 0).
+    ai::MultiHeadAttention mha_causal(ai::MultiHeadAttentionConfig{
+        .embed_dim = 16,
+        .n_heads = 4,
+        .n_kv_heads = 2,
+        .is_causal = true,
+        .use_bias = false,
+        .use_rope = true,
+        .rope_max_seq_len = 32,
+        .seed = 905U,
+    });
+    constexpr std::size_t kCut = 1;
+    ai::Tensor x_future = x.clone();
+    for (std::size_t b = 0; b < 2; ++b) {
+        for (std::size_t t = kCut + 1; t < 5; ++t) {
+            for (std::size_t d = 0; d < 16; ++d) {
+                x_future.at({b, t, d}) = -100.0f;
+            }
+        }
+    }
+    ai::Tensor dy_prefix_only(ai::TensorShape({2, 5, 16}), 0.0f);
+    for (std::size_t b = 0; b < 2; ++b) {
+        for (std::size_t t = 0; t <= kCut; ++t) {
+            for (std::size_t d = 0; d < 16; ++d) {
+                dy_prefix_only.at({b, t, d}) = dy.at({b, t, d});
+            }
+        }
+    }
+    mha_causal.zero_grad();
+    const ai::Tensor yc1 = mha_causal.forward(x, std::nullopt, 6);
+    const ai::Tensor dxc1 = mha_causal.backward(dy_prefix_only);
+    mha_causal.zero_grad();
+    const ai::Tensor yc2 = mha_causal.forward(x_future, std::nullopt, 6);
+    const ai::Tensor dxc2 = mha_causal.backward(dy_prefix_only);
+    for (std::size_t b = 0; b < 2; ++b) {
+        for (std::size_t t = 0; t <= kCut; ++t) {
+            for (std::size_t d = 0; d < 16; ++d) {
+                AI_CHECK(yc1.at({b, t, d}) == yc2.at({b, t, d}));
+                AI_CHECK(dxc1.at({b, t, d}) == dxc2.at({b, t, d}));
+            }
+        }
+        for (std::size_t t = kCut + 1; t < 5; ++t) {
+            for (std::size_t d = 0; d < 16; ++d) {
+                AI_CHECK(dxc2.at({b, t, d}) == 0.0f);
+            }
+        }
     }
 
     // 2. Cross-attention distinct sibling seeds (q_proj, k_proj, v_proj)
@@ -560,6 +708,221 @@ void test_mha_finite_difference() {
                                         named[i].first.c_str());
         }
     }
+
+    auto check_self_fd = [](const ai::MultiHeadAttentionConfig& cfg,
+                            const ai::TensorShape& shape,
+                            const std::optional<ai::IntTensor>& mask,
+                            std::size_t offset,
+                            std::size_t expected_params,
+                            std::uint32_t data_seed,
+                            const char* tag) {
+        ai::MultiHeadAttention mha(cfg);
+        const auto named = mha.named_parameters();
+        AI_CHECK(named.size() == expected_params);
+        ai::Tensor x = make_random_tensor(shape, data_seed);
+        const ai::Tensor w = make_random_tensor(shape, data_seed + 1U);
+
+        mha.zero_grad();
+        static_cast<void>(mha.forward(x, mask, offset));
+        const ai::Tensor dx = mha.backward(w);
+        std::vector<ai::Tensor> param_grads;
+        for (const auto& [name, p] : named) {
+            static_cast<void>(name);
+            param_grads.push_back(p->grad.clone());
+        }
+
+        auto eval_loss = [&]() {
+            ai::NoGradGuard guard;
+            return ai::test::weighted_loss(mha.forward(x, mask, offset), w);
+        };
+        ai::test::check_finite_diff(x, dx, eval_loss, 1e-3f, 2e-3f, 3e-3f, tag);
+        for (std::size_t i = 0; i < named.size(); ++i) {
+            ai::test::check_finite_diff(named[i].second->data,
+                                        param_grads[i],
+                                        eval_loss,
+                                        1e-3f,
+                                        2e-3f,
+                                        3e-3f,
+                                        named[i].first.c_str());
+        }
+    };
+
+    // Self-attention no-bias GQA + RoPE + causal + padding
+    {
+        ai::IntTensor mask(ai::TensorShape({2, 3}), 0);
+        mask.at({0, 2}) = 1;
+        check_self_fd(
+            ai::MultiHeadAttentionConfig{
+                .embed_dim = 8,
+                .n_heads = 4,
+                .n_kv_heads = 2,
+                .is_causal = true,
+                .use_bias = false,
+                .use_rope = true,
+                .rope_max_seq_len = 16,
+                .seed = 1120U,
+            },
+            {2, 3, 8},
+            mask,
+            4,
+            2,
+            1121U,
+            "MHA self no-bias GQA dX");
+    }
+
+    // MQA (n_kv_heads == 1) self-attention no-bias + RoPE + causal + offset
+    check_self_fd(
+        ai::MultiHeadAttentionConfig{
+            .embed_dim = 8,
+            .n_heads = 4,
+            .n_kv_heads = 1,
+            .is_causal = true,
+            .use_bias = false,
+            .use_rope = true,
+            .rope_max_seq_len = 16,
+            .seed = 1130U,
+        },
+        {2, 3, 8},
+        std::nullopt,
+        2,
+        2,
+        1131U,
+        "MHA self MQA dX");
+
+    // Edge cases: B=1/T=1, B=1/T=3, B=2/T=1
+    check_self_fd(
+        ai::MultiHeadAttentionConfig{
+            .embed_dim = 8,
+            .n_heads = 4,
+            .n_kv_heads = 1,
+            .is_causal = true,
+            .use_bias = false,
+            .use_rope = true,
+            .rope_max_seq_len = 16,
+            .seed = 1140U,
+        },
+        {1, 1, 8},
+        std::nullopt,
+        5,
+        2,
+        1141U,
+        "MHA self B=1 T=1 dX");
+    check_self_fd(
+        ai::MultiHeadAttentionConfig{
+            .embed_dim = 8,
+            .n_heads = 4,
+            .n_kv_heads = 2,
+            .is_causal = false,
+            .use_bias = true,
+            .seed = 1145U,
+        },
+        {1, 3, 8},
+        std::nullopt,
+        0,
+        4,
+        1146U,
+        "MHA self B=1 T=3 dX");
+    check_self_fd(
+        ai::MultiHeadAttentionConfig{
+            .embed_dim = 8,
+            .n_heads = 4,
+            .n_kv_heads = 2,
+            .is_causal = true,
+            .use_bias = true,
+            .use_rope = true,
+            .rope_max_seq_len = 16,
+            .seed = 1148U,
+        },
+        {2, 1, 8},
+        std::nullopt,
+        3,
+        4,
+        1149U,
+        "MHA self B=2 T=1 dX");
+
+    // Cross-attention MQA no-bias + padding + B=1/T=1 edge case
+    auto check_cross_fd = [](const ai::MultiHeadAttentionConfig& cfg,
+                             std::size_t B,
+                             std::size_t Tq,
+                             std::size_t Tk,
+                             const std::optional<ai::IntTensor>& mask,
+                             std::size_t expected_params,
+                             std::uint32_t data_seed,
+                             const char* tag) {
+        ai::MultiHeadAttention cross(cfg);
+        const auto named = cross.named_parameters();
+        AI_CHECK(named.size() == expected_params);
+        ai::Tensor q =
+            make_random_tensor({B, Tq, static_cast<std::size_t>(cfg.embed_dim)}, data_seed);
+        ai::Tensor k =
+            make_random_tensor({B, Tk, static_cast<std::size_t>(cfg.embed_dim)}, data_seed + 1U);
+        ai::Tensor v =
+            make_random_tensor({B, Tk, static_cast<std::size_t>(cfg.embed_dim)}, data_seed + 2U);
+        const ai::Tensor w =
+            make_random_tensor({B, Tq, static_cast<std::size_t>(cfg.embed_dim)}, data_seed + 3U);
+
+        cross.zero_grad();
+        static_cast<void>(cross.forward_cross(q, k, v, mask));
+        const auto grads = cross.backward_cross(w);
+        std::vector<ai::Tensor> param_grads;
+        for (const auto& [name, p] : named) {
+            static_cast<void>(name);
+            param_grads.push_back(p->grad.clone());
+        }
+        auto eval_loss = [&]() {
+            ai::NoGradGuard guard;
+            return ai::test::weighted_loss(cross.forward_cross(q, k, v, mask), w);
+        };
+        ai::test::check_finite_diff(q, grads.grad_query, eval_loss, 1e-3f, 2e-3f, 3e-3f, tag);
+        ai::test::check_finite_diff(k, grads.grad_key, eval_loss, 1e-3f, 2e-3f, 3e-3f, tag);
+        ai::test::check_finite_diff(v, grads.grad_value, eval_loss, 1e-3f, 2e-3f, 3e-3f, tag);
+        for (std::size_t i = 0; i < named.size(); ++i) {
+            ai::test::check_finite_diff(named[i].second->data,
+                                        param_grads[i],
+                                        eval_loss,
+                                        1e-3f,
+                                        2e-3f,
+                                        3e-3f,
+                                        named[i].first.c_str());
+        }
+    };
+
+    {
+        ai::IntTensor mask(ai::TensorShape({2, 3}), 0);
+        mask.at({1, 2}) = 1;
+        check_cross_fd(
+            ai::MultiHeadAttentionConfig{
+                .embed_dim = 8,
+                .n_heads = 4,
+                .n_kv_heads = 1,
+                .is_cross_attention = true,
+                .use_bias = false,
+                .seed = 1150U,
+            },
+            2,
+            2,
+            3,
+            mask,
+            4,
+            1151U,
+            "MHA cross MQA no-bias");
+    }
+    check_cross_fd(
+        ai::MultiHeadAttentionConfig{
+            .embed_dim = 8,
+            .n_heads = 4,
+            .n_kv_heads = 1,
+            .is_cross_attention = true,
+            .use_bias = false,
+            .seed = 1160U,
+        },
+        1,
+        1,
+        1,
+        std::nullopt,
+        4,
+        1161U,
+        "MHA cross B=1 T=1");
 }
 
 void test_sdpa_need_weights_false_and_isolation() {
@@ -750,6 +1113,62 @@ void test_sdpa_strided_kv_cache_zero_copy() {
                 ai::test::tensors_approx_equal(g_view.grad_value, g_ref.grad_value, 0.0f, 0.0f));
         }
     }
+
+    // Explicit KVCache shape (B=2, H_kv=2, max_seq_len=16, d_k=8) sliced to cur_len=5,
+    // covering non-causal, causal decode (T_q=1, offset=4), and need_weights=false in grad mode.
+    {
+        constexpr std::size_t kDk8 = 8;
+        ai::Tensor k_buf = make_random_tensor({B, H_kv, max_seq, kDk8}, 1350U);
+        ai::Tensor v_buf = make_random_tensor({B, H_kv, max_seq, kDk8}, 1351U);
+        for (std::size_t b = 0; b < B; ++b) {
+            for (std::size_t h = 0; h < H_kv; ++h) {
+                for (std::size_t t = T_k; t < max_seq; ++t) {
+                    for (std::size_t d = 0; d < kDk8; ++d) {
+                        k_buf.at({b, h, t, d}) = nan_v;
+                        v_buf.at({b, h, t, d}) = inf_v;
+                    }
+                }
+            }
+        }
+        const ai::Tensor k_sl = k_buf.slice(2, 0, T_k);
+        const ai::Tensor v_sl = v_buf.slice(2, 0, T_k);
+        AI_CHECK(!k_sl.is_contiguous());
+        AI_CHECK(!v_sl.is_contiguous());
+        const ai::Tensor k_ref = k_sl.clone();
+        const ai::Tensor v_ref = v_sl.clone();
+
+        const ai::Tensor q_dec = make_random_tensor({B, H, 1, kDk8}, 1352U);
+        const ai::Tensor dy_dec = make_random_tensor({B, H, 1, kDk8}, 1353U);
+        for (bool causal : {false, true}) {
+            const std::size_t offset = causal ? 4 : 0;
+            {
+                ai::ScaledDotProductAttention s_strided;
+                ai::ScaledDotProductAttention s_contig;
+                ai::NoGradGuard guard;
+                const auto o_s = s_strided.forward(q_dec, k_sl, v_sl, causal, mask, offset, false);
+                const auto o_c = s_contig.forward(q_dec, k_ref, v_ref, causal, mask, offset, false);
+                AI_CHECK(o_s.weights.empty());
+                AI_CHECK(all_finite(o_s.output));
+                AI_CHECK(ai::test::tensors_approx_equal(o_s.output, o_c.output, 0.0f, 0.0f));
+            }
+            {
+                ai::ScaledDotProductAttention s_strided;
+                ai::ScaledDotProductAttention s_contig;
+                const auto o_s = s_strided.forward(q_dec, k_sl, v_sl, causal, mask, offset, false);
+                const auto o_c = s_contig.forward(q_dec, k_ref, v_ref, causal, mask, offset, false);
+                AI_CHECK(o_s.weights.empty());
+                AI_CHECK(all_finite(o_s.output));
+                AI_CHECK(ai::test::tensors_approx_equal(o_s.output, o_c.output, 0.0f, 0.0f));
+                const auto g_s = s_strided.backward(dy_dec);
+                const auto g_c = s_contig.backward(dy_dec);
+                AI_CHECK(
+                    ai::test::tensors_approx_equal(g_s.grad_query, g_c.grad_query, 0.0f, 0.0f));
+                AI_CHECK(ai::test::tensors_approx_equal(g_s.grad_key, g_c.grad_key, 0.0f, 0.0f));
+                AI_CHECK(
+                    ai::test::tensors_approx_equal(g_s.grad_value, g_c.grad_value, 0.0f, 0.0f));
+            }
+        }
+    }
 }
 
 void test_sdpa_future_nan_inf_isolation_in_backward() {
@@ -801,11 +1220,13 @@ void test_sdpa_future_nan_inf_isolation_in_backward() {
     mask.at({0, 4}) = 1;  // t=3 is UNPAD future token poisoned with NaN/Inf, t=4 is padded!
     mask.at({1, 0}) = 1;
 
-    auto verify_case = [&](const std::optional<ai::IntTensor>& opt_mask, float drop_p) {
+    auto verify_case = [&](const std::optional<ai::IntTensor>& opt_mask,
+                           float drop_p,
+                           bool need_weights) {
         ai::ScaledDotProductAttention s1(drop_p, 555U);
         ai::ScaledDotProductAttention s2(drop_p, 555U);
-        const auto o1 = s1.forward(q1, k1, v1, true, opt_mask, 0, true);
-        const auto o2 = s2.forward(q2, k2, v2, true, opt_mask, 0, true);
+        const auto o1 = s1.forward(q1, k1, v1, true, opt_mask, 0, need_weights);
+        const auto o2 = s2.forward(q2, k2, v2, true, opt_mask, 0, need_weights);
         const auto g1 = s1.backward(dy);
         const auto g2 = s2.backward(dy);
 
@@ -819,8 +1240,10 @@ void test_sdpa_future_nan_inf_isolation_in_backward() {
                         AI_CHECK(o1.output.at({b, h, t, d}) == o2.output.at({b, h, t, d}));
                         AI_CHECK(g1.grad_query.at({b, h, t, d}) == g2.grad_query.at({b, h, t, d}));
                     }
-                    for (std::size_t j = 0; j < T; ++j) {
-                        AI_CHECK(o1.weights.at({b, h, t, j}) == o2.weights.at({b, h, t, j}));
+                    if (need_weights) {
+                        for (std::size_t j = 0; j < T; ++j) {
+                            AI_CHECK(o1.weights.at({b, h, t, j}) == o2.weights.at({b, h, t, j}));
+                        }
                     }
                 }
                 for (std::size_t h = 0; h < H_kv; ++h) {
@@ -846,10 +1269,12 @@ void test_sdpa_future_nan_inf_isolation_in_backward() {
         }
     };
 
-    verify_case(std::nullopt, 0.0f);
-    verify_case(mask, 0.0f);
-    verify_case(std::nullopt, 0.5f);
-    verify_case(mask, 0.5f);
+    for (bool need_weights : {true, false}) {
+        verify_case(std::nullopt, 0.0f, need_weights);
+        verify_case(mask, 0.0f, need_weights);
+        verify_case(std::nullopt, 0.5f, need_weights);
+        verify_case(mask, 0.5f, need_weights);
+    }
 
     // Non-causal padded finite-difference with partial zero dy rows and all-padded batch row.
     {
@@ -980,7 +1405,47 @@ void test_mha_pre_projection_validation_and_cache_control() {
     ai::test::expect_throws<std::logic_error>([&] { static_cast<void>(cross.backward_cross(dyc)); },
                                               "cross backward after clear_cache() must throw");
 
-    // 3. SDPA explicit clear_cache() + NoGradGuard preservation.
+    // 3. Fresh MHA under NoGradGuard and fresh MHA after RoPE out_of_range must throw logic_error.
+    {
+        ai::MultiHeadAttention fresh_self(ai::MultiHeadAttentionConfig{
+            .embed_dim = 8,
+            .n_heads = 2,
+            .is_causal = true,
+            .use_rope = true,
+            .rope_max_seq_len = 8,
+            .seed = 1560U,
+        });
+        {
+            ai::NoGradGuard guard;
+            static_cast<void>(fresh_self.forward(x1, std::nullopt, 0));
+        }
+        ai::test::expect_throws<std::logic_error>(
+            [&] { static_cast<void>(fresh_self.backward(dy)); },
+            "MHA self backward after NoGradGuard must throw");
+
+        ai::test::expect_throws<std::out_of_range>(
+            [&] { static_cast<void>(fresh_self.forward(x1, std::nullopt, 6)); },
+            "fresh MHA RoPE out_of_range must throw");
+        ai::test::expect_throws<std::logic_error>(
+            [&] { static_cast<void>(fresh_self.backward(dy)); },
+            "MHA self backward after failed RoPE forward must throw");
+
+        ai::MultiHeadAttention fresh_cross(ai::MultiHeadAttentionConfig{
+            .embed_dim = 8,
+            .n_heads = 2,
+            .is_cross_attention = true,
+            .seed = 1561U,
+        });
+        {
+            ai::NoGradGuard guard;
+            static_cast<void>(fresh_cross.forward_cross(qc, kc, vc, valid_mask));
+        }
+        ai::test::expect_throws<std::logic_error>(
+            [&] { static_cast<void>(fresh_cross.backward_cross(dyc)); },
+            "MHA cross backward after NoGradGuard must throw");
+    }
+
+    // 4. SDPA explicit clear_cache() + NoGradGuard preservation.
     ai::ScaledDotProductAttention sdpa;
     const ai::Tensor qs = make_random_tensor({2, 2, 4, 4}, 1600U);
     const ai::Tensor ks = make_random_tensor({2, 2, 4, 4}, 1601U);
@@ -1047,6 +1512,7 @@ int main() {
     test_sdpa_strict_causality_and_padding_isolation();
     test_sdpa_dropout_determinism_and_eval();
     test_sdpa_finite_difference();
+    test_sdpa_and_mha_dropout_finite_difference();
     test_sdpa_need_weights_false_and_isolation();
     test_sdpa_strided_kv_cache_zero_copy();
     test_sdpa_future_nan_inf_isolation_in_backward();

@@ -133,6 +133,52 @@ void test_shapes_and_d_equals_1() {
     AI_CHECK(ai::test::approx_equal(dx1.at({1, 0}), 0.0f, 1e-6f));
     AI_CHECK(ai::test::approx_equal(ln1.gamma().grad.at({0}), 0.0f, 1e-6f));
     AI_CHECK(ai::test::approx_equal(ln1.beta().grad.at({0}), 4.0f, 1e-6f));
+
+    // RMSNorm D == 1 edge case (analytical double reference including zero row + FD check)
+    constexpr float kRmsEps = 1e-5f;
+    ai::RMSNorm rms1(1, kRmsEps, true);
+    const_cast<ai::Tensor&>(rms1.gamma().data).at({0}) = 3.0f;
+    const ai::Tensor xr1(ai::TensorShape({3, 1}), std::vector<float>{5.0f, -7.0f, 0.0f});
+    const ai::Tensor dyr1(ai::TensorShape({3, 1}), std::vector<float>{1.5f, 2.5f, -0.5f});
+    rms1.zero_grad();
+    const ai::Tensor yr1 = rms1.forward(xr1);
+    const ai::Tensor dxr1 = rms1.backward(dyr1);
+    double ref_dgamma = 0.0;
+    for (std::size_t r = 0; r < 3; ++r) {
+        const double x_d = static_cast<double>(xr1.at({r, 0}));
+        const double dy_d = static_cast<double>(dyr1.at({r, 0}));
+        const double inv_rms = 1.0 / std::sqrt(x_d * x_d + static_cast<double>(kRmsEps));
+        const double x_hat = x_d * inv_rms;
+        const double y_ref = 3.0 * x_hat;
+        const double c = (dy_d * 3.0) * x_hat;
+        const double dx_ref = inv_rms * (dy_d * 3.0 - x_hat * c);
+        ref_dgamma += dy_d * x_hat;
+        AI_CHECK(ai::test::approx_equal(yr1.at({r, 0}), static_cast<float>(y_ref), 1e-5f));
+        AI_CHECK(ai::test::approx_equal(dxr1.at({r, 0}), static_cast<float>(dx_ref), 1e-4f, 1e-4f));
+    }
+    AI_CHECK(
+        ai::test::approx_equal(rms1.gamma().grad.at({0}), static_cast<float>(ref_dgamma), 1e-5f));
+
+    ai::RMSNorm rms1_fd(1, 1e-3f, true);
+    const_cast<ai::Tensor&>(rms1_fd.gamma().data).at({0}) = 2.0f;
+    ai::Tensor xr_fd(ai::TensorShape({3, 1}), std::vector<float>{1.2f, -0.8f, 0.0f});
+    const ai::Tensor wr_fd(ai::TensorShape({3, 1}), std::vector<float>{0.7f, -1.1f, 0.9f});
+    rms1_fd.zero_grad();
+    static_cast<void>(rms1_fd.forward(xr_fd));
+    const ai::Tensor dx_fd = rms1_fd.backward(wr_fd);
+    const ai::Tensor dg_fd = rms1_fd.gamma().grad.clone();
+    auto eval_rms1 = [&]() {
+        ai::NoGradGuard guard;
+        return ai::test::weighted_loss(rms1_fd.forward(xr_fd), wr_fd);
+    };
+    ai::test::check_finite_diff(xr_fd, dx_fd, eval_rms1, 1e-3f, 1e-3f, 2e-3f, "RMSNorm D=1 dX");
+    ai::test::check_finite_diff(const_cast<ai::Tensor&>(rms1_fd.gamma().data),
+                                dg_fd,
+                                eval_rms1,
+                                1e-3f,
+                                1e-3f,
+                                2e-3f,
+                                "RMSNorm D=1 dgamma");
 }
 
 void test_numerical_stability() {
@@ -193,23 +239,57 @@ void test_non_contiguous_no_grad_and_accumulation() {
             "RMSNorm backward after NoGradGuard must throw");
     }
 
-    // Additive gradient accumulation & zero_grad
+    // Exact additive gradient accumulation (dg1 + dg2) & zero_grad for LayerNorm and RMSNorm
     const ai::Tensor dy1 = make_random_tensor(view.shape(), 403U);
     const ai::Tensor dy2 = make_random_tensor(view.shape(), 404U);
+
     ln.zero_grad();
     static_cast<void>(ln.forward(view));
     static_cast<void>(ln.backward(dy1));
-    const ai::Tensor dg1 = ln.gamma().grad.clone();
-    const ai::Tensor db1 = ln.beta().grad.clone();
+    const ai::Tensor ln_dg1 = ln.gamma().grad.clone();
+    const ai::Tensor ln_db1 = ln.beta().grad.clone();
+    ln.zero_grad();
+    static_cast<void>(ln.forward(view));
+    static_cast<void>(ln.backward(dy2));
+    const ai::Tensor ln_dg2 = ln.gamma().grad.clone();
+    const ai::Tensor ln_db2 = ln.beta().grad.clone();
+
+    ln.zero_grad();
+    static_cast<void>(ln.forward(view));
+    static_cast<void>(ln.backward(dy1));
     static_cast<void>(ln.backward(dy2));
     for (std::size_t i = 0; i < 5; ++i) {
-        AI_CHECK(ln.gamma().grad.at({i}) != dg1.at({i}));
-        AI_CHECK(ln.beta().grad.at({i}) != db1.at({i}));
+        AI_CHECK(ai::test::approx_equal(
+            ln.gamma().grad.at({i}), ln_dg1.at({i}) + ln_dg2.at({i}), 1e-5f));
+        AI_CHECK(
+            ai::test::approx_equal(ln.beta().grad.at({i}), ln_db1.at({i}) + ln_db2.at({i}), 1e-5f));
     }
     ln.zero_grad();
     for (std::size_t i = 0; i < 5; ++i) {
         AI_CHECK(ln.gamma().grad.at({i}) == 0.0f);
         AI_CHECK(ln.beta().grad.at({i}) == 0.0f);
+    }
+
+    rms.zero_grad();
+    static_cast<void>(rms.forward(view));
+    static_cast<void>(rms.backward(dy1));
+    const ai::Tensor rms_dg1 = rms.gamma().grad.clone();
+    rms.zero_grad();
+    static_cast<void>(rms.forward(view));
+    static_cast<void>(rms.backward(dy2));
+    const ai::Tensor rms_dg2 = rms.gamma().grad.clone();
+
+    rms.zero_grad();
+    static_cast<void>(rms.forward(view));
+    static_cast<void>(rms.backward(dy1));
+    static_cast<void>(rms.backward(dy2));
+    for (std::size_t i = 0; i < 5; ++i) {
+        AI_CHECK(ai::test::approx_equal(
+            rms.gamma().grad.at({i}), rms_dg1.at({i}) + rms_dg2.at({i}), 1e-5f));
+    }
+    rms.zero_grad();
+    for (std::size_t i = 0; i < 5; ++i) {
+        AI_CHECK(rms.gamma().grad.at({i}) == 0.0f);
     }
 }
 
@@ -228,10 +308,16 @@ void test_error_paths() {
 
     ai::test::expect_throws<std::invalid_argument>([] { ai::RMSNorm rms(0); },
                                                    "RMSNorm dim <= 0 must throw");
+    ai::test::expect_throws<std::invalid_argument>([] { ai::RMSNorm rms(4, 0.0f); },
+                                                   "RMSNorm eps == 0 must throw");
     ai::test::expect_throws<std::invalid_argument>([] { ai::RMSNorm rms(4, -1e-6f); },
                                                    "RMSNorm negative eps must throw");
     ai::test::expect_throws<std::invalid_argument>([&] { ai::RMSNorm rms(4, nan_v); },
                                                    "RMSNorm NaN eps must throw");
+    ai::test::expect_throws<std::invalid_argument>([&] { ai::RMSNorm rms(4, inf_v); },
+                                                   "RMSNorm +Inf eps must throw");
+    ai::test::expect_throws<std::invalid_argument>([&] { ai::RMSNorm rms(4, -inf_v); },
+                                                   "RMSNorm -Inf eps must throw");
 
     ai::LayerNorm ln(4);
     ai::RMSNorm rms(4);
@@ -261,6 +347,22 @@ void test_error_paths() {
     ai::test::expect_throws<std::invalid_argument>(
         [&] { static_cast<void>(rms.backward(ai::Tensor(ai::TensorShape({2, 5})))); },
         "RMSNorm backward shape mismatch must throw");
+    ai::test::expect_throws<std::invalid_argument>(
+        [&] { static_cast<void>(rms.backward(ai::Tensor())); },
+        "RMSNorm empty grad_output must throw");
+
+    // Corrupted gamma.data invariant must throw std::logic_error in RMSNorm forward & backward.
+    ai::RMSNorm rms_bad_data(4);
+    const_cast<ai::Tensor&>(rms_bad_data.gamma().data) = ai::Tensor(ai::TensorShape({2}), 1.0f);
+    ai::test::expect_throws<std::logic_error>(
+        [&] { static_cast<void>(rms_bad_data.forward(x)); },
+        "RMSNorm forward with corrupted gamma.data must throw");
+    ai::RMSNorm rms_bad_bwd(4);
+    static_cast<void>(rms_bad_bwd.forward(x));
+    const_cast<ai::Tensor&>(rms_bad_bwd.gamma().data) = ai::Tensor(ai::TensorShape({2}), 1.0f);
+    ai::test::expect_throws<std::logic_error>(
+        [&] { static_cast<void>(rms_bad_bwd.backward(x)); },
+        "RMSNorm backward with corrupted gamma.data must throw");
 }
 
 void test_atomic_parameter_validation() {
