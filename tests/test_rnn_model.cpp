@@ -869,6 +869,109 @@ void test_seq2seq_convergence_and_checkpoint() {
         cls_model, cls_opt, cls_splits.train, cls_opts, &cls_splits.val, &cls_splits.test);
     AI_CHECK(cls_res.history.back().val_metric.has_value());
     AI_CHECK(*cls_res.history.back().val_metric > 0.75f);
+    AI_CHECK(cls_res.history.back().tokens_per_sec > 0.0);
+    AI_CHECK(result.history.back().tokens_per_sec > 0.0);
+}
+
+void test_rnn_trainer_hardening() {
+    auto snapshot_params = [](ai::Module& model) {
+        std::vector<std::vector<float>> snap;
+        for (const ai::Parameter* p : model.parameters()) {
+            snap.emplace_back(p->data.data(), p->data.data() + p->data.numel());
+        }
+        return snap;
+    };
+
+    auto params_equal = [](ai::Module& model, const std::vector<std::vector<float>>& snap) {
+        const auto params = model.parameters();
+        if (params.size() != snap.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < params.size(); ++i) {
+            const float* ptr = params[i]->data.data();
+            if (!std::equal(ptr, ptr + params[i]->data.numel(), snap[i].begin())) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Seq2Seq non-finite gradient skips optimizer.step()
+    {
+        const auto splits = ai::rnn::generate_task_data(
+            ai::rnn::TaskType::Reverse, ai::rnn::ModelMode::Seq2Seq, 32, 8, 8, 42U, 2, 4);
+        const auto vocab = static_cast<Eigen::Index>(splits.tokenizer.vocab_size());
+        ai::rnn::Seq2SeqConfig cfg;
+        cfg.src_vocab_size = vocab;
+        cfg.tgt_vocab_size = vocab;
+        cfg.embed_dim = 8;
+        cfg.hidden_size = 8;
+        cfg.seed = 42U;
+        ai::rnn::Seq2Seq model(cfg);
+        for (const auto& [name, ptr] : model.named_parameters()) {
+            if (name == "output_proj.weight") {
+                std::fill_n(
+                    ptr->data.data(), ptr->data.numel(), std::numeric_limits<float>::infinity());
+            }
+        }
+        const auto before = snapshot_params(model);
+        ai::AdamW opt(model.parameters(), 1e-3f);
+        ai::rnn::RNNTrainOptions opts;
+        opts.epochs = 1;
+        opts.batch_size = 16;
+        opts.clip_norm = 5.0;
+        const auto res = ai::rnn::train_seq2seq(model, opt, splits.train, opts, &splits.val);
+        AI_CHECK(res.history[0].skipped_steps == 2U);
+        AI_CHECK(opt.step_count() == 0U);
+        AI_CHECK(!res.saved_checkpoint);
+        AI_CHECK(params_equal(model, before));
+        for (const auto& [name, ptr] : model.named_parameters()) {
+            if (name != "output_proj.weight") {
+                const float* p = ptr->data.data();
+                for (std::size_t i = 0; i < ptr->data.numel(); ++i) {
+                    AI_CHECK(std::isfinite(p[i]));
+                }
+            }
+        }
+    }
+
+    // SequenceClassifier non-finite gradient skips optimizer.step()
+    {
+        const auto splits = ai::rnn::generate_task_data(
+            ai::rnn::TaskType::Sort, ai::rnn::ModelMode::Classify, 32, 8, 8, 17U, 2, 4);
+        ai::rnn::ClassifierConfig cfg;
+        cfg.vocab_size = static_cast<Eigen::Index>(splits.tokenizer.vocab_size());
+        cfg.embed_dim = 8;
+        cfg.hidden_size = 8;
+        cfg.num_classes = splits.num_classes;
+        cfg.seed = 17U;
+        ai::rnn::SequenceClassifier model(cfg);
+        for (const auto& [name, ptr] : model.named_parameters()) {
+            if (name == "head.weight") {
+                std::fill_n(
+                    ptr->data.data(), ptr->data.numel(), std::numeric_limits<float>::infinity());
+            }
+        }
+        const auto before = snapshot_params(model);
+        ai::AdamW opt(model.parameters(), 1e-3f);
+        ai::rnn::RNNTrainOptions opts;
+        opts.epochs = 1;
+        opts.batch_size = 16;
+        opts.clip_norm = 5.0;
+        const auto res = ai::rnn::train_classifier(model, opt, splits.train, opts, nullptr);
+        AI_CHECK(res.history[0].skipped_steps == 2U);
+        AI_CHECK(opt.step_count() == 0U);
+        AI_CHECK(!res.saved_checkpoint);
+        AI_CHECK(params_equal(model, before));
+        for (const auto& [name, ptr] : model.named_parameters()) {
+            if (name != "head.weight") {
+                const float* p = ptr->data.data();
+                for (std::size_t i = 0; i < ptr->data.numel(); ++i) {
+                    AI_CHECK(std::isfinite(p[i]));
+                }
+            }
+        }
+    }
 }
 
 }  // namespace
@@ -880,6 +983,7 @@ int main() {
     test_seq2seq_shapes_and_grad_flow();
     test_seq2seq_grad_check();
     test_seq2seq_convergence_and_checkpoint();
+    test_rnn_trainer_hardening();
     std::cout << "test_rnn_model: PASS\n";
     return 0;
 }

@@ -10,7 +10,7 @@ option(AI_BUILD_TESTS "Build unit and gradient-checking tests" ON)
 option(AI_BUILD_MODELS "Build model executables" ON)
 option(AI_BUILD_BENCHMARKS "Build optional performance benchmarks (ai_bench)" OFF)
 option(AI_ENABLE_NATIVE_ARCH "Enable native CPU ISA optimizations (-march=native or /arch:AVX2) in non-Debug builds" OFF)
-option(AI_ENABLE_OPENMP "Enable OpenMP parallelization for Eigen via OpenMP::OpenMP_CXX" OFF)
+option(AI_ENABLE_OPENMP "Enable OpenMP parallelization (Eigen GEMMs, batched_matmul, Conv2D, Pooling, BatchNorm2D, LayerNorm/RMSNorm, RoPE, and SDPA/MHA)" OFF)
 
 if(AI_ENABLE_OPENMP)
     find_package(OpenMP REQUIRED)

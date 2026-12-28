@@ -461,8 +461,6 @@ void test_finite_differences_standalone_and_sequential() {
         constexpr Eigen::Index kIn = 3;
         constexpr Eigen::Index kHidden = 4;
         constexpr Eigen::Index kOut = 3;
-        constexpr float kDropP = 0.3f;
-        constexpr std::uint32_t kDropSeed = 555U;
         constexpr float kEps = 1e-3f;
         constexpr float kAbsTol = 5e-4f;
         constexpr float kRelTol = 5e-3f;
@@ -490,6 +488,8 @@ void test_finite_differences_standalone_and_sequential() {
             auto net = std::make_unique<ai::Sequential>();
             fc1_out = &net->add<ai::Linear>(kIn, kHidden, ai::InitStrategy::He, 101U, true);
             net->add<ai::ReLU>();
+            constexpr float kDropP = 0.3f;
+            constexpr std::uint32_t kDropSeed = 555U;
             drop_out = &net->add<ai::Dropout>(kDropP, kDropSeed);
             net->add<ai::Linear>(kHidden, kOut, ai::InitStrategy::Xavier, 202U, true);
 

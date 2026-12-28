@@ -1,6 +1,7 @@
 #include "test_io_helpers.hpp"
 #include "test_utils.hpp"
 
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -153,189 +154,324 @@ ProcessResult run_process(const std::filesystem::path& exe_path,
 #endif
 }
 
+std::string extract_epoch_metrics(const std::string& stdout_text, int epoch) {
+    const std::string prefix = "Epoch " + std::to_string(epoch) + " |";
+    const std::size_t start = stdout_text.find(prefix);
+    AI_CHECK_MSG(start != std::string::npos, prefix.c_str());
+    const std::size_t end = stdout_text.find('\n', start);
+    const std::string line = (end == std::string::npos) ? stdout_text.substr(start)
+                                                        : stdout_text.substr(start, end - start);
+    const std::size_t lr_pos = line.find(" | lr=");
+    AI_CHECK_MSG(lr_pos != std::string::npos, line.c_str());
+    const std::size_t tok_pos = line.find(" | ", lr_pos + 6U);
+    return (tok_pos == std::string::npos) ? line : line.substr(0U, tok_pos);
+}
+
+void write_text_file(const std::filesystem::path& path, const std::string& content) {
+    std::ofstream out(path, std::ios::binary);
+    AI_CHECK_MSG(out.is_open(), "Failed to write temporary TSV file");
+    out << content;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
-    AI_CHECK_MSG(argc >= 2 && argv[1] != nullptr,
-                 "test_transformer_e2e expects path to ai_transformer");
-    const std::filesystem::path exe_path(argv[1]);
-    ai::test::TempDirGuard tmp("transformer_e2e");
+    try {
+        AI_CHECK_MSG(argc >= 2 && argv[1] != nullptr,
+                     "test_transformer_e2e expects path to ai_transformer");
+        const std::filesystem::path exe_path(argv[1]);
+        ai::test::TempDirGuard tmp("transformer_e2e");
 
-    // 1. --help
-    {
-        const auto res = run_process(exe_path, {"--help"}, tmp.path());
-        AI_CHECK_MSG(res.exit_code == 0, res.stderr_text.c_str());
-        for (const char* flag : {"--task",
-                                 "--data-file",
-                                 "--arch",
-                                 "--norm",
-                                 "--pos",
-                                 "--ffn",
-                                 "--layers",
-                                 "--heads",
-                                 "--kv-heads",
-                                 "--d-model",
-                                 "--d-ff",
-                                 "--dropout",
-                                 "--epochs",
-                                 "--batch-size",
-                                 "--lr",
-                                 "--weight-decay",
-                                 "--warmup-steps",
-                                 "--clip-norm",
-                                 "--save-checkpoint",
-                                 "--resume",
-                                 "--seed",
-                                 "--help"}) {
-            AI_CHECK_MSG(res.stdout_text.find(flag) != std::string::npos, flag);
+        // 1. --help
+        {
+            const auto res = run_process(exe_path, {"--help"}, tmp.path());
+            AI_CHECK_MSG(res.exit_code == 0, res.stderr_text.c_str());
+            for (const char* flag : {"--task",
+                                     "--data-file",
+                                     "--arch",
+                                     "--norm",
+                                     "--pos",
+                                     "--ffn",
+                                     "--layers",
+                                     "--heads",
+                                     "--kv-heads",
+                                     "--d-model",
+                                     "--d-ff",
+                                     "--dropout",
+                                     "--epochs",
+                                     "--batch-size",
+                                     "--lr",
+                                     "--weight-decay",
+                                     "--warmup-steps",
+                                     "--clip-norm",
+                                     "--save-checkpoint",
+                                     "--resume",
+                                     "--seed",
+                                     "--help"}) {
+                AI_CHECK_MSG(res.stdout_text.find(flag) != std::string::npos, flag);
+            }
         }
-    }
 
-    // 2. encoder_decoder reverse save-checkpoint -> resume
-    const auto ckpt = tmp.file("transformer_ed.aicp");
-    {
-        const auto res = run_process(exe_path,
-                                     {"--task",
-                                      "reverse",
-                                      "--arch",
-                                      "encoder_decoder",
-                                      "--norm",
-                                      "rmsnorm",
-                                      "--pos",
-                                      "rope",
-                                      "--ffn",
-                                      "swiglu",
-                                      "--layers",
-                                      "1",
-                                      "--heads",
-                                      "2",
-                                      "--kv-heads",
-                                      "1",
-                                      "--d-model",
-                                      "16",
-                                      "--d-ff",
-                                      "32",
-                                      "--epochs",
-                                      "2",
-                                      "--batch-size",
-                                      "32",
-                                      "--save-checkpoint",
-                                      ckpt.string(),
-                                      "--seed",
-                                      "42"},
-                                     tmp.path());
-        AI_CHECK_MSG(res.exit_code == 0, res.stderr_text.c_str());
-        AI_CHECK(std::filesystem::exists(ckpt));
-        AI_CHECK(res.stdout_text.find("->") != std::string::npos);
-        AI_CHECK(res.stdout_text.find("tok/s") != std::string::npos);
-        AI_CHECK(res.stderr_text.find("--lr") == std::string::npos);
-    }
-    {
-        const auto res = run_process(exe_path,
-                                     {"--task",    "reverse",     "--arch",       "encoder_decoder",
-                                      "--norm",    "rmsnorm",     "--pos",        "rope",
-                                      "--ffn",     "swiglu",      "--layers",     "1",
-                                      "--heads",   "2",           "--kv-heads",   "1",
-                                      "--d-model", "16",          "--d-ff",       "32",
-                                      "--epochs",  "1",           "--batch-size", "32",
-                                      "--resume",  ckpt.string(), "--seed",       "42"},
-                                     tmp.path());
-        AI_CHECK_MSG(res.exit_code == 0, res.stderr_text.c_str());
-        AI_CHECK(res.stdout_text.find("Epoch 3") != std::string::npos);
-        AI_CHECK(res.stderr_text.find("--lr") == std::string::npos);
-    }
-    // Resume with explicit --lr warns on stderr; mismatched --norm fails before Epoch 1
-    {
-        const auto res = run_process(exe_path,
-                                     {"--task",    "reverse", "--arch",       "encoder_decoder",
-                                      "--norm",    "rmsnorm", "--pos",        "rope",
-                                      "--ffn",     "swiglu",  "--layers",     "1",
-                                      "--heads",   "2",       "--kv-heads",   "1",
-                                      "--d-model", "16",      "--d-ff",       "32",
-                                      "--epochs",  "1",       "--batch-size", "32",
-                                      "--lr",      "0.001",   "--resume",     ckpt.string(),
-                                      "--seed",    "42"},
-                                     tmp.path());
-        AI_CHECK_MSG(res.exit_code == 0, res.stderr_text.c_str());
-        AI_CHECK(res.stderr_text.find("--lr") != std::string::npos);
-    }
-    {
-        const auto res = run_process(exe_path,
-                                     {"--task",    "reverse",   "--arch",     "encoder_decoder",
-                                      "--norm",    "layernorm", "--pos",      "rope",
-                                      "--ffn",     "swiglu",    "--layers",   "1",
-                                      "--heads",   "2",         "--kv-heads", "1",
-                                      "--d-model", "16",        "--d-ff",     "32",
-                                      "--epochs",  "1",         "--resume",   ckpt.string()},
-                                     tmp.path());
-        AI_CHECK(res.exit_code == 1);
-    }
+        // 2. encoder_decoder reverse save-checkpoint -> resume
+        const auto ckpt = tmp.file("transformer_ed.aicp");
+        {
+            const auto res = run_process(exe_path,
+                                         {"--task",
+                                          "reverse",
+                                          "--arch",
+                                          "encoder_decoder",
+                                          "--norm",
+                                          "rmsnorm",
+                                          "--pos",
+                                          "rope",
+                                          "--ffn",
+                                          "swiglu",
+                                          "--layers",
+                                          "1",
+                                          "--heads",
+                                          "2",
+                                          "--kv-heads",
+                                          "1",
+                                          "--d-model",
+                                          "16",
+                                          "--d-ff",
+                                          "32",
+                                          "--epochs",
+                                          "2",
+                                          "--batch-size",
+                                          "32",
+                                          "--save-checkpoint",
+                                          ckpt.string(),
+                                          "--seed",
+                                          "42"},
+                                         tmp.path());
+            AI_CHECK_MSG(res.exit_code == 0, res.stderr_text.c_str());
+            AI_CHECK(std::filesystem::exists(ckpt));
+            AI_CHECK(res.stdout_text.find("->") != std::string::npos);
+            AI_CHECK(res.stdout_text.find("params=") != std::string::npos);
+            AI_CHECK(res.stdout_text.find("tok/s") != std::string::npos);
+            AI_CHECK(res.stdout_text.find("lr=0.00e+00") == std::string::npos);
+            AI_CHECK(res.stderr_text.find("--lr") == std::string::npos);
+            AI_CHECK(res.stderr_text.find("--weight-decay") == std::string::npos);
+            AI_CHECK(res.stderr_text.find("--warmup-steps") == std::string::npos);
+        }
+        std::string resume_epoch3_metrics;
+        {
+            const auto res =
+                run_process(exe_path,
+                            {"--task",    "reverse",     "--arch",       "encoder_decoder",
+                             "--norm",    "rmsnorm",     "--pos",        "rope",
+                             "--ffn",     "swiglu",      "--layers",     "1",
+                             "--heads",   "2",           "--kv-heads",   "1",
+                             "--d-model", "16",          "--d-ff",       "32",
+                             "--epochs",  "1",           "--batch-size", "32",
+                             "--resume",  ckpt.string(), "--seed",       "42"},
+                            tmp.path());
+            AI_CHECK_MSG(res.exit_code == 0, res.stderr_text.c_str());
+            AI_CHECK(res.stdout_text.find("Epoch 3") != std::string::npos);
+            AI_CHECK(res.stderr_text.find("--lr") == std::string::npos);
+            AI_CHECK(res.stderr_text.find("--weight-decay") == std::string::npos);
+            AI_CHECK(res.stderr_text.find("--warmup-steps") == std::string::npos);
+            AI_CHECK(res.stderr_text.find("total_steps") != std::string::npos);
+            resume_epoch3_metrics = extract_epoch_metrics(res.stdout_text, 3);
+        }
+        // Repeating the same --resume invocation produces deterministic Epoch 3 metrics.
+        {
+            const auto res =
+                run_process(exe_path,
+                            {"--task",    "reverse",     "--arch",       "encoder_decoder",
+                             "--norm",    "rmsnorm",     "--pos",        "rope",
+                             "--ffn",     "swiglu",      "--layers",     "1",
+                             "--heads",   "2",           "--kv-heads",   "1",
+                             "--d-model", "16",          "--d-ff",       "32",
+                             "--epochs",  "1",           "--batch-size", "32",
+                             "--resume",  ckpt.string(), "--seed",       "42"},
+                            tmp.path());
+            AI_CHECK_MSG(res.exit_code == 0, res.stderr_text.c_str());
+            AI_CHECK(extract_epoch_metrics(res.stdout_text, 3) == resume_epoch3_metrics);
+        }
+        // Resume with explicit --lr, --weight-decay, and --warmup-steps warns on stderr;
+        // mismatched checkpoint metadata fails pre-Epoch-1.
+        {
+            const auto res =
+                run_process(exe_path,
+                            {"--task",         "reverse", "--arch",         "encoder_decoder",
+                             "--norm",         "rmsnorm", "--pos",          "rope",
+                             "--ffn",          "swiglu",  "--layers",       "1",
+                             "--heads",        "2",       "--kv-heads",     "1",
+                             "--d-model",      "16",      "--d-ff",         "32",
+                             "--epochs",       "1",       "--batch-size",   "32",
+                             "--lr",           "0.001",   "--weight-decay", "0.02",
+                             "--warmup-steps", "5",       "--resume",       ckpt.string(),
+                             "--seed",         "42"},
+                            tmp.path());
+            AI_CHECK_MSG(res.exit_code == 0, res.stderr_text.c_str());
+            AI_CHECK(res.stderr_text.find("--lr") != std::string::npos);
+            AI_CHECK(res.stderr_text.find("--weight-decay") != std::string::npos);
+            AI_CHECK(res.stderr_text.find("--warmup-steps") != std::string::npos);
+        }
+        {
+            struct MismatchCase {
+                const char* flag;
+                const char* value;
+                const char* expected_stderr;
+            };
+            const std::vector<MismatchCase> cases = {
+                {"--norm", "layernorm", "parameter count"},
+                {"--pos", "sinusoidal", "pos"},
+                {"--ffn", "gelu", "parameter count"},
+                {"--kv-heads", "2", "Shape mismatch"},
+                {"--task", "sort", "task"},
+            };
+            for (const auto& mc : cases) {
+                std::vector<std::string> args = {
+                    "--task",    "reverse", "--arch",     "encoder_decoder",
+                    "--norm",    "rmsnorm", "--pos",      "rope",
+                    "--ffn",     "swiglu",  "--layers",   "1",
+                    "--heads",   "2",       "--kv-heads", "1",
+                    "--d-model", "16",      "--d-ff",     "32",
+                    "--epochs",  "1",       "--resume",   ckpt.string(),
+                };
+                for (std::size_t i = 0; i + 1U < args.size(); i += 2U) {
+                    if (args[i] == mc.flag) {
+                        args[i + 1U] = mc.value;
+                        break;
+                    }
+                }
+                const auto res = run_process(exe_path, args, tmp.path());
+                AI_CHECK_MSG(res.exit_code == 1, mc.flag);
+                AI_CHECK_MSG(res.stderr_text.find(mc.expected_stderr) != std::string::npos,
+                             res.stderr_text.c_str());
+                AI_CHECK_MSG(res.stdout_text.find("Epoch ") == std::string::npos,
+                             "Mismatch must fail before Epoch 1");
+            }
+        }
+        // Same vocab_size (8) with different byte contents fails pre-Epoch-1 on vocab_bytes_hex.
+        {
+            const auto tsv_a = tmp.file("vocab_a.tsv");
+            const auto tsv_b = tmp.file("vocab_b.tsv");
+            const auto ckpt_a = tmp.file("vocab_a.aicp");
+            write_text_file(tsv_a,
+                            "abcd\tdcba\nbcda\tadcb\ncdab\tbadc\ndabc\tcbad\nacbd\tdbca\n"
+                            "bdac\tcadb\ncadb\tbdac\ndbca\tacbd\nabdc\tcdba\ndcab\tbacd\n");
+            write_text_file(tsv_b,
+                            "wxyz\tzyxw\nxyzw\twzyx\nyzwx\txwzy\nzwxy\tyxwz\nwyxz\tzxwy\n"
+                            "xzyw\twyxz\nywzx\txzyw\nzxwy\twyzx\nwxzy\tyzwx\nzywx\txwyz\n");
+            const auto save_res = run_process(exe_path,
+                                              {"--task",
+                                               "file",
+                                               "--data-file",
+                                               tsv_a.string(),
+                                               "--layers",
+                                               "1",
+                                               "--heads",
+                                               "2",
+                                               "--d-model",
+                                               "16",
+                                               "--d-ff",
+                                               "32",
+                                               "--epochs",
+                                               "1",
+                                               "--batch-size",
+                                               "4",
+                                               "--save-checkpoint",
+                                               ckpt_a.string(),
+                                               "--seed",
+                                               "42"},
+                                              tmp.path());
+            AI_CHECK_MSG(save_res.exit_code == 0, save_res.stderr_text.c_str());
+            const auto bad_vocab_res = run_process(exe_path,
+                                                   {"--task",       "file",
+                                                    "--data-file",  tsv_b.string(),
+                                                    "--layers",     "1",
+                                                    "--heads",      "2",
+                                                    "--d-model",    "16",
+                                                    "--d-ff",       "32",
+                                                    "--epochs",     "1",
+                                                    "--batch-size", "4",
+                                                    "--resume",     ckpt_a.string(),
+                                                    "--seed",       "42"},
+                                                   tmp.path());
+            AI_CHECK(bad_vocab_res.exit_code == 1);
+            AI_CHECK_MSG(bad_vocab_res.stderr_text.find("vocab_bytes_hex") != std::string::npos,
+                         bad_vocab_res.stderr_text.c_str());
+            AI_CHECK_MSG(bad_vocab_res.stdout_text.find("Epoch ") == std::string::npos,
+                         "vocab_bytes_hex mismatch must fail before Epoch 1");
+        }
 
-    // 3. decoder_only run
-    {
-        const auto res = run_process(exe_path,
-                                     {"--task",
-                                      "reverse",
-                                      "--arch",
-                                      "decoder_only",
-                                      "--layers",
-                                      "1",
-                                      "--heads",
-                                      "2",
-                                      "--d-model",
-                                      "16",
-                                      "--d-ff",
-                                      "32",
-                                      "--epochs",
-                                      "1",
-                                      "--batch-size",
-                                      "32",
-                                      "--seed",
-                                      "7"},
-                                     tmp.path());
-        AI_CHECK_MSG(res.exit_code == 0, res.stderr_text.c_str());
-        AI_CHECK(res.stdout_text.find("exact=") != std::string::npos);
-    }
+        // 3. decoder_only run
+        {
+            const auto res = run_process(exe_path,
+                                         {"--task",
+                                          "reverse",
+                                          "--arch",
+                                          "decoder_only",
+                                          "--layers",
+                                          "1",
+                                          "--heads",
+                                          "2",
+                                          "--d-model",
+                                          "16",
+                                          "--d-ff",
+                                          "32",
+                                          "--epochs",
+                                          "1",
+                                          "--batch-size",
+                                          "32",
+                                          "--seed",
+                                          "7"},
+                                         tmp.path());
+            AI_CHECK_MSG(res.exit_code == 0, res.stderr_text.c_str());
+            AI_CHECK(res.stdout_text.find("exact=") != std::string::npos);
+        }
 
-    // 4. --task file with synthetic TSV
-    {
-        const auto tsv = tmp.file("pairs.tsv");
-        std::ofstream out(tsv);
-        out << "abc\tcba\nbcd\tdcb\ncde\tedc\ndef\tfed\nefg\tgfe\nfgh\thgf\nghi\tihg\nhij\tjih\n";
-        out.close();
-        const auto res = run_process(exe_path,
-                                     {"--task",
-                                      "file",
-                                      "--data-file",
-                                      tsv.string(),
-                                      "--layers",
-                                      "1",
-                                      "--heads",
-                                      "2",
-                                      "--d-model",
-                                      "16",
-                                      "--d-ff",
-                                      "32",
-                                      "--epochs",
-                                      "1",
-                                      "--batch-size",
-                                      "4",
-                                      "--seed",
-                                      "42"},
-                                     tmp.path());
-        AI_CHECK_MSG(res.exit_code == 0, res.stderr_text.c_str());
-    }
+        // 4. --task file with synthetic TSV
+        {
+            const auto tsv = tmp.file("pairs.tsv");
+            std::ofstream out(tsv);
+            out << "abc\tcba\nbcd\tdcb\ncde\tedc\ndef\tfed\nefg\tgfe\nfgh\thgf\nghi\tihg\nhij\tjih"
+                   "\n";
+            out.close();
+            const auto res = run_process(exe_path,
+                                         {"--task",
+                                          "file",
+                                          "--data-file",
+                                          tsv.string(),
+                                          "--layers",
+                                          "1",
+                                          "--heads",
+                                          "2",
+                                          "--d-model",
+                                          "16",
+                                          "--d-ff",
+                                          "32",
+                                          "--epochs",
+                                          "1",
+                                          "--batch-size",
+                                          "4",
+                                          "--seed",
+                                          "42"},
+                                         tmp.path());
+            AI_CHECK_MSG(res.exit_code == 0, res.stderr_text.c_str());
+        }
 
-    // 5. Conflict / divisibility flags fail exit 1
-    {
-        const auto res = run_process(exe_path, {"--d-model", "18", "--heads", "4"}, tmp.path());
-        AI_CHECK(res.exit_code == 1);
-    }
-    {
-        const auto res = run_process(exe_path, {"--task", "file"}, tmp.path());
-        AI_CHECK(res.exit_code == 1);
-    }
+        // 5. Conflict / divisibility flags fail exit 1
+        {
+            const auto res = run_process(exe_path, {"--d-model", "18", "--heads", "4"}, tmp.path());
+            AI_CHECK(res.exit_code == 1);
+        }
+        {
+            const auto res = run_process(exe_path, {"--task", "file"}, tmp.path());
+            AI_CHECK(res.exit_code == 1);
+        }
 
-    std::cout << "test_transformer_e2e: PASS\n";
-    return 0;
+        std::cout << "test_transformer_e2e: PASS\n";
+        return 0;
+    } catch (const std::exception& ex) {
+        std::cerr << "test_transformer_e2e exception: " << ex.what() << '\n';
+        return 1;
+    } catch (...) {
+        std::cerr << "test_transformer_e2e unknown exception\n";
+        return 1;
+    }
 }

@@ -39,8 +39,9 @@ struct CLIConfig {
     float lr{3e-3f};                                           ///< Peak AdamW learning rate (>= 0).
     bool lr_explicit{false};                                   ///< True when --lr was passed.
     float weight_decay{0.01f};                                 ///< Decay-group weight decay (>= 0).
-    std::optional<std::size_t> warmup_steps;                   ///< Optional warmup override.
-    float clip_norm{1.0f};                                     ///< Global L2 clip norm (> 0).
+    bool weight_decay_explicit{false};        ///< True when --weight-decay was passed.
+    std::optional<std::size_t> warmup_steps;  ///< Optional warmup override.
+    float clip_norm{1.0f};                    ///< Global L2 clip norm (> 0).
     std::optional<std::filesystem::path> save_checkpoint_path;  ///< Optional checkpoint save path.
     std::optional<std::filesystem::path> resume_path;  ///< Optional checkpoint resume path.
     std::uint32_t seed{42U};                           ///< Explicit RNG seed.

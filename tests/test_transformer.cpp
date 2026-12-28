@@ -37,36 +37,45 @@ bool has_prefix(const std::vector<ai::NamedParameter>& named, const std::string&
 }
 
 void test_ffn_and_swiglu_finite_diff() {
-    // FeedForward (Exact and Tanh)
+    // FeedForward (Exact and Tanh, with bias and without bias)
     for (ai::GeluApproximation approx :
          {ai::GeluApproximation::Exact, ai::GeluApproximation::Tanh}) {
-        ai::FeedForward ffn(6, 12, 101U, 0.0f, true, approx);
-        ai::Tensor x = make_random_tensor({2, 3, 6}, 102U);
-        const ai::Tensor w = make_random_tensor({2, 3, 6}, 103U);
-        ffn.zero_grad();
-        static_cast<void>(ffn.forward(x));
-        const ai::Tensor dx = ffn.backward(w);
-        const auto named = ffn.named_parameters();
-        std::vector<ai::Tensor> param_grads;
-        for (const auto& [n, p] : named) {
-            static_cast<void>(n);
-            param_grads.push_back(p->grad.clone());
-        }
-        auto eval_loss = [&]() {
-            ai::NoGradGuard guard;
-            return ai::test::weighted_loss(ffn.forward(x), w);
-        };
-        ai::test::check_finite_diff(x, dx, eval_loss, 1e-3f, 2e-3f, 3e-3f, "FeedForward dX");
-        for (std::size_t i = 0; i < named.size(); ++i) {
-            ai::test::check_finite_diff(named[i].second->data,
-                                        param_grads[i],
-                                        eval_loss,
-                                        1e-3f,
-                                        2e-3f,
-                                        3e-3f,
-                                        named[i].first.c_str());
+        for (bool use_bias : {true, false}) {
+            ai::FeedForward ffn(6, 12, 101U, 0.0f, use_bias, approx);
+            AI_CHECK(ffn.has_bias() == use_bias);
+            ai::Tensor x = make_random_tensor({2, 3, 6}, 102U);
+            const ai::Tensor w = make_random_tensor({2, 3, 6}, 103U);
+            ffn.zero_grad();
+            static_cast<void>(ffn.forward(x));
+            const ai::Tensor dx = ffn.backward(w);
+            const auto named = ffn.named_parameters();
+            AI_CHECK(named.size() == (use_bias ? std::size_t{4} : std::size_t{2}));
+            std::vector<ai::Tensor> param_grads;
+            for (const auto& [n, p] : named) {
+                static_cast<void>(n);
+                param_grads.push_back(p->grad.clone());
+            }
+            auto eval_loss = [&]() {
+                ai::NoGradGuard guard;
+                return ai::test::weighted_loss(ffn.forward(x), w);
+            };
+            ai::test::check_finite_diff(x, dx, eval_loss, 1e-3f, 2e-3f, 3e-3f, "FeedForward dX");
+            for (std::size_t i = 0; i < named.size(); ++i) {
+                ai::test::check_finite_diff(named[i].second->data,
+                                            param_grads[i],
+                                            eval_loss,
+                                            1e-3f,
+                                            2e-3f,
+                                            3e-3f,
+                                            named[i].first.c_str());
+            }
         }
     }
+
+    // SwiGLU default use_bias must be false
+    ai::SwiGLU swiglu_default(6, 10, 200U);
+    AI_CHECK(!swiglu_default.has_bias());
+    AI_CHECK(swiglu_default.named_parameters().size() == 3);
 
     // SwiGLU: distinct sibling seeds (fc_gate vs fc_up) and finite-diff
     ai::SwiGLU swiglu(6, 10, 201U, 0.0f, true);
@@ -100,6 +109,129 @@ void test_ffn_and_swiglu_finite_diff() {
                                     2e-3f,
                                     3e-3f,
                                     named[i].first.c_str());
+    }
+
+    // SwiGLU no-bias finite-diff, non-contiguous input, repeated backward, NoGradGuard,
+    // atomic parameter validation, and clear_cache().
+    {
+        ai::SwiGLU sg_nb(6, 10, 211U, 0.0f, false);
+        ai::Tensor x_nb = make_random_tensor({2, 3, 6}, 212U);
+        const ai::Tensor w_nb = make_random_tensor({2, 3, 6}, 213U);
+        sg_nb.zero_grad();
+        const ai::Tensor y_nb = sg_nb.forward(x_nb);
+        const ai::Tensor dx_nb = sg_nb.backward(w_nb);
+        const auto named_nb = sg_nb.named_parameters();
+        AI_CHECK(named_nb.size() == 3);
+        std::vector<ai::Tensor> grads_nb;
+        for (const auto& [n, p] : named_nb) {
+            static_cast<void>(n);
+            grads_nb.push_back(p->grad.clone());
+        }
+        auto eval_nb = [&]() {
+            ai::NoGradGuard guard;
+            return ai::test::weighted_loss(sg_nb.forward(x_nb), w_nb);
+        };
+        ai::test::check_finite_diff(x_nb, dx_nb, eval_nb, 1e-3f, 2e-3f, 3e-3f, "SwiGLU no-bias dX");
+        for (std::size_t i = 0; i < named_nb.size(); ++i) {
+            ai::test::check_finite_diff(named_nb[i].second->data,
+                                        grads_nb[i],
+                                        eval_nb,
+                                        1e-3f,
+                                        2e-3f,
+                                        3e-3f,
+                                        named_nb[i].first.c_str());
+        }
+
+        // Repeated backward accumulates cleanly (proves caches are not mutated in backward).
+        const ai::Tensor dx_nb2 = sg_nb.backward(w_nb);
+        AI_CHECK(ai::test::tensors_approx_equal(dx_nb, dx_nb2, 0.0f, 0.0f));
+        for (std::size_t i = 0; i < named_nb.size(); ++i) {
+            ai::Tensor expected = grads_nb[i].clone();
+            const Eigen::Index n = static_cast<Eigen::Index>(expected.numel());
+            Eigen::Map<Eigen::ArrayXf>(expected.data(), n) *= 2.0f;
+            AI_CHECK(
+                ai::test::tensors_approx_equal(named_nb[i].second->grad, expected, 1e-6f, 1e-6f));
+        }
+
+        // Non-contiguous input matches contiguous output and gradient.
+        const ai::Tensor x_raw = make_random_tensor({2, 6, 3}, 214U);
+        const ai::Tensor x_view = x_raw.permute({0, 2, 1});
+        AI_CHECK(!x_view.is_contiguous());
+        sg_nb.zero_grad();
+        const ai::Tensor y_view = sg_nb.forward(x_view);
+        const ai::Tensor dx_view = sg_nb.backward(w_nb);
+        sg_nb.zero_grad();
+        const ai::Tensor y_contig = sg_nb.forward(x_view.contiguous());
+        const ai::Tensor dx_contig = sg_nb.backward(w_nb);
+        AI_CHECK(ai::test::tensors_approx_equal(y_view, y_contig, 0.0f, 0.0f));
+        AI_CHECK(ai::test::tensors_approx_equal(dx_view, dx_contig, 0.0f, 0.0f));
+
+        // NoGradGuard does not populate cache on a fresh SwiGLU and does not clobber existing cache.
+        ai::SwiGLU sg_fresh(6, 10, 215U, 0.0f, false);
+        {
+            ai::NoGradGuard guard;
+            const ai::Tensor y_ng = sg_fresh.forward(x_nb);
+            AI_CHECK(ai::test::tensors_approx_equal(
+                y_ng,
+                [&]() {
+                    sg_fresh.zero_grad();
+                    ai::NoGradGuard inner;
+                    return sg_fresh.forward(x_nb);
+                }(),
+                0.0f,
+                0.0f));
+        }
+        ai::test::expect_throws<std::logic_error>(
+            [&] { static_cast<void>(sg_fresh.backward(w_nb)); },
+            "SwiGLU backward after NoGradGuard must throw");
+
+        // NoGradGuard preserves active cache on sg_nb.
+        const ai::Tensor x_other = make_random_tensor({2, 3, 6}, 216U);
+        {
+            ai::NoGradGuard guard;
+            static_cast<void>(sg_nb.forward(x_other));
+        }
+        const ai::Tensor dx_preserved = sg_nb.backward(w_nb);
+        AI_CHECK(ai::test::tensors_approx_equal(dx_preserved, dx_contig, 0.0f, 0.0f));
+
+        // clear_cache() invalidates backward, is idempotent, and preserves weights & mode.
+        const ai::Tensor w0_before = sg_nb.named_parameters()[0].second->data.clone();
+        sg_nb.set_training(false);
+        sg_nb.clear_cache();
+        sg_nb.clear_cache();
+        AI_CHECK(!sg_nb.is_training());
+        AI_CHECK(ai::test::tensors_approx_equal(
+            sg_nb.named_parameters()[0].second->data, w0_before, 0.0f, 0.0f));
+        ai::test::expect_throws<std::logic_error>([&] { static_cast<void>(sg_nb.backward(w_nb)); },
+                                                  "SwiGLU backward after clear_cache() must throw");
+
+        // Dropout path: eval mode matches zero-dropout deterministically; train mode runs cleanly.
+        ai::SwiGLU sg_drop(6, 10, 217U, 0.4f, true);
+        sg_drop.set_training(true);
+        sg_drop.zero_grad();
+        const ai::Tensor y_drop = sg_drop.forward(x_nb);
+        const ai::Tensor dx_drop = sg_drop.backward(w_nb);
+        AI_CHECK(y_drop.shape() == x_nb.shape());
+        AI_CHECK(dx_drop.shape() == x_nb.shape());
+        sg_drop.set_training(false);
+        const ai::Tensor y_drop_eval1 = sg_drop.forward(x_nb);
+        const ai::Tensor y_drop_eval2 = sg_drop.forward(x_nb);
+        AI_CHECK(ai::test::tensors_approx_equal(y_drop_eval1, y_drop_eval2, 0.0f, 0.0f));
+
+        // Atomic validation failure before mutating any gradient.
+        ai::SwiGLU sg_atom(6, 10, 218U, 0.0f, true);
+        sg_atom.zero_grad();
+        static_cast<void>(sg_atom.forward(x_nb));
+        auto atom_params = sg_atom.named_parameters();
+        const ai::Tensor gate_grad_before = atom_params[0].second->grad.clone();
+        atom_params[4].second->grad =
+            ai::Tensor(ai::TensorShape({2, 2}));  // corrupt fc_down.w grad
+        ai::test::expect_throws<std::logic_error>(
+            [&] { static_cast<void>(sg_atom.backward(w_nb)); },
+            "SwiGLU backward with corrupted fc_down grad must throw");
+        AI_CHECK(ai::test::tensors_approx_equal(
+            atom_params[0].second->grad, gate_grad_before, 0.0f, 0.0f));
+        static_cast<void>(y_nb);
     }
 }
 
@@ -180,6 +312,60 @@ void test_encoder_block_and_training_propagation() {
         ai::test::check_directional_finite_diff(
             param->data, pg, eval_loss, 314U, 3, 1e-3f, 2e-3f, 4e-3f, name.c_str());
     }
+}
+
+void test_encoder_block_rms_swiglu_gqa_rope_mask_and_no_grad() {
+    const ai::TransformerBlockConfig cfg{
+        .d_model = 8,
+        .n_heads = 4,
+        .n_kv_heads = 2,
+        .d_ff = 12,
+        .norm_type = ai::NormType::RMSNorm,
+        .ffn_type = ai::FFNType::SwiGLU,
+        .norm_eps = 1e-5f,
+        .use_bias = false,
+        .use_rope = true,
+        .rope_max_seq_len = 16,
+        .seed = 320U,
+    };
+    ai::TransformerEncoderBlock enc(cfg);
+    AI_CHECK(enc.norm_type() == ai::NormType::RMSNorm);
+    AI_CHECK(enc.ffn_type() == ai::FFNType::SwiGLU);
+    AI_CHECK(enc.n_kv_heads() == 2);
+    AI_CHECK(enc.has_rope());
+
+    ai::Tensor x = make_random_tensor({2, 3, 8}, 321U);
+    const ai::Tensor w = make_random_tensor({2, 3, 8}, 322U);
+    ai::IntTensor mask(ai::TensorShape({2, 3}), 0);
+    mask.at({0, 2}) = 1;
+    mask.at({1, 0}) = 1;
+    constexpr std::size_t kOffset = 4;
+
+    enc.zero_grad();
+    const ai::Tensor y = enc.forward(x, mask, kOffset);
+    AI_CHECK(y.shape() == x.shape());
+    const ai::Tensor dx = enc.backward(w);
+    auto eval_loss = [&]() {
+        ai::NoGradGuard guard;
+        return ai::test::weighted_loss(enc.forward(x, mask, kOffset), w);
+    };
+    ai::test::check_directional_finite_diff(
+        x, dx, eval_loss, 323U, 4, 1e-3f, 2e-3f, 4e-3f, "EncoderRMS-SwiGLU-GQA-RoPE dX");
+    for (const auto& [name, param] : enc.named_parameters()) {
+        AI_CHECK(!name.ends_with(".bias"));
+        const ai::Tensor pg = param->grad.clone();
+        ai::test::check_directional_finite_diff(
+            param->data, pg, eval_loss, 324U, 3, 1e-3f, 2e-3f, 4e-3f, name.c_str());
+    }
+
+    // NoGradGuard on a fresh EncoderBlock must leave backward cache empty.
+    ai::TransformerEncoderBlock fresh(cfg);
+    {
+        ai::NoGradGuard guard;
+        static_cast<void>(fresh.forward(x, mask, kOffset));
+    }
+    ai::test::expect_throws<std::logic_error>([&] { static_cast<void>(fresh.backward(w)); },
+                                              "EncoderBlock backward after NoGradGuard must throw");
 }
 
 void test_decoder_only_causality_grad_and_checkpoint() {
@@ -267,6 +453,18 @@ void test_decoder_only_causality_grad_and_checkpoint() {
         }
     }
 
+    // NoGradGuard on a fresh decoder-only block must throw std::logic_error on backward().
+    {
+        ai::TransformerDecoderBlock fresh_dec(cfg);
+        {
+            ai::NoGradGuard guard;
+            static_cast<void>(fresh_dec.forward(x, std::nullopt, 2));
+        }
+        ai::test::expect_throws<std::logic_error>(
+            [&] { static_cast<void>(fresh_dec.backward(dy)); },
+            "DecoderOnly backward after NoGradGuard must throw");
+    }
+
     // AICP checkpoint round-trip
     ai::test::TempDirGuard tmp("transformer_ckpt");
     const auto ckpt_path = tmp.file("decoder.aicp");
@@ -342,12 +540,75 @@ void test_decoder_cross_attention_and_training_propagation() {
     }
 }
 
+void test_decoder_cross_rms_swiglu_masks_rope_nobias_and_no_grad() {
+    const ai::TransformerBlockConfig cfg{
+        .d_model = 8,
+        .n_heads = 4,
+        .n_kv_heads = 2,
+        .d_ff = 12,
+        .norm_type = ai::NormType::RMSNorm,
+        .ffn_type = ai::FFNType::SwiGLU,
+        .norm_eps = 1e-5f,
+        .use_bias = false,
+        .use_rope = true,
+        .rope_max_seq_len = 16,
+        .has_cross_attention = true,
+        .seed = 520U,
+    };
+    ai::TransformerDecoderBlock dec(cfg);
+    AI_CHECK(dec.has_cross_attention());
+    AI_CHECK(dec.has_rope());
+    AI_CHECK(dec.norm_type() == ai::NormType::RMSNorm);
+    AI_CHECK(dec.ffn_type() == ai::FFNType::SwiGLU);
+    AI_CHECK(dec.n_kv_heads() == 2);
+
+    ai::Tensor x = make_random_tensor({2, 3, 8}, 521U);
+    ai::Tensor mem = make_random_tensor({2, 4, 8}, 522U);
+    const ai::Tensor w = make_random_tensor({2, 3, 8}, 523U);
+    ai::IntTensor self_mask(ai::TensorShape({2, 3}), 0);
+    self_mask.at({0, 0}) = 1;  // empty causal prefix at i=0
+    ai::IntTensor mem_mask(ai::TensorShape({2, 4}), 0);
+    mem_mask.at({1, 3}) = 1;
+    constexpr std::size_t kOffset = 3;
+
+    dec.zero_grad();
+    const ai::Tensor y = dec.forward_cross(x, mem, self_mask, mem_mask, kOffset);
+    AI_CHECK(y.shape() == x.shape());
+    const auto grads = dec.backward_cross(w);
+    auto eval_loss = [&]() {
+        ai::NoGradGuard guard;
+        return ai::test::weighted_loss(dec.forward_cross(x, mem, self_mask, mem_mask, kOffset), w);
+    };
+    ai::test::check_directional_finite_diff(
+        x, grads.grad_input, eval_loss, 524U, 4, 1e-3f, 2e-3f, 4e-3f, "DecoderCrossRMS dX");
+    ai::test::check_directional_finite_diff(
+        mem, grads.grad_memory, eval_loss, 525U, 4, 1e-3f, 2e-3f, 4e-3f, "DecoderCrossRMS dMem");
+    for (const auto& [name, param] : dec.named_parameters()) {
+        AI_CHECK(!name.ends_with(".bias"));
+        const ai::Tensor pg = param->grad.clone();
+        ai::test::check_directional_finite_diff(
+            param->data, pg, eval_loss, 526U, 3, 1e-3f, 2e-3f, 4e-3f, name.c_str());
+    }
+
+    // NoGradGuard on a fresh cross-attention decoder block must throw std::logic_error.
+    ai::TransformerDecoderBlock fresh_cross(cfg);
+    {
+        ai::NoGradGuard guard;
+        static_cast<void>(fresh_cross.forward_cross(x, mem, self_mask, mem_mask, kOffset));
+    }
+    ai::test::expect_throws<std::logic_error>(
+        [&] { static_cast<void>(fresh_cross.backward_cross(w)); },
+        "DecoderCross backward_cross after NoGradGuard must throw");
+}
+
 }  // namespace
 
 int main() {
     test_ffn_and_swiglu_finite_diff();
     test_encoder_block_and_training_propagation();
+    test_encoder_block_rms_swiglu_gqa_rope_mask_and_no_grad();
     test_decoder_only_causality_grad_and_checkpoint();
     test_decoder_cross_attention_and_training_propagation();
+    test_decoder_cross_rms_swiglu_masks_rope_nobias_and_no_grad();
     return 0;
 }

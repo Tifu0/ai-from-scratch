@@ -74,7 +74,7 @@ Tensor ReLU::forward(const Tensor& input) {
     detail::validate_forward_input(input, 1, "ReLU");
     Tensor scratch;
     const Tensor& src = prepare_contiguous_and_cache(input, cached_input_, scratch);
-    Tensor out(src.shape());
+    Tensor out = Tensor::uninitialized(src.shape());
     const Eigen::Index n = static_cast<Eigen::Index>(src.numel());
     const ConstArrayMap x(src.data(), n);
     ArrayMap y(out.data(), n);
@@ -86,7 +86,7 @@ Tensor ReLU::forward(const Tensor& input) {
 Tensor ReLU::backward(const Tensor& grad_output) {
     detail::validate_backward_input(cached_input_.shape(), grad_output, "ReLU");
     const Tensor dy_c = grad_output.contiguous();
-    Tensor out(cached_input_.shape());
+    Tensor out = Tensor::uninitialized(cached_input_.shape());
     const Eigen::Index n = static_cast<Eigen::Index>(cached_input_.numel());
     const ConstArrayMap x(cached_input_.data(), n);
     const ConstArrayMap dy(dy_c.data(), n);
@@ -110,7 +110,7 @@ Tensor Sigmoid::forward(const Tensor& input) {
 Tensor Sigmoid::backward(const Tensor& grad_output) {
     detail::validate_backward_input(cached_output_.shape(), grad_output, "Sigmoid");
     const Tensor dy_c = grad_output.contiguous();
-    Tensor out(cached_output_.shape());
+    Tensor out = Tensor::uninitialized(cached_output_.shape());
     const Eigen::Index n = static_cast<Eigen::Index>(cached_output_.numel());
     const ConstArrayMap y(cached_output_.data(), n);
     const ConstArrayMap dy(dy_c.data(), n);
@@ -122,7 +122,7 @@ Tensor Sigmoid::backward(const Tensor& grad_output) {
 Tensor Tanh::forward(const Tensor& input) {
     detail::validate_forward_input(input, 1, "Tanh");
     const Tensor src = input.contiguous();
-    Tensor out(src.shape());
+    Tensor out = Tensor::uninitialized(src.shape());
     const Eigen::Index n = static_cast<Eigen::Index>(src.numel());
     const ConstArrayMap x(src.data(), n);
     ArrayMap y(out.data(), n);
@@ -136,7 +136,7 @@ Tensor Tanh::forward(const Tensor& input) {
 Tensor Tanh::backward(const Tensor& grad_output) {
     detail::validate_backward_input(cached_output_.shape(), grad_output, "Tanh");
     const Tensor dy_c = grad_output.contiguous();
-    Tensor out(cached_output_.shape());
+    Tensor out = Tensor::uninitialized(cached_output_.shape());
     const Eigen::Index n = static_cast<Eigen::Index>(cached_output_.numel());
     const ConstArrayMap y(cached_output_.data(), n);
     const ConstArrayMap dy(dy_c.data(), n);
@@ -165,7 +165,7 @@ Tensor LeakyReLU::forward(const Tensor& input) {
     detail::validate_forward_input(input, 1, "LeakyReLU");
     Tensor scratch;
     const Tensor& src = prepare_contiguous_and_cache(input, cached_input_, scratch);
-    Tensor out(src.shape());
+    Tensor out = Tensor::uninitialized(src.shape());
     const Eigen::Index n = static_cast<Eigen::Index>(src.numel());
     const ConstArrayMap x(src.data(), n);
     ArrayMap y(out.data(), n);
@@ -177,7 +177,7 @@ Tensor LeakyReLU::forward(const Tensor& input) {
 Tensor LeakyReLU::backward(const Tensor& grad_output) {
     detail::validate_backward_input(cached_input_.shape(), grad_output, "LeakyReLU");
     const Tensor dy_c = grad_output.contiguous();
-    Tensor out(cached_input_.shape());
+    Tensor out = Tensor::uninitialized(cached_input_.shape());
     const Eigen::Index n = static_cast<Eigen::Index>(cached_input_.numel());
     const ConstArrayMap x(cached_input_.data(), n);
     const ConstArrayMap dy(dy_c.data(), n);
@@ -196,7 +196,7 @@ ELU::ELU(float alpha)
 Tensor ELU::forward(const Tensor& input) {
     detail::validate_forward_input(input, 1, "ELU");
     const Tensor src = input.contiguous();
-    Tensor out(src.shape());
+    Tensor out = Tensor::uninitialized(src.shape());
     const Eigen::Index n = static_cast<Eigen::Index>(src.numel());
     const ConstArrayMap x(src.data(), n);
     ArrayMap y(out.data(), n);
@@ -212,7 +212,7 @@ Tensor ELU::forward(const Tensor& input) {
 Tensor ELU::backward(const Tensor& grad_output) {
     detail::validate_backward_input(cached_output_.shape(), grad_output, "ELU");
     const Tensor dy_c = grad_output.contiguous();
-    Tensor out(cached_output_.shape());
+    Tensor out = Tensor::uninitialized(cached_output_.shape());
     const Eigen::Index n = static_cast<Eigen::Index>(cached_output_.numel());
     const ConstArrayMap y(cached_output_.data(), n);
     const ConstArrayMap dy(dy_c.data(), n);
@@ -235,7 +235,7 @@ Tensor SiLU::forward(const Tensor& input) {
     Tensor& sig = grad_enabled ? cached_sigmoid_ : scratch_s;
     write_stable_sigmoid(src, sig);
 
-    Tensor out(src.shape());
+    Tensor out = Tensor::uninitialized(src.shape());
     const Eigen::Index n = static_cast<Eigen::Index>(src.numel());
     const ConstArrayMap x(src.data(), n);
     const ConstArrayMap s(sig.data(), n);
@@ -247,7 +247,7 @@ Tensor SiLU::forward(const Tensor& input) {
 Tensor SiLU::backward(const Tensor& grad_output) {
     detail::validate_backward_input(cached_input_.shape(), grad_output, "SiLU");
     const Tensor dy_c = grad_output.contiguous();
-    Tensor out(cached_input_.shape());
+    Tensor out = Tensor::uninitialized(cached_input_.shape());
     const Eigen::Index n = static_cast<Eigen::Index>(cached_input_.numel());
     const ConstArrayMap x(cached_input_.data(), n);
     const ConstArrayMap s(cached_sigmoid_.data(), n);
@@ -264,7 +264,7 @@ Tensor GELU::forward(const Tensor& input) {
     detail::validate_forward_input(input, 1, "GELU");
     Tensor scratch;
     const Tensor& src = prepare_contiguous_and_cache(input, cached_input_, scratch);
-    Tensor out(src.shape());
+    Tensor out = Tensor::uninitialized(src.shape());
     const Eigen::Index n = static_cast<Eigen::Index>(src.numel());
     const ConstArrayMap x(src.data(), n);
     ArrayMap y(out.data(), n);
@@ -279,7 +279,7 @@ Tensor GELU::forward(const Tensor& input) {
 Tensor GELU::backward(const Tensor& grad_output) {
     detail::validate_backward_input(cached_input_.shape(), grad_output, "GELU");
     const Tensor dy_c = grad_output.contiguous();
-    Tensor out(cached_input_.shape());
+    Tensor out = Tensor::uninitialized(cached_input_.shape());
     const Eigen::Index n = static_cast<Eigen::Index>(cached_input_.numel());
     const ConstArrayMap x(cached_input_.data(), n);
     const ConstArrayMap dy(dy_c.data(), n);

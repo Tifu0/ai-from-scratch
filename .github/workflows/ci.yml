@@ -199,6 +199,34 @@ jobs:
           sys.exit(1 if failed else 0)
           PY
 
+  clang-tidy:
+    name: Clang-Tidy (Eigen 3.4.0)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install clang, clang-tidy, and Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang clang-tidy ninja-build
+
+      - name: Configure with FetchContent Eigen 3.4.0 and compile_commands.json
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_DISABLE_FIND_PACKAGE_Eigen3=ON \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DAI_BUILD_TESTS=OFF \
+            -DAI_BUILD_MODELS=ON
+
+      - name: Run clang-tidy on core/src and models
+        run: |
+          mapfile -t FILES < <(find core/src models -name '*.cpp' | sort)
+          echo "Running clang-tidy on ${#FILES[@]} translation units..."
+          clang-tidy -p build --quiet "${FILES[@]}"
+
   windows-msvc:
     name: Windows MSVC (Debug & Release AVX2)
     runs-on: windows-latest
@@ -207,6 +235,8 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Configure MSVC
+        env:
+          CXXFLAGS: /WX
         run: |
           cmake -B build -DAI_ENABLE_NATIVE_ARCH=ON
 

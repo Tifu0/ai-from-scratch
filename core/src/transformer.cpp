@@ -93,16 +93,102 @@ void append_params(std::vector<Parameter*>& dst, const std::vector<Parameter*>& 
     dst.insert(dst.end(), src.begin(), src.end());
 }
 
-Tensor add_tensors(const Tensor& a, const Tensor& b) {
-    const Tensor a_c = a.contiguous();
-    const Tensor b_c = b.contiguous();
-    Tensor out = Tensor::uninitialized(a_c.shape());
-    const Eigen::Index n = static_cast<Eigen::Index>(a_c.numel());
-    const Eigen::Map<const Eigen::ArrayXf> a_arr(a_c.data(), n);
-    const Eigen::Map<const Eigen::ArrayXf> b_arr(b_c.data(), n);
-    Eigen::Map<Eigen::ArrayXf> out_arr(out.data(), n);
-    out_arr = a_arr + b_arr;
-    return out;
+struct LinearParamRefs {
+    Parameter* weight{nullptr};
+    Parameter* bias{nullptr};
+};
+
+LinearParamRefs validate_and_get_linear_params(Linear& layer,
+                                               Eigen::Index in_features,
+                                               Eigen::Index out_features,
+                                               bool use_bias,
+                                               const char* caller) {
+    std::vector<Parameter*> params = layer.parameters();
+    const std::size_t expected_count = use_bias ? std::size_t{2} : std::size_t{1};
+    if (params.size() != expected_count || params[0] == nullptr ||
+        (use_bias && params[1] == nullptr)) {
+        throw std::logic_error(std::string(caller) + " child Linear parameter list violated");
+    }
+    const TensorShape expected_w_shape(
+        {static_cast<std::size_t>(out_features), static_cast<std::size_t>(in_features)});
+    if (params[0]->empty() || !params[0]->shapes_match() ||
+        params[0]->shape() != expected_w_shape) {
+        throw std::logic_error(std::string(caller) + " weight Parameter invariant violated");
+    }
+    Parameter* bias_ptr = nullptr;
+    if (use_bias) {
+        const TensorShape expected_b_shape({static_cast<std::size_t>(out_features)});
+        if (params[1]->empty() || !params[1]->shapes_match() ||
+            params[1]->shape() != expected_b_shape) {
+            throw std::logic_error(std::string(caller) + " bias Parameter invariant violated");
+        }
+        bias_ptr = params[1];
+    }
+    return LinearParamRefs{.weight = params[0], .bias = bias_ptr};
+}
+
+constexpr Eigen::Index kSwiGluChunkSize = 256;
+
+void eval_swiglu_gate_into(const Tensor& g, const Tensor& u, Tensor& h) {
+    const Eigen::Index n = static_cast<Eigen::Index>(g.numel());
+    const float* g_ptr = g.data();
+    const float* u_ptr = u.data();
+    float* h_ptr = h.data();
+    Eigen::Index offset = 0;
+    for (; offset + kSwiGluChunkSize <= n; offset += kSwiGluChunkSize) {
+        const Eigen::Map<const Eigen::Array<float, kSwiGluChunkSize, 1>> g_c(g_ptr + offset);
+        const Eigen::Map<const Eigen::Array<float, kSwiGluChunkSize, 1>> u_c(u_ptr + offset);
+        Eigen::Map<Eigen::Array<float, kSwiGluChunkSize, 1>> h_c(h_ptr + offset);
+        // Branch-stabilized sigmoid keeps exp argument <= 0 and matches ai::SiLU semantics.
+        const Eigen::Array<float, kSwiGluChunkSize, 1> e = (-g_c.abs()).exp();
+        const Eigen::Array<float, kSwiGluChunkSize, 1> sig =
+            (g_c >= 0.0f).select(1.0f, e) / (1.0f + e);
+        h_c = (g_c * sig) * u_c;
+    }
+    const Eigen::Index rem = n - offset;
+    if (rem > 0) {
+        const Eigen::Map<const Eigen::ArrayXf> g_c(g_ptr + offset, rem);
+        const Eigen::Map<const Eigen::ArrayXf> u_c(u_ptr + offset, rem);
+        Eigen::Map<Eigen::ArrayXf> h_c(h_ptr + offset, rem);
+        const Eigen::ArrayXf e = (-g_c.abs()).exp();
+        const Eigen::ArrayXf sig = (g_c >= 0.0f).select(1.0f, e) / (1.0f + e);
+        h_c = (g_c * sig) * u_c;
+    }
+}
+
+void eval_swiglu_backward_in_place(const Tensor& g, const Tensor& u, Tensor& d_h, Tensor& d_g) {
+    // Writes d_g into d_g and overwrites d_h in place with d_u using L1-resident chunks so
+    // exp(-|g|) is evaluated strictly once per element without allocating a sigmoid buffer.
+    const Eigen::Index n = static_cast<Eigen::Index>(d_h.numel());
+    const float* g_ptr = g.data();
+    const float* u_ptr = u.data();
+    float* dh_ptr = d_h.data();
+    float* dg_ptr = d_g.data();
+    Eigen::Index offset = 0;
+    for (; offset + kSwiGluChunkSize <= n; offset += kSwiGluChunkSize) {
+        const Eigen::Map<const Eigen::Array<float, kSwiGluChunkSize, 1>> g_c(g_ptr + offset);
+        const Eigen::Map<const Eigen::Array<float, kSwiGluChunkSize, 1>> u_c(u_ptr + offset);
+        Eigen::Map<Eigen::Array<float, kSwiGluChunkSize, 1>> dh_c(dh_ptr + offset);
+        Eigen::Map<Eigen::Array<float, kSwiGluChunkSize, 1>> dg_c(dg_ptr + offset);
+        const Eigen::Array<float, kSwiGluChunkSize, 1> e = (-g_c.abs()).exp();
+        const Eigen::Array<float, kSwiGluChunkSize, 1> sig =
+            (g_c >= 0.0f).select(1.0f, e) / (1.0f + e);
+        const Eigen::Array<float, kSwiGluChunkSize, 1> s = g_c * sig;
+        dg_c = (dh_c * u_c) * (sig + s * (1.0f - sig));
+        dh_c *= s;
+    }
+    const Eigen::Index rem = n - offset;
+    if (rem > 0) {
+        const Eigen::Map<const Eigen::ArrayXf> g_c(g_ptr + offset, rem);
+        const Eigen::Map<const Eigen::ArrayXf> u_c(u_ptr + offset, rem);
+        Eigen::Map<Eigen::ArrayXf> dh_c(dh_ptr + offset, rem);
+        Eigen::Map<Eigen::ArrayXf> dg_c(dg_ptr + offset, rem);
+        const Eigen::ArrayXf e = (-g_c.abs()).exp();
+        const Eigen::ArrayXf sig = (g_c >= 0.0f).select(1.0f, e) / (1.0f + e);
+        const Eigen::ArrayXf s = g_c * sig;
+        dg_c = (dh_c * u_c) * (sig + s * (1.0f - sig));
+        dh_c *= s;
+    }
 }
 
 }  // namespace
@@ -210,28 +296,46 @@ SwiGLU::SwiGLU(
                use_bias) {}
 
 Tensor SwiGLU::forward(const Tensor& input) {
-    const Tensor g = fc_gate_.forward(input);
-    const Tensor s = silu_.forward(g);
-    const Tensor u = fc_up_.forward(input);
+    if (input.empty() || input.rank() < 2 ||
+        input.dim(input.rank() - 1) != static_cast<std::size_t>(d_model_)) {
+        throw std::invalid_argument(
+            "SwiGLU::forward input must be non-empty rank >= 2 with trailing dim == d_model");
+    }
 
-    Tensor h = Tensor::uninitialized(s.shape());
-    const Eigen::Index n = static_cast<Eigen::Index>(s.numel());
-    const Eigen::Map<const Eigen::ArrayXf> s_arr(s.data(), n);
-    const Eigen::Map<const Eigen::ArrayXf> u_arr(u.data(), n);
-    Eigen::Map<Eigen::ArrayXf> h_arr(h.data(), n);
-    h_arr = s_arr * u_arr;
+    const Tensor x_c = input.contiguous();
+    const bool grad_enabled = is_grad_enabled();
 
-    Tensor out = (dropout_p_ > 0.0f) ? fc_down_.forward(dropout_.forward(h)) : fc_down_.forward(h);
-    if (is_grad_enabled()) {
-        cached_silu_out_.copy_from(s);
-        cached_up_out_.copy_from(u);
-        cached_shape_ = input.shape();
+    Tensor g;
+    Tensor u;
+    Tensor h;
+    {
+        NoGradGuard guard;
+        g = fc_gate_.forward(x_c);
+        u = fc_up_.forward(x_c);
+        h = Tensor::uninitialized(g.shape());
+        eval_swiglu_gate_into(g, u, h);
+    }
+
+    Tensor h_for_down = (dropout_p_ > 0.0f) ? dropout_.forward(h) : std::move(h);
+    Tensor out;
+    {
+        NoGradGuard guard;
+        out = fc_down_.forward(h_for_down);
+    }
+
+    if (grad_enabled) {
+        cached_input_.copy_from(x_c);
+        cached_gate_ = std::move(g);
+        cached_up_ = std::move(u);
+        cached_h_ = std::move(h_for_down);
+        cached_shape_ = x_c.shape();
     }
     return out;
 }
 
 Tensor SwiGLU::backward(const Tensor& grad_output) {
-    if (cached_shape_.empty() || cached_silu_out_.empty() || cached_up_out_.empty()) {
+    if (cached_shape_.empty() || cached_input_.empty() || cached_gate_.empty() ||
+        cached_up_.empty() || cached_h_.empty()) {
         throw std::logic_error("SwiGLU::backward called before a grad-enabled forward() call");
     }
     if (grad_output.shape() != cached_shape_) {
@@ -239,27 +343,60 @@ Tensor SwiGLU::backward(const Tensor& grad_output) {
             "SwiGLU::backward grad_output shape does not match cached forward shape");
     }
 
-    Tensor d_hd = fc_down_.backward(grad_output);
-    const Tensor d_h =
-        (dropout_p_ > 0.0f) ? dropout_.backward(d_hd).contiguous() : d_hd.contiguous();
+    const LinearParamRefs gate_params = validate_and_get_linear_params(
+        fc_gate_, d_model_, d_ff_, use_bias_, "SwiGLU::backward gate");
+    const LinearParamRefs up_params =
+        validate_and_get_linear_params(fc_up_, d_model_, d_ff_, use_bias_, "SwiGLU::backward up");
+    const LinearParamRefs down_params = validate_and_get_linear_params(
+        fc_down_, d_ff_, d_model_, use_bias_, "SwiGLU::backward down");
 
-    const Eigen::Index n = static_cast<Eigen::Index>(d_h.numel());
-    Tensor d_s = Tensor::uninitialized(d_h.shape());
-    Tensor d_u = Tensor::uninitialized(d_h.shape());
+    const Tensor dy_c = grad_output.contiguous();
+    const auto dy_mat = dy_c.flatten_last_dim();
+    const auto h_mat = cached_h_.flatten_last_dim();
+    const auto w_down = down_params.weight->data.as_row_major_matrix(d_model_, d_ff_);
 
-    const Eigen::Map<const Eigen::ArrayXf> dh_arr(d_h.data(), n);
-    const Eigen::Map<const Eigen::ArrayXf> s_arr(cached_silu_out_.data(), n);
-    const Eigen::Map<const Eigen::ArrayXf> u_arr(cached_up_out_.data(), n);
-    Eigen::Map<Eigen::ArrayXf> ds_arr(d_s.data(), n);
-    Eigen::Map<Eigen::ArrayXf> du_arr(d_u.data(), n);
-    ds_arr = dh_arr * u_arr;
-    du_arr = dh_arr * s_arr;
+    down_params.weight->accumulate_grad_noalias(dy_mat.transpose() * h_mat);
+    if (use_bias_) {
+        down_params.bias->accumulate_grad_noalias(dy_mat.colwise().sum());
+    }
 
-    const Tensor d_g = silu_.backward(d_s);
-    Tensor dx_gate = fc_gate_.backward(d_g);
-    const Tensor dx_up = fc_up_.backward(d_u);
-    detail::add_tensor_in_place(dx_gate, dx_up);
-    return dx_gate;
+    Tensor d_h = Tensor::uninitialized(cached_h_.shape());
+    d_h.flatten_last_dim().noalias() = dy_mat * w_down;
+    if (dropout_p_ > 0.0f) {
+        d_h = dropout_.backward(d_h).contiguous();
+    }
+
+    Tensor d_g = Tensor::uninitialized(d_h.shape());
+    eval_swiglu_backward_in_place(cached_gate_, cached_up_, d_h, d_g);
+
+    const auto x_mat = cached_input_.flatten_last_dim();
+    const auto dg_mat = d_g.flatten_last_dim();
+    const auto du_mat = d_h.flatten_last_dim();
+    const auto w_gate = gate_params.weight->data.as_row_major_matrix(d_ff_, d_model_);
+    const auto w_up = up_params.weight->data.as_row_major_matrix(d_ff_, d_model_);
+
+    gate_params.weight->accumulate_grad_noalias(dg_mat.transpose() * x_mat);
+    if (use_bias_) {
+        gate_params.bias->accumulate_grad_noalias(dg_mat.colwise().sum());
+    }
+    up_params.weight->accumulate_grad_noalias(du_mat.transpose() * x_mat);
+    if (use_bias_) {
+        up_params.bias->accumulate_grad_noalias(du_mat.colwise().sum());
+    }
+
+    Tensor grad_input = Tensor::uninitialized(cached_shape_);
+    auto dx_mat = grad_input.flatten_last_dim();
+    dx_mat.noalias() = dg_mat * w_gate;
+    dx_mat.noalias() += du_mat * w_up;
+    return grad_input;
+}
+
+void SwiGLU::clear_cache() noexcept {
+    cached_input_ = Tensor{};
+    cached_gate_ = Tensor{};
+    cached_up_ = Tensor{};
+    cached_h_ = Tensor{};
+    cached_shape_ = TensorShape{};
 }
 
 std::vector<Parameter*> SwiGLU::parameters() {
@@ -338,17 +475,17 @@ Tensor TransformerEncoderBlock::forward(const Tensor& input,
     if (resid_dropout_p_ > 0.0f) {
         attn_out = resid_drop1_.forward(attn_out);
     }
-    const Tensor h = add_tensors(x_c, attn_out);
+    detail::add_tensor_in_place(attn_out, x_c);
 
-    Tensor ffn_out = ffn_->forward(norm2_->forward(h));
+    Tensor ffn_out = ffn_->forward(norm2_->forward(attn_out));
     if (resid_dropout_p_ > 0.0f) {
         ffn_out = resid_drop2_.forward(ffn_out);
     }
-    Tensor y = add_tensors(h, ffn_out);
+    detail::add_tensor_in_place(ffn_out, attn_out);
     if (is_grad_enabled()) {
         cached_shape_ = x_c.shape();
     }
-    return y;
+    return ffn_out;
 }
 
 Tensor TransformerEncoderBlock::backward(const Tensor& grad_output) {
@@ -495,18 +632,18 @@ Tensor TransformerDecoderBlock::forward(const Tensor& input,
     if (resid_dropout_p_ > 0.0f) {
         attn_out = resid_drop1_.forward(attn_out);
     }
-    const Tensor h = add_tensors(x_c, attn_out);
+    detail::add_tensor_in_place(attn_out, x_c);
 
-    Tensor ffn_out = ffn_->forward(norm2_->forward(h));
+    Tensor ffn_out = ffn_->forward(norm2_->forward(attn_out));
     if (resid_dropout_p_ > 0.0f) {
         ffn_out = resid_drop2_.forward(ffn_out);
     }
-    Tensor y = add_tensors(h, ffn_out);
+    detail::add_tensor_in_place(ffn_out, attn_out);
     if (is_grad_enabled()) {
         cached_mode_ = CachedMode::DecoderOnly;
         cached_shape_ = x_c.shape();
     }
-    return y;
+    return ffn_out;
 }
 
 Tensor TransformerDecoderBlock::forward_cross(const Tensor& input,
@@ -532,25 +669,25 @@ Tensor TransformerDecoderBlock::forward_cross(const Tensor& input,
     if (resid_dropout_p_ > 0.0f) {
         self_out = resid_drop1_.forward(self_out);
     }
-    const Tensor h1 = add_tensors(x_c, self_out);
+    detail::add_tensor_in_place(self_out, x_c);
 
-    Tensor cross_out =
-        cross_attn_->forward_cross(cross_norm_->forward(h1), mem_c, mem_c, memory_padding_mask);
+    Tensor cross_out = cross_attn_->forward_cross(
+        cross_norm_->forward(self_out), mem_c, mem_c, memory_padding_mask);
     if (resid_dropout_p_ > 0.0f) {
         cross_out = resid_drop_cross_->forward(cross_out);
     }
-    const Tensor h2 = add_tensors(h1, cross_out);
+    detail::add_tensor_in_place(cross_out, self_out);
 
-    Tensor ffn_out = ffn_->forward(norm2_->forward(h2));
+    Tensor ffn_out = ffn_->forward(norm2_->forward(cross_out));
     if (resid_dropout_p_ > 0.0f) {
         ffn_out = resid_drop2_.forward(ffn_out);
     }
-    Tensor y = add_tensors(h2, ffn_out);
+    detail::add_tensor_in_place(ffn_out, cross_out);
     if (is_grad_enabled()) {
         cached_mode_ = CachedMode::Cross;
         cached_shape_ = x_c.shape();
     }
-    return y;
+    return ffn_out;
 }
 
 Tensor TransformerDecoderBlock::backward(const Tensor& grad_output) {

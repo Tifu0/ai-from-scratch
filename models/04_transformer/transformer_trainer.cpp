@@ -11,13 +11,16 @@
 #include "ai/serialization.hpp"
 #include "ai/tokenizer.hpp"
 #include "checkpoint_utils.hpp"
+#include "seed_utils.hpp"
+#include "sequence_task_data.hpp"
+#include "trainer_utils.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <iostream>
 #include <limits>
-#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -61,46 +64,6 @@ void validate_common_options(const ai::SequenceDataset& train_dataset,
         throw std::invalid_argument(
             "TransformerTrainOptions::save_checkpoint_path must not be empty when specified");
     }
-}
-
-std::vector<std::int32_t> extract_target_content(const std::vector<std::int32_t>& raw_target) {
-    std::vector<std::int32_t> content;
-    content.reserve(raw_target.size());
-    for (const std::int32_t tok : raw_target) {
-        if (tok == ai::kBosTokenId || tok == ai::kPadTokenId) {
-            continue;
-        }
-        if (tok == ai::kEosTokenId) {
-            break;
-        }
-        content.push_back(tok);
-    }
-    return content;
-}
-
-std::size_t count_non_ignored_tokens(const ai::IntTensor& labels, std::int32_t ignore_index) {
-    std::size_t count = 0;
-    const std::int32_t* ptr = labels.data();
-    for (std::size_t i = 0; i < labels.numel(); ++i) {
-        if (ptr[i] != ignore_index) {
-            ++count;
-        }
-    }
-    return count;
-}
-
-std::vector<std::size_t> make_indices(std::size_t n) {
-    std::vector<std::size_t> indices(n);
-    std::iota(indices.begin(), indices.end(), std::size_t{0});
-    return indices;
-}
-
-std::vector<std::size_t> slice_batch_indices(const std::vector<std::size_t>& all,
-                                             std::size_t offset,
-                                             std::size_t batch_size) {
-    const std::size_t end = std::min(all.size(), offset + batch_size);
-    return std::vector<std::size_t>(all.begin() + static_cast<std::ptrdiff_t>(offset),
-                                    all.begin() + static_cast<std::ptrdiff_t>(end));
 }
 
 struct CausalBatchTensors {
@@ -155,13 +118,6 @@ void maybe_save_best(ai::Module& model,
     saved_checkpoint = true;
 }
 
-double compute_tok_per_sec(std::size_t active_tokens, double train_seconds) noexcept {
-    if (train_seconds <= 0.0) {
-        return 0.0;
-    }
-    return static_cast<double>(active_tokens) / train_seconds;
-}
-
 }  // namespace
 
 std::vector<CausalDatasetPair> build_causal_samples(const ai::SequenceDataset& dataset) {
@@ -189,7 +145,7 @@ std::vector<CausalDatasetPair> build_causal_samples(const ai::SequenceDataset& d
         if (pair.prompt.empty()) {
             throw std::invalid_argument("build_causal_samples requires non-empty prompt prefix");
         }
-        pair.expected_completion = extract_target_content(sample.target);
+        pair.expected_completion = ai::models::extract_target_content(sample.target);
         pairs.push_back(std::move(pair));
     }
     return pairs;
@@ -210,7 +166,7 @@ TransformerEvalResult evaluate_encoder_decoder(EncoderDecoderTransformer& model,
     ai::NoGradGuard no_grad;
     ai::CrossEntropyLoss loss_fn(ai::Reduction::Sum, ai::kPadTokenId);
 
-    const std::vector<std::size_t> indices = make_indices(dataset.size());
+    const std::vector<std::size_t> indices = ai::models::make_indices(dataset.size());
     const auto bs = static_cast<std::size_t>(batch_size);
     double total_loss = 0.0;
     std::size_t total_tokens = 0;
@@ -218,7 +174,7 @@ TransformerEvalResult evaluate_encoder_decoder(EncoderDecoderTransformer& model,
     std::size_t total_samples = 0;
 
     for (std::size_t offset = 0; offset < indices.size(); offset += bs) {
-        const auto batch_idx = slice_batch_indices(indices, offset, bs);
+        const auto batch_idx = ai::models::slice_batch_indices(indices, offset, bs);
         const ai::PaddedBatch batch =
             dataset.get_batch(batch_idx, ai::kPadTokenId, ai::kPadTokenId);
         const ai::models::DecoderBatchTensors dec = ai::models::split_decoder_targets(batch);
@@ -229,12 +185,12 @@ TransformerEvalResult evaluate_encoder_decoder(EncoderDecoderTransformer& model,
         const ai::Tensor logits =
             model.forward_seq2seq(batch.inputs, batch.padding_mask, dec.dec_inputs, dec_input_mask);
         total_loss += static_cast<double>(loss_fn.forward(logits, dec.dec_labels));
-        total_tokens += count_non_ignored_tokens(dec.dec_labels, ai::kPadTokenId);
+        total_tokens += ai::models::count_non_ignored_tokens(dec.dec_labels, ai::kPadTokenId);
 
         const auto preds = model.decode_greedy(
             batch.inputs, batch.padding_mask, max_decode_len, ai::kBosTokenId, ai::kEosTokenId);
         for (std::size_t b = 0; b < batch_idx.size(); ++b) {
-            if (preds[b] == extract_target_content(dataset.at(batch_idx[b]).target)) {
+            if (preds[b] == ai::models::extract_target_content(dataset.at(batch_idx[b]).target)) {
                 ++exact_matches;
             }
         }
@@ -265,7 +221,7 @@ TransformerEvalResult evaluate_decoder_only(DecoderOnlyTransformer& model,
     ai::NoGradGuard no_grad;
     ai::CrossEntropyLoss loss_fn(ai::Reduction::Sum, ai::kPadTokenId);
 
-    const std::vector<std::size_t> indices = make_indices(pairs.size());
+    const std::vector<std::size_t> indices = ai::models::make_indices(pairs.size());
     const auto bs = static_cast<std::size_t>(batch_size);
     double total_loss = 0.0;
     std::size_t total_tokens = 0;
@@ -273,12 +229,12 @@ TransformerEvalResult evaluate_decoder_only(DecoderOnlyTransformer& model,
     std::size_t total_samples = 0;
 
     for (std::size_t offset = 0; offset < indices.size(); offset += bs) {
-        const auto batch_idx = slice_batch_indices(indices, offset, bs);
+        const auto batch_idx = ai::models::slice_batch_indices(indices, offset, bs);
         const CausalBatchTensors batch = collate_causal_batch(pairs, batch_idx);
 
         const ai::Tensor logits = model.forward_tokens(batch.inputs, batch.input_mask, 0U);
         total_loss += static_cast<double>(loss_fn.forward(logits, batch.labels));
-        total_tokens += count_non_ignored_tokens(batch.labels, ai::kPadTokenId);
+        total_tokens += ai::models::count_non_ignored_tokens(batch.labels, ai::kPadTokenId);
 
         std::vector<std::vector<std::int32_t>> prompts;
         prompts.reserve(batch_idx.size());
@@ -317,23 +273,29 @@ TransformerTrainResult train_encoder_decoder(EncoderDecoderTransformer& model,
     result.history.reserve(static_cast<std::size_t>(options.epochs));
 
     ai::CrossEntropyLoss loss_fn(ai::Reduction::Mean, ai::kPadTokenId);
-    std::mt19937 shuffle_rng(options.seed);
-    std::vector<std::size_t> indices = make_indices(train_dataset.size());
     const auto bs = static_cast<std::size_t>(options.batch_size);
-    const auto params = model.parameters();
+    const auto& params = optimizer.parameters();
 
     for (int epoch = 1; epoch <= options.epochs; ++epoch) {
         const auto epoch_t0 = std::chrono::steady_clock::now();
         model.set_training(true);
-        std::shuffle(indices.begin(), indices.end(), shuffle_rng);
+        const int cumulative_epoch = options.start_epoch + epoch;
+        const std::uint32_t epoch_seed_idx =
+            static_cast<std::uint32_t>(options.start_epoch) + static_cast<std::uint32_t>(epoch);
+        // Reset to identity before shuffling so resuming from epoch k matches continuous training.
+        std::vector<std::size_t> indices = ai::models::make_indices(train_dataset.size());
+        std::mt19937 epoch_rng(ai::models::derive_seed(options.seed, epoch_seed_idx));
+        std::shuffle(indices.begin(), indices.end(), epoch_rng);
 
         double loss_sum = 0.0;
         std::size_t total_tokens = 0;
         double grad_norm_sum = 0.0;
-        std::size_t num_batches = 0;
+        std::size_t finite_grad_batches = 0;
+        std::size_t skipped_steps = 0;
+        float last_lr = optimizer.lr();
 
         for (std::size_t offset = 0; offset < indices.size(); offset += bs) {
-            const auto batch_idx = slice_batch_indices(indices, offset, bs);
+            const auto batch_idx = ai::models::slice_batch_indices(indices, offset, bs);
             const ai::PaddedBatch batch =
                 train_dataset.get_batch(batch_idx, ai::kPadTokenId, ai::kPadTokenId);
             const ai::models::DecoderBatchTensors dec = ai::models::split_decoder_targets(batch);
@@ -341,7 +303,7 @@ TransformerTrainResult train_encoder_decoder(EncoderDecoderTransformer& model,
             const ai::IntTensor dec_input_mask =
                 batch.target_padding_mask.slice(1, 0, t_tgt - 1U).contiguous();
             const std::size_t active_tokens =
-                count_non_ignored_tokens(dec.dec_labels, ai::kPadTokenId);
+                ai::models::count_non_ignored_tokens(dec.dec_labels, ai::kPadTokenId);
 
             optimizer.zero_grad();
             const ai::Tensor logits = model.forward_seq2seq(
@@ -349,30 +311,48 @@ TransformerTrainResult train_encoder_decoder(EncoderDecoderTransformer& model,
             const float batch_loss = loss_fn.forward(logits, dec.dec_labels);
             model.backward_seq2seq(loss_fn.backward());
 
+            bool apply_step = true;
             if (options.clip_norm.has_value()) {
-                grad_norm_sum += ai::clip_grad_norm(params, *options.clip_norm);
+                const double grad_norm = ai::clip_grad_norm(params, *options.clip_norm);
+                if (std::isfinite(grad_norm)) {
+                    grad_norm_sum += grad_norm;
+                    ++finite_grad_batches;
+                } else {
+                    apply_step = false;
+                    ++skipped_steps;
+                }
             }
-            optimizer.step();
-            if (scheduler != nullptr) {
-                scheduler->step();
+            if (apply_step) {
+                last_lr = optimizer.lr();
+                optimizer.step();
+                if (scheduler != nullptr) {
+                    scheduler->step();
+                }
             }
 
             loss_sum += static_cast<double>(batch_loss) * static_cast<double>(active_tokens);
             total_tokens += active_tokens;
-            ++num_batches;
         }
         const auto train_t1 = std::chrono::steady_clock::now();
         const double train_seconds = std::chrono::duration<double>(train_t1 - epoch_t0).count();
 
+        if (skipped_steps > 0U) {
+            std::cerr << "Warning: epoch " << cumulative_epoch << " skipped " << skipped_steps
+                      << " optimizer step(s) due to non-finite gradient norm.\n";
+        }
+
         TransformerEpochMetrics metrics;
-        metrics.epoch = options.start_epoch + epoch;
+        metrics.epoch = cumulative_epoch;
         metrics.train_loss = (total_tokens > 0U)
                                  ? static_cast<float>(loss_sum / static_cast<double>(total_tokens))
                                  : 0.0f;
-        metrics.grad_norm =
-            (num_batches > 0U) ? (grad_norm_sum / static_cast<double>(num_batches)) : 0.0;
-        metrics.lr = optimizer.lr();
-        metrics.tokens_per_sec = compute_tok_per_sec(total_tokens, train_seconds);
+        metrics.grad_norm = (finite_grad_batches > 0U)
+                                ? (grad_norm_sum / static_cast<double>(finite_grad_batches))
+                                : 0.0;
+        metrics.lr = last_lr;
+        // Counts non-pad target tokens in encoder_decoder mode.
+        metrics.tokens_per_sec = ai::models::compute_tok_per_sec(total_tokens, train_seconds);
+        metrics.skipped_steps = skipped_steps;
 
         if (val_dataset != nullptr) {
             const TransformerEvalResult val = evaluate_encoder_decoder(
@@ -424,56 +404,80 @@ TransformerTrainResult train_decoder_only(DecoderOnlyTransformer& model,
     result.history.reserve(static_cast<std::size_t>(options.epochs));
 
     ai::CrossEntropyLoss loss_fn(ai::Reduction::Mean, ai::kPadTokenId);
-    std::mt19937 shuffle_rng(options.seed);
-    std::vector<std::size_t> indices = make_indices(train_pairs.size());
     const auto bs = static_cast<std::size_t>(options.batch_size);
-    const auto params = model.parameters();
+    const auto& params = optimizer.parameters();
 
     for (int epoch = 1; epoch <= options.epochs; ++epoch) {
         const auto epoch_t0 = std::chrono::steady_clock::now();
         model.set_training(true);
-        std::shuffle(indices.begin(), indices.end(), shuffle_rng);
+        const int cumulative_epoch = options.start_epoch + epoch;
+        const std::uint32_t epoch_seed_idx =
+            static_cast<std::uint32_t>(options.start_epoch) + static_cast<std::uint32_t>(epoch);
+        // Reset to identity before shuffling so resuming from epoch k matches continuous training.
+        std::vector<std::size_t> indices = ai::models::make_indices(train_pairs.size());
+        std::mt19937 epoch_rng(ai::models::derive_seed(options.seed, epoch_seed_idx));
+        std::shuffle(indices.begin(), indices.end(), epoch_rng);
 
         double loss_sum = 0.0;
         std::size_t total_tokens = 0;
         double grad_norm_sum = 0.0;
-        std::size_t num_batches = 0;
+        std::size_t finite_grad_batches = 0;
+        std::size_t skipped_steps = 0;
+        float last_lr = optimizer.lr();
 
         for (std::size_t offset = 0; offset < indices.size(); offset += bs) {
-            const auto batch_idx = slice_batch_indices(indices, offset, bs);
+            const auto batch_idx = ai::models::slice_batch_indices(indices, offset, bs);
             const CausalBatchTensors batch = collate_causal_batch(train_pairs, batch_idx);
             const std::size_t active_tokens =
-                count_non_ignored_tokens(batch.labels, ai::kPadTokenId);
+                ai::models::count_non_ignored_tokens(batch.labels, ai::kPadTokenId);
 
             optimizer.zero_grad();
             const ai::Tensor logits = model.forward_tokens(batch.inputs, batch.input_mask, 0U);
             const float batch_loss = loss_fn.forward(logits, batch.labels);
             model.backward_tokens(loss_fn.backward());
 
+            bool apply_step = true;
             if (options.clip_norm.has_value()) {
-                grad_norm_sum += ai::clip_grad_norm(params, *options.clip_norm);
+                const double grad_norm = ai::clip_grad_norm(params, *options.clip_norm);
+                if (std::isfinite(grad_norm)) {
+                    grad_norm_sum += grad_norm;
+                    ++finite_grad_batches;
+                } else {
+                    apply_step = false;
+                    ++skipped_steps;
+                }
             }
-            optimizer.step();
-            if (scheduler != nullptr) {
-                scheduler->step();
+            if (apply_step) {
+                last_lr = optimizer.lr();
+                optimizer.step();
+                if (scheduler != nullptr) {
+                    scheduler->step();
+                }
             }
 
             loss_sum += static_cast<double>(batch_loss) * static_cast<double>(active_tokens);
             total_tokens += active_tokens;
-            ++num_batches;
         }
         const auto train_t1 = std::chrono::steady_clock::now();
         const double train_seconds = std::chrono::duration<double>(train_t1 - epoch_t0).count();
 
+        if (skipped_steps > 0U) {
+            std::cerr << "Warning: epoch " << cumulative_epoch << " skipped " << skipped_steps
+                      << " optimizer step(s) due to non-finite gradient norm.\n";
+        }
+
         TransformerEpochMetrics metrics;
-        metrics.epoch = options.start_epoch + epoch;
+        metrics.epoch = cumulative_epoch;
         metrics.train_loss = (total_tokens > 0U)
                                  ? static_cast<float>(loss_sum / static_cast<double>(total_tokens))
                                  : 0.0f;
-        metrics.grad_norm =
-            (num_batches > 0U) ? (grad_norm_sum / static_cast<double>(num_batches)) : 0.0;
-        metrics.lr = optimizer.lr();
-        metrics.tokens_per_sec = compute_tok_per_sec(total_tokens, train_seconds);
+        metrics.grad_norm = (finite_grad_batches > 0U)
+                                ? (grad_norm_sum / static_cast<double>(finite_grad_batches))
+                                : 0.0;
+        metrics.lr = last_lr;
+        // Counts all non-pad shifted labels of packed `src + <eos> + <bos> + tgt + <eos>`.
+        metrics.tokens_per_sec = ai::models::compute_tok_per_sec(total_tokens, train_seconds);
+        metrics.skipped_steps = skipped_steps;
 
         if (val_dataset != nullptr) {
             const TransformerEvalResult val = evaluate_decoder_only(

@@ -6,7 +6,9 @@
 #include "ai/linear.hpp"
 #include "ai/losses.hpp"
 #include "ai/mha.hpp"
+#include "ai/normalization.hpp"
 #include "ai/optimizers.hpp"
+#include "ai/positional.hpp"
 #include "ai/rnn.hpp"
 #include "ai/sequential.hpp"
 #include "ai/spatial.hpp"
@@ -14,14 +16,21 @@
 #include "ai/transformer.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _OPENMP
@@ -32,13 +41,19 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-double median_ms(std::vector<double>& samples_ms) {
+constexpr std::size_t kLabelWidth = 40;
+constexpr int kDefaultRuns = 3;
+
+double median_ms(std::vector<double> samples_ms) {
     std::sort(samples_ms.begin(), samples_ms.end());
     const std::size_t n = samples_ms.size();
-    if (n % 2 == 1) {
-        return samples_ms[n / 2];
+    if (n == 0U) {
+        return 0.0;
     }
-    return 0.5 * (samples_ms[n / 2 - 1] + samples_ms[n / 2]);
+    if (n % 2U == 1U) {
+        return samples_ms[n / 2U];
+    }
+    return 0.5 * (samples_ms[n / 2U - 1U] + samples_ms[n / 2U]);
 }
 
 template <typename Fn>
@@ -56,6 +71,162 @@ double benchmark_median_ms(int warmup_iters, int timed_iters, Fn&& fn) {
         samples_ms.push_back(elapsed.count());
     }
     return median_ms(samples_ms);
+}
+
+template <typename SetupFn, typename Fn>
+double benchmark_median_ms_with_setup(int warmup_iters, int timed_iters, SetupFn&& setup, Fn&& fn) {
+    for (int i = 0; i < warmup_iters; ++i) {
+        setup();
+        fn();
+    }
+    std::vector<double> samples_ms;
+    samples_ms.reserve(static_cast<std::size_t>(timed_iters));
+    for (int i = 0; i < timed_iters; ++i) {
+        setup();
+        const auto t0 = Clock::now();
+        fn();
+        const auto t1 = Clock::now();
+        const std::chrono::duration<double, std::milli> elapsed = t1 - t0;
+        samples_ms.push_back(elapsed.count());
+    }
+    return median_ms(samples_ms);
+}
+
+enum class MetricKind : std::uint8_t { Flops, Rate };
+
+struct BenchEntry {
+    std::string label;
+    MetricKind kind{MetricKind::Flops};
+    double metric_value{0.0};
+    std::string unit;
+    std::vector<double> run_ms;
+};
+
+class BenchRecorder {
+public:
+    void record_throughput(const std::string& label, double med_ms, double flops) {
+        record(label, MetricKind::Flops, flops, "GFLOPS/s", med_ms);
+    }
+
+    void record_rate(const std::string& label, double med_ms, double numer, const char* unit) {
+        record(label, MetricKind::Rate, numer, unit, med_ms);
+    }
+
+    void print_summary(int runs) const {
+        for (const BenchEntry& entry : entries_) {
+            const double med = median_ms(entry.run_ms);
+            const auto [min_it, max_it] =
+                std::minmax_element(entry.run_ms.begin(), entry.run_ms.end());
+            const double rate = (entry.kind == MetricKind::Flops)
+                                    ? (entry.metric_value / (med * 1e-3)) * 1e-9
+                                    : (entry.metric_value / (med * 1e-3));
+
+            std::cout << std::left << std::setw(static_cast<int>(kLabelWidth)) << entry.label
+                      << std::right << std::setw(10) << std::fixed << std::setprecision(4) << med
+                      << " ms";
+            if (runs > 1) {
+                std::cout << " [" << std::fixed << std::setprecision(4) << *min_it << "-" << *max_it
+                          << "]";
+            }
+            std::cout << " | " << std::setw(9) << std::fixed << std::setprecision(2) << rate << ' '
+                      << entry.unit << '\n';
+        }
+
+        print_conv_speedup("(32,64->128,16)");
+        print_conv_speedup("(16,64->16,56)");
+    }
+
+private:
+    void record(const std::string& label,
+                MetricKind kind,
+                double metric_value,
+                const char* unit,
+                double med_ms) {
+        const auto it = index_by_label_.find(label);
+        if (it == index_by_label_.end()) {
+            index_by_label_.emplace(label, entries_.size());
+            entries_.push_back(BenchEntry{
+                .label = label,
+                .kind = kind,
+                .metric_value = metric_value,
+                .unit = unit,
+                .run_ms = {med_ms},
+            });
+            return;
+        }
+        entries_[it->second].run_ms.push_back(med_ms);
+    }
+
+    [[nodiscard]] std::optional<double> median_for(const std::string& label) const {
+        const auto it = index_by_label_.find(label);
+        if (it == index_by_label_.end()) {
+            return std::nullopt;
+        }
+        return median_ms(entries_[it->second].run_ms);
+    }
+
+    void print_conv_speedup(const std::string& tag) const {
+        const auto fast_fwd = median_for("Conv2D 1x1 fast fwd " + tag);
+        const auto fast_bwd = median_for("Conv2D 1x1 fast bwd " + tag);
+        const auto im2col_fwd = median_for("Conv2D 1x1 im2col fwd " + tag);
+        const auto im2col_bwd = median_for("Conv2D 1x1 im2col bwd " + tag);
+        if (!fast_fwd || !fast_bwd || !im2col_fwd || !im2col_bwd) {
+            return;
+        }
+        std::cout << "Conv2D 1x1 fast-path speedup " << tag << ": fwd=" << std::fixed
+                  << std::setprecision(2) << (*im2col_fwd / *fast_fwd)
+                  << "x, bwd=" << (*im2col_bwd / *fast_bwd) << "x\n";
+    }
+
+    std::vector<BenchEntry> entries_;
+    std::unordered_map<std::string, std::size_t> index_by_label_;
+};
+
+int parse_runs_arg(std::string_view text) {
+    if (text.empty()) {
+        throw std::invalid_argument("--runs requires a positive integer value");
+    }
+    const std::string buf(text);
+    char* end = nullptr;
+    errno = 0;
+    const long val = std::strtol(buf.c_str(), &end, 10);
+    if (errno != 0 || end != buf.c_str() + buf.size() || val < 1L ||
+        val > static_cast<long>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("Invalid --runs value '" + buf + "' (expected integer >= 1)");
+    }
+    return static_cast<int>(val);
+}
+
+struct CliOptions {
+    int runs{kDefaultRuns};
+    bool show_help{false};
+};
+
+CliOptions parse_cli(int argc, char* argv[]) {
+    CliOptions opts;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "-h" || arg == "--help") {
+            opts.show_help = true;
+            return opts;
+        }
+        if (arg == "--runs") {
+            if (i + 1 >= argc) {
+                throw std::invalid_argument("Missing value for --runs");
+            }
+            opts.runs = parse_runs_arg(argv[++i]);
+        } else {
+            throw std::invalid_argument("Unknown argument: " + std::string(arg));
+        }
+    }
+    return opts;
+}
+
+void print_usage(std::string_view program_name) {
+    std::cout << "Usage: " << program_name << " [--runs <N>] [-h|--help]\n"
+              << "  --runs <N>   Number of full benchmark sweeps for median reporting "
+                 "(default: "
+              << kDefaultRuns << ", must be >= 1)\n";
 }
 
 ai::Tensor make_random_tensor(const ai::TensorShape& shape, std::uint32_t seed) {
@@ -88,19 +259,6 @@ double touch_tensor(const ai::Tensor& t) noexcept {
     return static_cast<double>(data[0]) + static_cast<double>(data[t.numel() - 1]);
 }
 
-void print_throughput_row(const std::string& label, double med_ms, double flops) {
-    const double gflops = (flops / (med_ms * 1e-3)) * 1e-9;
-    std::cout << std::left << std::setw(38) << label << std::right << std::setw(10) << std::fixed
-              << std::setprecision(4) << med_ms << " ms | " << std::setw(8) << std::fixed
-              << std::setprecision(2) << gflops << " GFLOPS/s\n";
-}
-
-void print_rate_row(const std::string& label, double med_ms, double rate, const char* unit) {
-    std::cout << std::left << std::setw(38) << label << std::right << std::setw(10) << std::fixed
-              << std::setprecision(4) << med_ms << " ms | " << std::setw(8) << std::fixed
-              << std::setprecision(2) << rate << ' ' << unit << '\n';
-}
-
 ai::IntTensor make_padding_mask(std::size_t batch, std::size_t seq_len, std::uint32_t seed) {
     ai::IntTensor mask(ai::TensorShape({batch, seq_len}), 0);
     std::mt19937 rng(seed);
@@ -115,7 +273,7 @@ ai::IntTensor make_padding_mask(std::size_t batch, std::size_t seq_len, std::uin
     return mask;
 }
 
-double bench_embedding() {
+double bench_embedding(BenchRecorder& recorder) {
     double sink = 0.0;
     constexpr std::size_t kVocab = 10000;
     constexpr std::size_t kDim = 128;
@@ -141,25 +299,23 @@ double bench_embedding() {
     // Warm forward cache once before timing backward.
     static_cast<void>(emb.forward(ids));
 
-    const double total_tokens = static_cast<double>(kBatch * kSeq);
+    const double total_mtok = static_cast<double>(kBatch * kSeq) * 1e-6;
     const double fwd_ms = benchmark_median_ms(10, 40, [&]() {
         const ai::Tensor y = emb.forward(ids);
         sink += touch_tensor(y);
     });
-    print_rate_row(
-        "Emb fwd (64x32, V=10k, D=128)", fwd_ms, (total_tokens / (fwd_ms * 1e-3)) * 1e-6, "Mtok/s");
+    recorder.record_rate("Emb fwd (64x32, V=10k, D=128)", fwd_ms, total_mtok, "Mtok/s");
 
     const double bwd_ms = benchmark_median_ms(10, 40, [&]() {
         emb.zero_grad();
         emb.backward(dy);
         sink += touch_tensor(emb.weight().grad);
     });
-    print_rate_row(
-        "Emb bwd (64x32, V=10k, D=128)", bwd_ms, (total_tokens / (bwd_ms * 1e-3)) * 1e-6, "Mtok/s");
+    recorder.record_rate("Emb bwd (64x32, V=10k, D=128)", bwd_ms, total_mtok, "Mtok/s");
     return sink;
 }
 
-double bench_recurrent() {
+double bench_recurrent(BenchRecorder& recorder) {
     double sink = 0.0;
     constexpr std::size_t kBatch = 32;
     constexpr std::size_t kSeq = 32;
@@ -181,14 +337,14 @@ double bench_recurrent() {
             const ai::RNNOutput out = gru.forward_seq(x);
             sink += touch_tensor(out.output) + touch_tensor(out.h_n);
         });
-        print_throughput_row("GRU fwd_seq (32,32,64->128)", fwd_ms, 3.0 * gate_base_flops);
+        recorder.record_throughput("GRU fwd_seq (32,32,64->128)", fwd_ms, 3.0 * gate_base_flops);
 
         const double bwd_ms = benchmark_median_ms(3, 10, [&]() {
             gru.zero_grad();
             const ai::Tensor dx = gru.backward(dy);
             sink += touch_tensor(dx);
         });
-        print_throughput_row("GRU bwd (32,32,64->128)", bwd_ms, 6.0 * gate_base_flops);
+        recorder.record_throughput("GRU bwd (32,32,64->128)", bwd_ms, 6.0 * gate_base_flops);
     }
 
     {
@@ -201,20 +357,20 @@ double bench_recurrent() {
             sink +=
                 touch_tensor(out.output) + touch_tensor(out.state.h) + touch_tensor(out.state.c);
         });
-        print_throughput_row("LSTM fwd_seq (32,32,64->128)", fwd_ms, 4.0 * gate_base_flops);
+        recorder.record_throughput("LSTM fwd_seq (32,32,64->128)", fwd_ms, 4.0 * gate_base_flops);
 
         const double bwd_ms = benchmark_median_ms(3, 10, [&]() {
             lstm.zero_grad();
             const ai::Tensor dx = lstm.backward(dy);
             sink += touch_tensor(dx);
         });
-        print_throughput_row("LSTM bwd (32,32,64->128)", bwd_ms, 8.0 * gate_base_flops);
+        recorder.record_throughput("LSTM bwd (32,32,64->128)", bwd_ms, 8.0 * gate_base_flops);
     }
 
     return sink;
 }
 
-double bench_attention() {
+double bench_attention(BenchRecorder& recorder) {
     double sink = 0.0;
     constexpr std::size_t kBatch = 64;
     constexpr std::size_t kSrcLen = 32;
@@ -244,7 +400,7 @@ double bench_attention() {
             const ai::AttentionOutput out = attn.forward(query, keys, values, pad_mask);
             sink += touch_tensor(out.context) + touch_tensor(out.weights);
         });
-        print_throughput_row("Bahdanau fwd mask (64,32,128)", fwd_ms, fwd_flops);
+        recorder.record_throughput("Bahdanau fwd mask (64,32,128)", fwd_ms, fwd_flops);
 
         const double bwd_ms = benchmark_median_ms(5, 20, [&]() {
             attn.zero_grad();
@@ -252,7 +408,7 @@ double bench_attention() {
             sink += touch_tensor(grads.grad_query) + touch_tensor(grads.grad_keys) +
                     touch_tensor(grads.grad_values);
         });
-        print_throughput_row("Bahdanau bwd mask (64,32,128)", bwd_ms, 2.0 * fwd_flops);
+        recorder.record_throughput("Bahdanau bwd mask (64,32,128)", bwd_ms, 2.0 * fwd_flops);
     }
 
     {
@@ -267,7 +423,7 @@ double bench_attention() {
             const ai::AttentionOutput out = attn.forward(query, keys, values, pad_mask);
             sink += touch_tensor(out.context) + touch_tensor(out.weights);
         });
-        print_throughput_row("LuongDot fwd mask (64,32,128)", fwd_ms, fwd_flops);
+        recorder.record_throughput("LuongDot fwd mask (64,32,128)", fwd_ms, fwd_flops);
 
         const double bwd_ms = benchmark_median_ms(10, 40, [&]() {
             attn.zero_grad();
@@ -275,7 +431,7 @@ double bench_attention() {
             sink += touch_tensor(grads.grad_query) + touch_tensor(grads.grad_keys) +
                     touch_tensor(grads.grad_values);
         });
-        print_throughput_row("LuongDot bwd mask (64,32,128)", bwd_ms, 2.0 * fwd_flops);
+        recorder.record_throughput("LuongDot bwd mask (64,32,128)", bwd_ms, 2.0 * fwd_flops);
     }
 
     {
@@ -290,7 +446,7 @@ double bench_attention() {
             const ai::AttentionOutput out = attn.forward(query, keys, values, pad_mask);
             sink += touch_tensor(out.context) + touch_tensor(out.weights);
         });
-        print_throughput_row("LuongGen fwd mask (64,32,128)", fwd_ms, fwd_flops);
+        recorder.record_throughput("LuongGen fwd mask (64,32,128)", fwd_ms, fwd_flops);
 
         const double bwd_ms = benchmark_median_ms(10, 40, [&]() {
             attn.zero_grad();
@@ -298,13 +454,16 @@ double bench_attention() {
             sink += touch_tensor(grads.grad_query) + touch_tensor(grads.grad_keys) +
                     touch_tensor(grads.grad_values);
         });
-        print_throughput_row("LuongGen bwd mask (64,32,128)", bwd_ms, 2.0 * fwd_flops);
+        recorder.record_throughput("LuongGen bwd mask (64,32,128)", bwd_ms, 2.0 * fwd_flops);
     }
 
     return sink;
 }
 
-double bench_linear(std::size_t batch, std::size_t in_dim, std::size_t out_dim) {
+double bench_linear(BenchRecorder& recorder,
+                    std::size_t batch,
+                    std::size_t in_dim,
+                    std::size_t out_dim) {
     double sink = 0.0;
     ai::Linear layer(static_cast<Eigen::Index>(in_dim),
                      static_cast<Eigen::Index>(out_dim),
@@ -332,18 +491,19 @@ double bench_linear(std::size_t batch, std::size_t in_dim, std::size_t out_dim) 
         const ai::Tensor y = layer.forward(x);
         sink += touch_tensor(y);
     });
-    print_throughput_row("Linear fwd " + shape_tag, fwd_ms, fwd_flops);
+    recorder.record_throughput("Linear fwd " + shape_tag, fwd_ms, fwd_flops);
 
     const double bwd_ms = benchmark_median_ms(10, 40, [&]() {
         layer.zero_grad();
         const ai::Tensor dx = layer.backward(dy);
         sink += touch_tensor(dx);
     });
-    print_throughput_row("Linear bwd " + shape_tag, bwd_ms, bwd_flops);
+    recorder.record_throughput("Linear bwd " + shape_tag, bwd_ms, bwd_flops);
     return sink;
 }
 
-double bench_batched_matmul_3d(std::size_t b, std::size_t m, std::size_t k, std::size_t n) {
+double bench_batched_matmul_3d(
+    BenchRecorder& recorder, std::size_t b, std::size_t m, std::size_t k, std::size_t n) {
     double sink = 0.0;
     const ai::Tensor lhs = make_random_tensor(ai::TensorShape({b, m, k}), 201U);
     const ai::Tensor rhs = make_random_tensor(ai::TensorShape({b, k, n}), 202U);
@@ -355,12 +515,16 @@ double bench_batched_matmul_3d(std::size_t b, std::size_t m, std::size_t k, std:
         const ai::Tensor out = ai::batched_matmul(lhs, rhs);
         sink += touch_tensor(out);
     });
-    print_throughput_row(label, ms, flops);
+    recorder.record_throughput(label, ms, flops);
     return sink;
 }
 
-double bench_batched_matmul_4d(
-    std::size_t b, std::size_t h, std::size_t m, std::size_t k, std::size_t n) {
+double bench_batched_matmul_4d(BenchRecorder& recorder,
+                               std::size_t b,
+                               std::size_t h,
+                               std::size_t m,
+                               std::size_t k,
+                               std::size_t n) {
     double sink = 0.0;
     const ai::Tensor lhs = make_random_tensor(ai::TensorShape({b, h, m, k}), 301U);
     const ai::Tensor rhs = make_random_tensor(ai::TensorShape({b, h, k, n}), 302U);
@@ -372,11 +536,11 @@ double bench_batched_matmul_4d(
         const ai::Tensor out = ai::batched_matmul(lhs, rhs);
         sink += touch_tensor(out);
     });
-    print_throughput_row(label, ms, flops);
+    recorder.record_throughput(label, ms, flops);
     return sink;
 }
 
-double bench_mlp_epoch() {
+double bench_mlp_epoch(BenchRecorder& recorder) {
     constexpr std::size_t kSamples = 4096;
     constexpr std::size_t kIn = 784;
     constexpr std::size_t kHidden1 = 256;
@@ -428,15 +592,12 @@ double bench_mlp_epoch() {
         sink += epoch_loss;
     });
 
-    const double epochs_per_sec = 1000.0 / epoch_ms;
-    std::cout << std::left << std::setw(38) << "MLP epoch (N=4096, B=64, AdamW)" << std::right
-              << std::setw(10) << std::fixed << std::setprecision(4) << epoch_ms << " ms | "
-              << std::setw(8) << std::fixed << std::setprecision(2) << epochs_per_sec
-              << " epochs/s\n";
+    recorder.record_rate("MLP epoch (N=4096, B=64, AdamW)", epoch_ms, 1.0, "epochs/s");
     return sink;
 }
 
-double bench_conv2d_1x1_vs_im2col(std::size_t batch,
+double bench_conv2d_1x1_vs_im2col(BenchRecorder& recorder,
+                                  std::size_t batch,
                                   std::size_t c_in,
                                   std::size_t c_out,
                                   std::size_t h,
@@ -469,14 +630,14 @@ double bench_conv2d_1x1_vs_im2col(std::size_t batch,
         const ai::Tensor y = conv_fast.forward(x);
         sink += touch_tensor(y);
     });
-    print_throughput_row("Conv2D 1x1 fast fwd " + tag, fast_fwd_ms, 2.0 * macs + bias_ops);
+    recorder.record_throughput("Conv2D 1x1 fast fwd " + tag, fast_fwd_ms, 2.0 * macs + bias_ops);
 
     const double fast_bwd_ms = benchmark_median_ms(warmup, iters, [&]() {
         conv_fast.zero_grad();
         const ai::Tensor dx = conv_fast.backward(dy);
         sink += touch_tensor(dx);
     });
-    print_throughput_row("Conv2D 1x1 fast bwd " + tag, fast_bwd_ms, 4.0 * macs + bias_ops);
+    recorder.record_throughput("Conv2D 1x1 fast bwd " + tag, fast_bwd_ms, 4.0 * macs + bias_ops);
 
     ai::Tensor workspace;
     ai::detail::Conv2DBackwardWorkspace grad_workspace;
@@ -495,7 +656,8 @@ double bench_conv2d_1x1_vs_im2col(std::size_t batch,
                                                                workspace);
         sink += touch_tensor(y);
     });
-    print_throughput_row("Conv2D 1x1 im2col fwd " + tag, im2col_fwd_ms, 2.0 * macs + bias_ops);
+    recorder.record_throughput(
+        "Conv2D 1x1 im2col fwd " + tag, im2col_fwd_ms, 2.0 * macs + bias_ops);
 
     const double im2col_bwd_ms = benchmark_median_ms(warmup, iters, [&]() {
         dw.fill(0.0f);
@@ -512,15 +674,13 @@ double bench_conv2d_1x1_vs_im2col(std::size_t batch,
                                                                  &grad_workspace);
         sink += touch_tensor(dx);
     });
-    print_throughput_row("Conv2D 1x1 im2col bwd " + tag, im2col_bwd_ms, 4.0 * macs + bias_ops);
+    recorder.record_throughput(
+        "Conv2D 1x1 im2col bwd " + tag, im2col_bwd_ms, 4.0 * macs + bias_ops);
 
-    std::cout << "Conv2D 1x1 fast-path speedup " << tag << ": fwd=" << std::fixed
-              << std::setprecision(2) << (im2col_fwd_ms / fast_fwd_ms)
-              << "x, bwd=" << (im2col_bwd_ms / fast_bwd_ms) << "x\n";
     return sink;
 }
 
-double bench_conv2d() {
+double bench_conv2d(BenchRecorder& recorder) {
     double sink = 0.0;
     constexpr std::size_t kBatch = 32;
     constexpr std::size_t kH = 16;
@@ -550,51 +710,58 @@ double bench_conv2d() {
             const ai::Tensor y = conv.forward(x);
             sink += touch_tensor(y);
         });
-        print_throughput_row("Conv2D 3x3 im2col fwd (32,32->64,16)", fwd_ms, 2.0 * macs + bias_ops);
+        recorder.record_throughput(
+            "Conv2D 3x3 im2col fwd (32,32->64,16)", fwd_ms, 2.0 * macs + bias_ops);
 
         const double bwd_ms = benchmark_median_ms(5, 20, [&]() {
             conv.zero_grad();
             const ai::Tensor dx = conv.backward(dy);
             sink += touch_tensor(dx);
         });
-        print_throughput_row("Conv2D 3x3 im2col bwd (32,32->64,16)", bwd_ms, 4.0 * macs + bias_ops);
+        recorder.record_throughput(
+            "Conv2D 3x3 im2col bwd (32,32->64,16)", bwd_ms, 4.0 * macs + bias_ops);
     }
 
     // Existing 1x1 direct-GEMM fast-path vs explicit im2col case (traceability).
-    sink += bench_conv2d_1x1_vs_im2col(kBatch, 64, 128, kH, kW, 10, 40, 601U);
+    sink += bench_conv2d_1x1_vs_im2col(recorder, kBatch, 64, 128, kH, kW, 10, 40, 601U);
 
     // High-spatial-resolution ResNet-style channel reduction (S=56x56) where im2col penalizes.
-    sink += bench_conv2d_1x1_vs_im2col(16, 64, 16, 56, 56, 5, 20, 701U);
+    sink += bench_conv2d_1x1_vs_im2col(recorder, 16, 64, 16, 56, 56, 5, 20, 701U);
     return sink;
 }
 
-double bench_mha() {
+double bench_mha_shape(BenchRecorder& recorder,
+                       std::size_t batch,
+                       std::size_t seq_len,
+                       std::size_t dim,
+                       std::size_t heads,
+                       bool include_nograd,
+                       std::uint32_t seed_base) {
     double sink = 0.0;
-    constexpr std::size_t kBatch = 8;
-    constexpr std::size_t kSeq = 64;
-    constexpr std::size_t kDim = 256;
-    constexpr std::size_t kHeads = 8;
-    constexpr std::size_t kHeadDim = kDim / kHeads;
+    const std::size_t head_dim = dim / heads;
+    const ai::Tensor x = make_random_tensor(ai::TensorShape({batch, seq_len, dim}), seed_base);
+    const ai::Tensor dy =
+        make_random_tensor(ai::TensorShape({batch, seq_len, dim}), seed_base + 1U);
 
-    const ai::Tensor x = make_random_tensor(ai::TensorShape({kBatch, kSeq, kDim}), 1101U);
-    const ai::Tensor dy = make_random_tensor(ai::TensorShape({kBatch, kSeq, kDim}), 1102U);
-    const double b = static_cast<double>(kBatch);
-    const double t = static_cast<double>(kSeq);
-    const double d = static_cast<double>(kDim);
-    const double h = static_cast<double>(kHeads);
-    const double dk = static_cast<double>(kHeadDim);
+    const double b = static_cast<double>(batch);
+    const double t = static_cast<double>(seq_len);
+    const double d = static_cast<double>(dim);
+    const double h = static_cast<double>(heads);
+    const double dk = static_cast<double>(head_dim);
+    const std::string shape_suffix =
+        "(" + std::to_string(batch) + "," + std::to_string(seq_len) + "," + std::to_string(dim);
 
-    for (std::size_t kv_heads : {kHeads, std::size_t{2}}) {
+    for (std::size_t kv_heads : {heads, std::size_t{2}}) {
         const double h_kv = static_cast<double>(kv_heads);
         ai::MultiHeadAttention mha(ai::MultiHeadAttentionConfig{
-            .embed_dim = static_cast<Eigen::Index>(kDim),
-            .n_heads = static_cast<Eigen::Index>(kHeads),
+            .embed_dim = static_cast<Eigen::Index>(dim),
+            .n_heads = static_cast<Eigen::Index>(heads),
             .n_kv_heads = static_cast<Eigen::Index>(kv_heads),
             .is_causal = true,
             .use_bias = false,
             .use_rope = true,
-            .rope_max_seq_len = static_cast<Eigen::Index>(kSeq),
-            .seed = 1111U + static_cast<std::uint32_t>(kv_heads),
+            .rope_max_seq_len = static_cast<Eigen::Index>(seq_len),
+            .seed = seed_base + 10U + static_cast<std::uint32_t>(kv_heads),
         });
         static_cast<void>(mha.forward(x));
 
@@ -603,27 +770,267 @@ double bench_mha() {
         // Causal attention evaluates roughly half of the (T x T) score and context pairs.
         const double attn_flops = 2.0 * b * h * t * t * dk;
         const double fwd_flops = proj_flops + attn_flops;
-        const std::string tag = (kv_heads == kHeads) ? "MHA causal RoPE (8,64,256,H=8)"
-                                                     : "GQA causal RoPE (8,64,256,H=8/2)";
+        const std::string tag =
+            (kv_heads == heads)
+                ? ("MHA causal RoPE " + shape_suffix + ",H=" + std::to_string(heads) + ")")
+                : ("GQA causal RoPE " + shape_suffix + ",H=" + std::to_string(heads) + "/" +
+                   std::to_string(kv_heads) + ")");
 
         const double fwd_ms = benchmark_median_ms(5, 20, [&]() {
             const ai::Tensor y = mha.forward(x);
             sink += touch_tensor(y);
         });
-        print_throughput_row(tag + " fwd", fwd_ms, fwd_flops);
+        recorder.record_throughput(tag + " fwd", fwd_ms, fwd_flops);
 
-        const double bwd_ms = benchmark_median_ms(5, 20, [&]() {
-            mha.zero_grad();
-            const ai::Tensor dx = mha.backward(dy);
-            sink += touch_tensor(dx);
-        });
-        print_throughput_row(tag + " bwd", bwd_ms, 2.0 * fwd_flops);
+        const double bwd_ms = benchmark_median_ms_with_setup(
+            5,
+            20,
+            [&]() { mha.zero_grad(); },
+            [&]() {
+                const ai::Tensor dx = mha.backward(dy);
+                sink += touch_tensor(dx);
+            });
+        recorder.record_throughput(tag + " bwd", bwd_ms, 2.0 * fwd_flops);
+
+        if (include_nograd) {
+            const std::string ng_tag =
+                (kv_heads == heads)
+                    ? ("MHA prefill NoGrad " + shape_suffix + ",H=" + std::to_string(heads) + ")")
+                    : ("GQA prefill NoGrad " + shape_suffix + ",H=" + std::to_string(heads) + "/" +
+                       std::to_string(kv_heads) + ")");
+            const double ng_ms = benchmark_median_ms(5, 20, [&]() {
+                ai::NoGradGuard guard;
+                const ai::Tensor y = mha.forward(x);
+                sink += touch_tensor(y);
+            });
+            recorder.record_throughput(ng_tag, ng_ms, fwd_flops);
+        }
     }
 
     return sink;
 }
 
-double bench_transformer_decoder_block() {
+double bench_mha(BenchRecorder& recorder) {
+    double sink = 0.0;
+    // Existing Phase 4 shape (traceability; zero_grad moved outside backward timing).
+    sink += bench_mha_shape(recorder, 8, 64, 256, 8, false, 1101U);
+    // Long-sequence shape with NoGradGuard prefill comparison.
+    sink += bench_mha_shape(recorder, 2, 256, 256, 8, true, 1301U);
+    return sink;
+}
+
+double bench_sdpa_long_and_inference(BenchRecorder& recorder) {
+    double sink = 0.0;
+    constexpr std::size_t kBatch = 2;
+    constexpr std::size_t kHeads = 8;
+    constexpr std::size_t kKvHeads = 2;
+    constexpr std::size_t kSeq = 256;
+    constexpr std::size_t kMaxCacheLen = 512;
+    constexpr std::size_t kHeadDim = 32;
+
+    const double b = static_cast<double>(kBatch);
+    const double h = static_cast<double>(kHeads);
+    const double t = static_cast<double>(kSeq);
+    const double dk = static_cast<double>(kHeadDim);
+
+    ai::ScaledDotProductAttention sdpa(0.0f, 1401U);
+
+    // Long-sequence causal SDPA prefill (grad-enabled fwd/bwd + NoGradGuard fused online path).
+    {
+        const ai::Tensor q =
+            make_random_tensor(ai::TensorShape({kBatch, kHeads, kSeq, kHeadDim}), 1411U);
+        const ai::Tensor k =
+            make_random_tensor(ai::TensorShape({kBatch, kHeads, kSeq, kHeadDim}), 1412U);
+        const ai::Tensor v =
+            make_random_tensor(ai::TensorShape({kBatch, kHeads, kSeq, kHeadDim}), 1413U);
+        const ai::Tensor dy =
+            make_random_tensor(ai::TensorShape({kBatch, kHeads, kSeq, kHeadDim}), 1414U);
+
+        // Causal attention evaluates roughly half of the (T x T) score and context pairs.
+        const double causal_flops = 2.0 * b * h * t * t * dk;
+        static_cast<void>(sdpa.forward(q, k, v, true, std::nullopt, 0U, false));
+
+        const double fwd_ms = benchmark_median_ms(5, 20, [&]() {
+            const ai::SDPAOutput out = sdpa.forward(q, k, v, true, std::nullopt, 0U, false);
+            sink += touch_tensor(out.output);
+        });
+        recorder.record_throughput("SDPA causal fwd (2,8,256,32)", fwd_ms, causal_flops);
+
+        const double bwd_ms = benchmark_median_ms(5, 20, [&]() {
+            const ai::SDPABackward grads = sdpa.backward(dy);
+            sink += touch_tensor(grads.grad_query) + touch_tensor(grads.grad_key) +
+                    touch_tensor(grads.grad_value);
+        });
+        recorder.record_throughput("SDPA causal bwd (2,8,256,32)", bwd_ms, 2.0 * causal_flops);
+
+        const double ng_ms = benchmark_median_ms(5, 20, [&]() {
+            ai::NoGradGuard guard;
+            const ai::SDPAOutput out = sdpa.forward(q, k, v, true, std::nullopt, 0U, false);
+            sink += touch_tensor(out.output);
+        });
+        recorder.record_throughput("SDPA prefill NoGrad (2,8,256,32)", ng_ms, causal_flops);
+    }
+
+    // Autoregressive decode under NoGradGuard: T_q=1 against T_k=256 (contiguous vs H3 strided).
+    {
+        const ai::Tensor q_dec =
+            make_random_tensor(ai::TensorShape({kBatch, kHeads, 1U, kHeadDim}), 1421U);
+        // Full causal window is visible at query_position_offset = T_k - 1.
+        const double decode_flops = 4.0 * b * h * t * dk;
+
+        for (std::size_t kv_heads : {kHeads, kKvHeads}) {
+            const ai::Tensor k_buf =
+                make_random_tensor(ai::TensorShape({kBatch, kv_heads, kMaxCacheLen, kHeadDim}),
+                                   1430U + static_cast<std::uint32_t>(kv_heads));
+            const ai::Tensor v_buf =
+                make_random_tensor(ai::TensorShape({kBatch, kv_heads, kMaxCacheLen, kHeadDim}),
+                                   1440U + static_cast<std::uint32_t>(kv_heads));
+            const ai::Tensor k_strided = k_buf.slice(2U, 0U, kSeq);
+            const ai::Tensor v_strided = v_buf.slice(2U, 0U, kSeq);
+            if (k_strided.is_contiguous() || v_strided.is_contiguous()) {
+                throw std::logic_error("Expected non-contiguous H3 KVCache-style slice view");
+            }
+            const ai::Tensor k_contig = k_strided.contiguous();
+            const ai::Tensor v_contig = v_strided.contiguous();
+
+            const std::string tag_c = (kv_heads == kHeads) ? "SDPA dec contig NoGrad (2,8,1->256)"
+                                                           : "SDPA dec GQA contig (2,8/2,1->256)";
+            const std::string tag_s = (kv_heads == kHeads) ? "SDPA dec strided NoGrad (2,8,1->256)"
+                                                           : "SDPA dec GQA strided (2,8/2,1->256)";
+
+            const double contig_ms = benchmark_median_ms(10, 40, [&]() {
+                ai::NoGradGuard guard;
+                const ai::SDPAOutput out =
+                    sdpa.forward(q_dec, k_contig, v_contig, true, std::nullopt, kSeq - 1U, false);
+                sink += touch_tensor(out.output);
+            });
+            recorder.record_throughput(tag_c, contig_ms, decode_flops);
+
+            const double strided_ms = benchmark_median_ms(10, 40, [&]() {
+                ai::NoGradGuard guard;
+                const ai::SDPAOutput out =
+                    sdpa.forward(q_dec, k_strided, v_strided, true, std::nullopt, kSeq - 1U, false);
+                sink += touch_tensor(out.output);
+            });
+            recorder.record_throughput(tag_s, strided_ms, decode_flops);
+        }
+    }
+
+    return sink;
+}
+
+double bench_phase4_primitives(BenchRecorder& recorder) {
+    double sink = 0.0;
+    constexpr std::size_t kBatch = 8;
+    constexpr std::size_t kSeq = 64;
+    constexpr std::size_t kDim = 256;
+    constexpr std::size_t kHeads = 8;
+    constexpr std::size_t kHeadDim = kDim / kHeads;
+    constexpr std::size_t kFfnDim = 688;
+
+    const ai::Tensor x = make_random_tensor(ai::TensorShape({kBatch, kSeq, kDim}), 1501U);
+    const ai::Tensor dy = make_random_tensor(ai::TensorShape({kBatch, kSeq, kDim}), 1502U);
+    const double total_mtok = static_cast<double>(kBatch * kSeq) * 1e-6;
+
+    // LayerNorm (8, 64, 256).
+    {
+        ai::LayerNorm ln(static_cast<Eigen::Index>(kDim));
+        static_cast<void>(ln.forward(x));
+
+        const double fwd_ms = benchmark_median_ms(10, 40, [&]() {
+            const ai::Tensor y = ln.forward(x);
+            sink += touch_tensor(y);
+        });
+        recorder.record_rate("LayerNorm (8,64,256) fwd", fwd_ms, total_mtok, "Mtok/s");
+
+        const double bwd_ms = benchmark_median_ms_with_setup(
+            10,
+            40,
+            [&]() { ln.zero_grad(); },
+            [&]() {
+                const ai::Tensor dx = ln.backward(dy);
+                sink += touch_tensor(dx);
+            });
+        recorder.record_rate("LayerNorm (8,64,256) bwd", bwd_ms, total_mtok, "Mtok/s");
+    }
+
+    // RMSNorm (8, 64, 256).
+    {
+        ai::RMSNorm rms(static_cast<Eigen::Index>(kDim));
+        static_cast<void>(rms.forward(x));
+
+        const double fwd_ms = benchmark_median_ms(10, 40, [&]() {
+            const ai::Tensor y = rms.forward(x);
+            sink += touch_tensor(y);
+        });
+        recorder.record_rate("RMSNorm (8,64,256) fwd", fwd_ms, total_mtok, "Mtok/s");
+
+        const double bwd_ms = benchmark_median_ms_with_setup(
+            10,
+            40,
+            [&]() { rms.zero_grad(); },
+            [&]() {
+                const ai::Tensor dx = rms.backward(dy);
+                sink += touch_tensor(dx);
+            });
+        recorder.record_rate("RMSNorm (8,64,256) bwd", bwd_ms, total_mtok, "Mtok/s");
+    }
+
+    // RoPE (8, 8, 64, 32) — stateless, same element count as (8, 64, 256).
+    {
+        const ai::Tensor q =
+            make_random_tensor(ai::TensorShape({kBatch, kHeads, kSeq, kHeadDim}), 1511U);
+        const ai::Tensor dq =
+            make_random_tensor(ai::TensorShape({kBatch, kHeads, kSeq, kHeadDim}), 1512U);
+        const ai::RotaryPositionalEmbedding rope(static_cast<Eigen::Index>(kHeadDim),
+                                                 static_cast<Eigen::Index>(kSeq));
+
+        const double fwd_ms = benchmark_median_ms(10, 40, [&]() {
+            const ai::Tensor y = rope.forward(q, 0U);
+            sink += touch_tensor(y);
+        });
+        recorder.record_rate("RoPE (8,8,64,32) fwd", fwd_ms, total_mtok, "Mtok/s");
+
+        const double bwd_ms = benchmark_median_ms(10, 40, [&]() {
+            const ai::Tensor dx = rope.backward(dq, 0U);
+            sink += touch_tensor(dx);
+        });
+        recorder.record_rate("RoPE (8,8,64,32) bwd", bwd_ms, total_mtok, "Mtok/s");
+    }
+
+    // SwiGLU (8, 64, 256 -> 688).
+    {
+        ai::SwiGLU swiglu(static_cast<Eigen::Index>(kDim),
+                          static_cast<Eigen::Index>(kFfnDim),
+                          1521U,
+                          0.0f,
+                          false);
+        static_cast<void>(swiglu.forward(x));
+
+        // Three linear projections (fc_gate, fc_up, fc_down): 6 * B * T * D * d_ff FLOPs fwd.
+        const double fwd_flops = 6.0 * static_cast<double>(kBatch) * static_cast<double>(kSeq) *
+                                 static_cast<double>(kDim) * static_cast<double>(kFfnDim);
+        const double fwd_ms = benchmark_median_ms(5, 20, [&]() {
+            const ai::Tensor y = swiglu.forward(x);
+            sink += touch_tensor(y);
+        });
+        recorder.record_throughput("SwiGLU (8,64,256->688) fwd", fwd_ms, fwd_flops);
+
+        const double bwd_ms = benchmark_median_ms_with_setup(
+            5,
+            20,
+            [&]() { swiglu.zero_grad(); },
+            [&]() {
+                const ai::Tensor dx = swiglu.backward(dy);
+                sink += touch_tensor(dx);
+            });
+        recorder.record_throughput("SwiGLU (8,64,256->688) bwd", bwd_ms, 2.0 * fwd_flops);
+    }
+
+    return sink;
+}
+
+double bench_transformer_decoder_block(BenchRecorder& recorder) {
     double sink = 0.0;
     constexpr std::size_t kBatch = 8;
     constexpr std::size_t kSeq = 64;
@@ -650,58 +1057,105 @@ double bench_transformer_decoder_block() {
     });
     static_cast<void>(block.forward(x));
 
-    const double total_tokens = static_cast<double>(kBatch * kSeq);
+    const double total_ktok = static_cast<double>(kBatch * kSeq) * 1e-3;
     const double fwd_ms = benchmark_median_ms(5, 20, [&]() {
         const ai::Tensor y = block.forward(x);
         sink += touch_tensor(y);
     });
-    print_rate_row("DecBlk RMS+RoPE+GQA+SwiGLU fwd",
-                   fwd_ms,
-                   (total_tokens / (fwd_ms * 1e-3)) * 1e-3,
-                   "ktok/s");
+    recorder.record_rate("DecBlk RMS+RoPE+GQA+SwiGLU fwd", fwd_ms, total_ktok, "ktok/s");
 
-    const double bwd_ms = benchmark_median_ms(5, 20, [&]() {
-        block.zero_grad();
-        const ai::Tensor dx = block.backward(dy);
-        sink += touch_tensor(dx);
+    const double bwd_ms = benchmark_median_ms_with_setup(
+        5,
+        20,
+        [&]() { block.zero_grad(); },
+        [&]() {
+            const ai::Tensor dx = block.backward(dy);
+            sink += touch_tensor(dx);
+        });
+    recorder.record_rate("DecBlk RMS+RoPE+GQA+SwiGLU bwd", bwd_ms, total_ktok, "ktok/s");
+
+    const double ng_ms = benchmark_median_ms(5, 20, [&]() {
+        ai::NoGradGuard guard;
+        const ai::Tensor y = block.forward(x);
+        sink += touch_tensor(y);
     });
-    print_rate_row("DecBlk RMS+RoPE+GQA+SwiGLU bwd",
-                   bwd_ms,
-                   (total_tokens / (bwd_ms * 1e-3)) * 1e-3,
-                   "ktok/s");
+    recorder.record_rate("DecBlk RMS+RoPE+GQA+SwiGLU NoGrad", ng_ms, total_ktok, "ktok/s");
     return sink;
+}
+
+double run_all_benchmarks(BenchRecorder& recorder) {
+    double checksum = 0.0;
+    checksum += bench_linear(recorder, 64, 784, 256);
+    checksum += bench_linear(recorder, 64, 1024, 1024);
+    checksum += bench_batched_matmul_3d(recorder, 16, 64, 128, 64);
+    checksum += bench_batched_matmul_4d(recorder, 8, 8, 64, 64, 64);
+    checksum += bench_mlp_epoch(recorder);
+    checksum += bench_conv2d(recorder);
+    checksum += bench_embedding(recorder);
+    checksum += bench_recurrent(recorder);
+    checksum += bench_attention(recorder);
+    checksum += bench_mha(recorder);
+    checksum += bench_sdpa_long_and_inference(recorder);
+    checksum += bench_phase4_primitives(recorder);
+    checksum += bench_transformer_decoder_block(recorder);
+    return checksum;
 }
 
 }  // namespace
 
-int main() {
-    std::cout << "=== ai_bench ===\n";
+int main(int argc, char* argv[]) {
+    try {
+        const CliOptions opts = parse_cli(argc, argv);
+
+        if (opts.show_help) {
+            const std::string_view prog =
+                (argc > 0 && argv[0] != nullptr) ? std::string_view(argv[0]) : "ai_bench";
+            print_usage(prog);
+            return 0;
+        }
+
+        std::cout << "=== ai_bench ===\n";
 #if AI_BENCH_NATIVE_ARCH
-    std::cout << "native_arch: ON\n";
+        std::cout << "native_arch: ON\n";
 #else
-    std::cout << "native_arch: OFF\n";
+        std::cout << "native_arch: OFF\n";
 #endif
 #ifdef _OPENMP
-    std::cout << "openmp: ON (max_threads=" << omp_get_max_threads() << ")\n";
+        std::cout << "openmp: ON (max_threads=" << omp_get_max_threads() << ")\n";
 #else
-    std::cout << "openmp: OFF\n";
+        std::cout << "openmp: OFF\n";
 #endif
-    std::cout << "timer: std::chrono::steady_clock (median)\n\n";
+        std::cout << "runs: " << opts.runs << '\n';
+        std::cout << "timer: std::chrono::steady_clock (median of " << opts.runs
+                  << (opts.runs == 1 ? " run" : " runs") << "; Phase 4 bwd excludes zero_grad)\n\n";
 
-    double checksum = 0.0;
-    checksum += bench_linear(64, 784, 256);
-    checksum += bench_linear(64, 1024, 1024);
-    checksum += bench_batched_matmul_3d(16, 64, 128, 64);
-    checksum += bench_batched_matmul_4d(8, 8, 64, 64, 64);
-    checksum += bench_mlp_epoch();
-    checksum += bench_conv2d();
-    checksum += bench_embedding();
-    checksum += bench_recurrent();
-    checksum += bench_attention();
-    checksum += bench_mha();
-    checksum += bench_transformer_decoder_block();
+        BenchRecorder recorder;
+        double first_checksum = 0.0;
+        double max_checksum_delta = 0.0;
+        for (int run = 0; run < opts.runs; ++run) {
+            const double run_checksum = run_all_benchmarks(recorder);
+            if (run == 0) {
+                first_checksum = run_checksum;
+            } else {
+                max_checksum_delta =
+                    std::max(max_checksum_delta, std::fabs(run_checksum - first_checksum));
+            }
+        }
 
-    std::cout << "\nchecksum (anti-DCE): " << std::fixed << std::setprecision(6) << checksum
-              << '\n';
-    return 0;
+        recorder.print_summary(opts.runs);
+        std::cout << "\nchecksum (anti-DCE, run 1): " << std::fixed << std::setprecision(6)
+                  << first_checksum;
+        if (opts.runs > 1) {
+            std::cout << " (max |delta| across runs: " << std::scientific << std::setprecision(2)
+                      << max_checksum_delta << ')';
+        }
+        std::cout << '\n';
+        return 0;
+    } catch (const std::exception& ex) {
+        std::cerr << "Error: " << ex.what() << '\n';
+        return 1;
+    } catch (...) {
+        std::cerr << "Error: unknown exception\n";
+        return 1;
+    }
 }

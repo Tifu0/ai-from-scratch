@@ -79,7 +79,7 @@ Tensor Linear::forward(const Tensor& input) {
     }
 
     const TensorShape out_shape = replace_last_dim(src->shape(), static_cast<std::size_t>(out_features_));
-    Tensor output(out_shape);
+    Tensor output = Tensor::uninitialized(out_shape);
 
     const auto x_mat = src->flatten_last_dim();
     const auto w_mat = weight_.data.as_row_major_matrix(out_features_, in_features_);
@@ -123,7 +123,7 @@ Tensor Linear::backward(const Tensor& grad_output) {
         bias_.accumulate_grad_noalias(dy_mat.colwise().sum());
     }
 
-    Tensor grad_input(cached_input_.shape());
+    Tensor grad_input = Tensor::uninitialized(cached_input_.shape());
     grad_input.flatten_last_dim().noalias() = dy_mat * w_mat;
     return grad_input;
 }

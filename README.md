@@ -430,65 +430,116 @@ Measured locally in `Release` with `-DAI_ENABLE_NATIVE_ARCH=ON` (GNU 14.2.0 MinG
 | | `-h`, `--help` | — | Print help message and exit. |
 
 ### 4. Stage 3 vs Stage 4 Controlled Benchmark (`ai_rnn` vs `ai_transformer`)
-Measured locally in `Release` with `-DAI_ENABLE_NATIVE_ARCH=ON` (GNU 14.2.0 MinGW, identical `512 / 128 / 128` disjoint splits, lengths `2..6`, `batch_size=32`, `lr=0.008`, `seed=42`; `epochs=25` for `reverse`/`sort` and `epochs=30` for `add`; matched ~43k–51k parameter budget for `seq2seq` vs `encoder_decoder`). `epoch tok/s` divides exact active training tokens per epoch (`2,651` for `reverse`/`sort`, `1,887` for `add`, `5,302` for causal `decoder_only` `reverse`) by median full epoch wall-clock time including validation; Transformer train-only `tok/s` excludes validation. All loss and exact-match values report the final epoch (and final test split).
+Measured locally on **AMD Ryzen 5 7535HS** (6 cores / 12 logical threads, Windows Balanced power plan), **MinGW-W64 GNU 14.2.0**, local **Eigen 5.0.0**, `Release` with `-DAI_ENABLE_NATIVE_ARCH=ON -DAI_ENABLE_OPENMP=OFF` (identical `512 / 128 / 128` disjoint splits, lengths `2..6`, `batch_size=32`, `lr=0.008`, `seed=42`; `epochs=25` for `reverse`/`sort` and `epochs=30` for `add`; matched ~43k–51k parameter budget for `seq2seq` vs `encoder_decoder`).
 
-| Task | Model / Config | Params | Med `s/epoch` | Epoch `tok/s` (Train-only) | Final Val Loss | Final Val Exact | Test Loss | Test Exact |
+```bash
+python scripts/bench_stage3_vs_stage4.py --bin-dir <release_build_dir> --seeds 42
+```
+
+Exact underlying CLI templates invoked by `scripts/bench_stage3_vs_stage4.py` (substituting `<task>` in `{reverse, sort, add}` and `<epochs>` = `25` for `reverse`/`sort`, `30` for `add`):
+- `ai_rnn`: `ai_rnn --task <task> --mode seq2seq --cell gru --attention bahdanau --hidden 64 --embed-dim 32 --teacher-forcing 0.8 --batch-size 32 --lr 0.008 --epochs <epochs> --seed 42 --clip-norm 5.0`
+- `ai_transformer` (`ED`/`DEC`): `ai_transformer --task <task> --arch <encoder_decoder|decoder_only> --norm <layernorm|rmsnorm> --pos <sinusoidal|rope> --ffn <gelu|swiglu> --layers 2 --heads 4 --d-model 32 --d-ff 64 --batch-size 32 --lr 0.008 --epochs <epochs> --seed 42 --weight-decay 0.01 --clip-norm 1.0`
+
+| Task | Model / Config | Params | Final Val Loss | Final Val Exact | Test Loss | Test Exact | Med `s/ep` | Train `tok/s` |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `reverse` | `ai_rnn` (`GRU+Bahdanau`, `h=64, e=32, TF=0.8`) | `48,590` | `0.036 s` | `73,639` (—) | `0.0010` | **`100.00%`** | `0.0010` | **`100.00%`** |
-| `reverse` | `ai_transformer` `ED` (`LN+Sin+GELU`, `2L, d=32, ff=64, h=4`) | `43,072` | `0.044 s` | `60,250` (`88,100`) | `0.0149` | `98.44%` | `0.0205` | `97.66%` |
-| `reverse` | `ai_transformer` `ED` (`RMS+Sin+SwiGLU`, `2L, d=32, ff=64, h=4`) | `50,880` | `0.046 s` | `57,630` (`85,459`) | `0.0177` | `98.44%` | `0.0320` | `94.53%` |
-| `reverse` | `ai_transformer` `ED` (`RMS+RoPE+SwiGLU`, `2L, d=32, ff=64, h=4`) | `50,880` | `0.050 s` | `53,020` (`78,876`) | `0.0662` | `87.50%` | `0.0496` | `90.62%` |
-| `reverse` | `ai_transformer` `DEC` (`LN+Sin+GELU`, `2L, d=32, ff=64, h=4`) | `17,600` | `0.044 s` | `120,500` (`185,024`) | `0.9149`\* | `95.31%` | `0.9345`\* | `92.19%` |
-| `sort` | `ai_rnn` (`GRU+Bahdanau`, `h=64, e=32, TF=0.8`) | `48,590` | `0.038 s` | `69,763` (—) | `0.0533` | `93.75%` | `0.0534` | `91.41%` |
-| `sort` | `ai_transformer` `ED` (`LN+Sin+GELU`, `2L, d=32, ff=64, h=4`) | `43,072` | `0.044 s` | `60,250` (`88,933`) | `0.0054` | **`99.22%`** | `0.0064` | **`99.22%`** |
-| `sort` | `ai_transformer` `ED` (`RMS+RoPE+SwiGLU`, `2L, d=32, ff=64, h=4`) | `50,880` | `0.048 s` | `55,229` (`81,892`) | `0.0163` | `97.66%` | `0.0102` | **`99.22%`** |
-| `add` | `ai_rnn` (`GRU+Bahdanau`, `h=64, e=32, TF=0.8`) | `48,783` | `0.033 s` | `57,182` (—) | `2.4970` | `2.34%` | `2.4367` | **`3.91%`** |
-| `add` | `ai_transformer` `ED` (`LN+Sin+GELU`, `2L, d=32, ff=64, h=4`) | `43,168` | `0.038 s` | `49,658` (`67,737`) | `2.9538` | `8.59%` | `3.0424` | `2.34%` |
+| `reverse` | `ai_rnn` (`GRU+Bahdanau`, `h=64, e=32, TF=0.8`) | `48,590` | `0.0010` | **`100.00%`** | `0.0010` | **`100.00%`** | `0.036 s` | `86,789` |
+| `reverse` | `ai_transformer` `ED` (`LN+Sin+GELU`, `2L, d=32, ff=64, h=4`) | `43,072` | `0.0048` | **`100.00%`** | `0.0177` | `96.88%` | `0.052 s` | `75,705` |
+| `reverse` | `ai_transformer` `ED` (`RMS+Sin+SwiGLU`, `2L, d=32, ff=64, h=4`) | `50,880` | `0.0112` | `99.22%` | `0.0123` | `96.88%` | `0.053 s` | `71,663` |
+| `reverse` | `ai_transformer` `ED` (`RMS+RoPE+SwiGLU`, `2L, d=32, ff=64, h=4`) | `50,880` | `0.0647` | `90.62%` | `0.0662` | `89.84%` | `0.054 s` | `70,056` |
+| `reverse` | `ai_transformer` `DEC` (`LN+Sin+GELU`, `2L, d=32, ff=64, h=4`)\* | `17,600` | `0.9227`\* | `93.75%` | `0.9275`\* | `93.75%` | `0.047 s` | `166,589`\* |
+| `sort` | `ai_rnn` (`GRU+Bahdanau`, `h=64, e=32, TF=0.8`) | `48,590` | `0.0533` | `93.75%` | `0.0534` | `91.41%` | `0.037 s` | `83,971` |
+| `sort` | `ai_transformer` `ED` (`LN+Sin+GELU`, `2L, d=32, ff=64, h=4`) | `43,072` | `0.0107` | `98.44%` | `0.0092` | **`99.22%`** | `0.051 s` | `75,491` |
+| `sort` | `ai_transformer` `ED` (`RMS+RoPE+SwiGLU`, `2L, d=32, ff=64, h=4`) | `50,880` | `0.0132` | **`99.22%`** | `0.0218` | `96.09%` | `0.058 s` | `66,187` |
+| `add` | `ai_rnn` (`GRU+Bahdanau`, `h=64, e=32, TF=0.8`) | `48,783` | `2.4970` | `2.34%` | `2.4367` | `3.91%` | `0.032 s` | `69,610` |
+| `add` | `ai_transformer` `ED` (`LN+Sin+GELU`, `2L, d=32, ff=64, h=4`) | `43,168` | `3.2040` | `6.25%` | `2.9980` | **`5.47%`** | `0.043 s` | `58,879` |
 
-- **\*Decoder-only loss note:** `decoder_only` computes pure causal next-token loss over both the random input digits and deterministic reversed completion (`src + <eos> + <bos> + tgt + <eos>`), so random source digits impose an irreducible floor (~`0.9` average cross-entropy) even while greedy exact-match reaches `95.31%` val / `92.19%` test with only `17,600` parameters.
-- **Takeaway:** With matched ~43k–51k parameters, `ai_transformer` decisively outperforms `ai_rnn` on `sort` (**`99.22%`** vs `91.41%` test exact match) and matches closely on `reverse`, while `ai_rnn` runs ~13–18% faster per epoch on these very short sequences (`T <= 6`) because greedy validation in Stage 4 recomputes causal prefixes without a `KVCache` (planned for Stage 5). Both models overfit `add` at `512` default samples (`10^6` possible operand pairs).
+- **Optimization recipe asymmetry:** This table compares stage-default recipes (`ai_rnn`: constant LR with no scheduler flag, `wd=0.0`, `clip=5.0` vs `ai_transformer`: `WarmupCosineLR` with 10% linear warmup, `wd=0.01` on 2D weights only, `clip=1.0`). Pass `--matched-recipe` to `scripts/bench_stage3_vs_stage4.py` to equalize controllable flags (`wd=0.0`, `clip=1.0`, `--warmup-steps 0`).
+- **\*`tok/s` and loss definition (`ED` vs `DEC`):** Both `ai_rnn` `seq2seq` and `ai_transformer` `encoder_decoder` (`ED`) count active non-pad target tokens (`dec_labels`) for train-only `tok/s`, whereas `ai_transformer` `decoder_only` (`DEC`) computes causal next-token loss and `tok/s` over all non-pad shifted labels of the packed sequence `src + <eos> + <bos> + tgt + <eos>` (excluding index 0). Random source digits impose an irreducible loss floor (~`0.92`) and roughly double the counted `tok/s` (`166,589` vs `75,705`) even while greedy exact-match reaches `93.75%` val / `93.75%` test with only `17,600` parameters.
+- **Timing note:** `s/ep` reports the median full-epoch wall-clock duration (including validation) across all epochs; `tok/s` reports the median train-only active tokens/s printed by each binary.
+- **Takeaway:** With matched ~43k–51k parameters, `ai_transformer` decisively outperforms `ai_rnn` on `sort` (**`99.22%`** vs `91.41%` test exact match) and stays competitive on `reverse`, while `ai_rnn` runs faster per epoch on these very short sequences (`T <= 6`) because greedy validation in Stage 4 recomputes causal prefixes without a `KVCache` (planned for Stage 5). Both models overfit `add` at `512` default samples (`10^6` possible operand pairs).
 
 ## Core Micro-Benchmark Baseline (`ai_bench`)
 
-Traceable baseline measured locally on **AMD Ryzen 5 7535HS** (6 cores / 12 logical threads), **MinGW-W64 GNU 14.2.0**, `Release` with `-DAI_ENABLE_NATIVE_ARCH=ON`, **3 independent runs per configuration** (`ai_bench` reports internal median latency per run via `std::chrono::steady_clock`).
+Traceable baseline measured locally on **AMD Ryzen 5 7535HS** (6 cores / 12 logical threads, Windows Balanced power plan, AC power), **MinGW-W64 GNU 14.2.0**, local **Eigen 5.0.0**, `Release` with `-DAI_ENABLE_NATIVE_ARCH=ON`, **3 independent invocations per configuration** (each `ai_bench` invocation internally takes the median of 3 timed runs via `std::chrono::steady_clock`; the table reports the median and min–max range of those 3 invocation medians). Phase 4 backward timings exclude `zero_grad`.
 
 ```bash
-# Release + Native Arch (single-threaded)
+# Release + Native Arch (OMP=OFF)
 cmake -B build/bench_native -G Ninja -DCMAKE_BUILD_TYPE=Release -DAI_ENABLE_NATIVE_ARCH=ON -DAI_ENABLE_OPENMP=OFF -DAI_BUILD_TESTS=OFF -DAI_BUILD_MODELS=OFF -DAI_BUILD_BENCHMARKS=ON
 cmake --build build/bench_native --target ai_bench --parallel
 ./build/bench_native/benchmarks/ai_bench
 
-# Release + Native Arch + OpenMP (max_threads=12)
+# Release + Native Arch + OpenMP (OMP_NUM_THREADS=1 and OMP_NUM_THREADS=12)
 cmake -B build/bench_native_omp -G Ninja -DCMAKE_BUILD_TYPE=Release -DAI_ENABLE_NATIVE_ARCH=ON -DAI_ENABLE_OPENMP=ON -DAI_BUILD_TESTS=OFF -DAI_BUILD_MODELS=OFF -DAI_BUILD_BENCHMARKS=ON
 cmake --build build/bench_native_omp --target ai_bench --parallel
-./build/bench_native_omp/benchmarks/ai_bench
+OMP_NUM_THREADS=1  ./build/bench_native_omp/benchmarks/ai_bench
+OMP_NUM_THREADS=12 ./build/bench_native_omp/benchmarks/ai_bench
 ```
 
-| Benchmark | Native Arch (`openmp: OFF`) Median (Range) | Throughput | Native Arch + OpenMP (`max_threads=12`) Median (Range) | Throughput |
-| :--- | :---: | :---: | :---: | :---: |
-| `Linear fwd (64,784)->(64,256)` | `0.2873 ms` (`0.2852–0.2979`) | `89.49 GFLOPS/s` (`86.28–90.15`) | `0.2028 ms` (`0.2026–0.2732`) | `126.76 GFLOPS/s` (`94.08–126.88`) |
-| `Linear bwd (64,784)->(64,256)` | `0.5641 ms` (`0.5612–0.6064`) | `91.11 GFLOPS/s` (`84.76–91.58`) | `0.4629 ms` (`0.4076–0.4633`) | `111.03 GFLOPS/s` (`110.94–126.10`) |
-| `Linear fwd (64,1024)->(64,1024)` | `1.4680 ms` (`1.4587–1.4930`) | `91.48 GFLOPS/s` (`89.94–92.06`) | `0.8410 ms` (`0.7890–0.8567`) | `159.67 GFLOPS/s` (`156.74–170.19`) |
-| `Linear bwd (64,1024)->(64,1024)` | `2.8680 ms` (`2.8129–2.8923`) | `93.62 GFLOPS/s` (`92.83–95.46`) | `1.3517 ms` (`1.2923–1.3654`) | `198.64 GFLOPS/s` (`196.65–207.76`) |
-| `batched_matmul 3D (16,64,128)x(64)` | `0.1659 ms` (`0.1658–0.2089`) | `101.13 GFLOPS/s` (`80.29–101.19`) | `0.0914 ms` (`0.0893–0.1624`) | `183.56 GFLOPS/s` (`103.28–187.77`) |
-| `batched_matmul 4D (8,8,64,64)` | `0.4767 ms` (`0.4751–0.4969`) | `70.39 GFLOPS/s` (`67.53–70.62`) | `0.2895 ms` (`0.2748–0.2942`) | `115.90 GFLOPS/s` (`114.07–122.10`) |
-| `MLP epoch (N=4096, B=64, AdamW)` | `66.9035 ms` (`65.6076–72.9615`) | `14.95 epochs/s` (`13.71–15.24`) | `70.0692 ms` (`69.8918–72.2913`) | `14.27 epochs/s` (`13.83–14.31`) |
-| `Conv2D 3x3 im2col fwd (32,32->64,16)` | `4.0256 ms` (`3.9838–4.0471`) | `75.15 GFLOPS/s` (`74.75–75.94`) | `1.3992 ms` (`1.3965–1.5021`) | `216.21 GFLOPS/s` (`201.40–216.62`) |
-| `Conv2D 3x3 im2col bwd (32,32->64,16)` | `7.6771 ms` (`7.5659–7.7275`) | `78.74 GFLOPS/s` (`78.23–79.90`) | `2.3858 ms` (`2.2347–2.4430`) | `253.38 GFLOPS/s` (`247.44–270.51`) |
-| `Conv2D 1x1 fast fwd (32,64->128,16)` | `1.8519 ms` (`1.7947–1.8557`) | `73.04 GFLOPS/s` (`72.89–75.37`) | `0.6477 ms` (`0.5829–0.6767`) | `208.84 GFLOPS/s` (`199.89–232.08`) |
-| `Conv2D 1x1 fast bwd (32,64->128,16)` | `2.9440 ms` (`2.9371–2.9716`) | `91.54 GFLOPS/s` (`90.69–91.75`) | `0.8853 ms` (`0.7388–0.9323`) | `304.40 GFLOPS/s` (`289.07–364.76`) |
-| `Conv2D 1x1 im2col fwd (32,64->128,16)` | `2.0064 ms` (`1.9343–2.0558`) | `67.42 GFLOPS/s` (`65.80–69.93`) | `0.6189 ms` (`0.6028–0.6216`) | `218.58 GFLOPS/s` (`217.63–224.42`) |
-| `Conv2D 1x1 im2col bwd (32,64->128,16)` | `3.1833 ms` (`3.1341–3.2321`) | `84.65 GFLOPS/s` (`83.38–85.99`) | `0.9244 ms` (`0.9236–0.9336`) | `291.52 GFLOPS/s` (`288.65–291.76`) |
-| `Conv2D 1x1 fast fwd (16,64->16,56)` | `2.1685 ms` (`2.1475–2.1871`) | `47.76 GFLOPS/s` (`47.35–48.22`) | `1.0905 ms` (`1.0510–1.1210`) | `94.97 GFLOPS/s` (`92.39–98.54`) |
-| `Conv2D 1x1 fast bwd (16,64->16,56)` | `4.8674 ms` (`4.8577–4.8680`) | `42.39 GFLOPS/s` (`42.38–42.47`) | `2.1531 ms` (`2.1268–2.1657`) | `95.83 GFLOPS/s` (`95.27–97.01`) |
-| `Conv2D 1x1 im2col fwd (16,64->16,56)` | `2.1679 ms` (`2.1554–2.2153`) | `47.77 GFLOPS/s` (`46.75–48.05`) | `1.4168 ms` (`1.3971–1.4520`) | `73.10 GFLOPS/s` (`71.32–74.13`) |
-| `Conv2D 1x1 im2col bwd (16,64->16,56)` | `6.3558 ms` (`6.1650–7.7743`) | `32.46 GFLOPS/s` (`26.54–33.47`) | `4.2305 ms` (`4.1240–4.7920`) | `48.77 GFLOPS/s` (`43.06–50.03`) |
+| Benchmark | `OMP=OFF` Median (Range, Throughput) | `OMP=1` Median (Range, Throughput) | `OMP=12` Median (Range, Throughput) |
+| :--- | :---: | :---: | :---: |
+| `Linear fwd (64,784)->(64,256)` | `0.3972 ms` (`0.3928-0.4265`, 64.72 GFLOPS/s) | `0.4033 ms` (`0.3969-0.4486`, 63.74 GFLOPS/s) | `0.3377 ms` (`0.3118-0.3533`, 76.13 GFLOPS/s) |
+| `Linear bwd (64,784)->(64,256)` | `0.8361 ms` (`0.7624-1.4194`, 61.47 GFLOPS/s) | `0.7773 ms` (`0.7757-0.8250`, 66.12 GFLOPS/s) | `0.4807 ms` (`0.4807-0.4842`, 106.92 GFLOPS/s) |
+| `Linear fwd (64,1024)->(64,1024)` | `2.8424 ms` (`2.4464-3.0151`, 47.24 GFLOPS/s) | `2.5664 ms` (`2.5153-2.5897`, 52.32 GFLOPS/s) | `1.3496 ms` (`1.2796-1.3507`, 99.50 GFLOPS/s) |
+| `Linear bwd (64,1024)->(64,1024)` | `5.3754 ms` (`4.5130-5.6020`, 49.95 GFLOPS/s) | `4.6736 ms` (`4.6381-5.1423`, 57.45 GFLOPS/s) | `1.8944 ms` (`1.8583-1.9142`, 141.73 GFLOPS/s) |
+| `batched_matmul 3D (16,64,128)x(64)` | `0.2682 ms` (`0.2279-0.2831`, 62.55 GFLOPS/s) | `0.2788 ms` (`0.2747-0.2797`, 60.18 GFLOPS/s) | `0.2033 ms` (`0.1993-0.2051`, 82.50 GFLOPS/s) |
+| `batched_matmul 4D (8,8,64,64)` | `0.8515 ms` (`0.7706-0.9448`, 39.41 GFLOPS/s) | `0.8135 ms` (`0.7765-0.8473`, 41.24 GFLOPS/s) | `0.4753 ms` (`0.4484-0.4753`, 70.60 GFLOPS/s) |
+| `MLP epoch (N=4096, B=64, AdamW)` | `107.1444 ms` (`100.2433-114.7771`, 9.33 epochs/s) | `109.2373 ms` (`101.6120-111.9934`, 9.15 epochs/s) | `95.0796 ms` (`94.8996-95.7283`, 10.52 epochs/s) |
+| `Conv2D 3x3 im2col fwd (32,32->64,16)` | `6.7781 ms` (`6.4145-7.2337`, 44.63 GFLOPS/s) | `6.8201 ms` (`6.5709-6.8464`, 44.36 GFLOPS/s) | `1.5918 ms` (`1.5816-1.8779`, 190.05 GFLOPS/s) |
+| `Conv2D 3x3 im2col bwd (32,32->64,16)` | `13.1677 ms` (`12.6472-13.6795`, 45.91 GFLOPS/s) | `13.0028 ms` (`12.6252-13.4559`, 46.49 GFLOPS/s) | `2.5857 ms` (`2.5615-2.7419`, 233.78 GFLOPS/s) |
+| `Conv2D 1x1 fast fwd (32,64->128,16)` | `3.1328 ms` (`2.9003-3.4062`, 43.18 GFLOPS/s) | `3.0531 ms` (`2.9215-3.2065`, 44.30 GFLOPS/s) | `0.9176 ms` (`0.9112-0.9621`, 147.42 GFLOPS/s) |
+| `Conv2D 1x1 fast bwd (32,64->128,16)` | `5.2016 ms` (`4.8064-5.6204`, 51.81 GFLOPS/s) | `5.2260 ms` (`4.7302-5.2329`, 51.57 GFLOPS/s) | `1.2081 ms` (`1.1814-1.2828`, 223.06 GFLOPS/s) |
+| `Conv2D 1x1 im2col fwd (32,64->128,16)` | `3.2537 ms` (`3.2449-4.1988`, 41.57 GFLOPS/s) | `3.4110 ms` (`3.1216-3.4755`, 39.66 GFLOPS/s) | `0.9711 ms` (`0.9477-0.9729`, 139.28 GFLOPS/s) |
+| `Conv2D 1x1 im2col bwd (32,64->128,16)` | `5.7914 ms` (`5.2267-6.1469`, 46.53 GFLOPS/s) | `5.6448 ms` (`5.2603-5.8150`, 47.74 GFLOPS/s) | `1.4322 ms` (`1.4291-1.4526`, 188.16 GFLOPS/s) |
+| `Conv2D 1x1 fast fwd (16,64->16,56)` | `3.9681 ms` (`3.0858-3.9722`, 26.10 GFLOPS/s) | `3.2088 ms` (`3.1014-3.5624`, 32.27 GFLOPS/s) | `1.2525 ms` (`1.2176-1.2591`, 82.69 GFLOPS/s) |
+| `Conv2D 1x1 fast bwd (16,64->16,56)` | `8.1935 ms` (`7.2084-8.4345`, 25.18 GFLOPS/s) | `7.4564 ms` (`7.2225-8.1298`, 27.67 GFLOPS/s) | `2.5455 ms` (`2.4716-2.6206`, 81.05 GFLOPS/s) |
+| `Conv2D 1x1 im2col fwd (16,64->16,56)` | `3.9078 ms` (`3.2942-3.9192`, 26.50 GFLOPS/s) | `3.4826 ms` (`3.4440-3.8755`, 29.74 GFLOPS/s) | `1.5557 ms` (`1.5476-1.6268`, 66.57 GFLOPS/s) |
+| `Conv2D 1x1 im2col bwd (16,64->16,56)` | `9.8882 ms` (`8.8375-10.5106`, 20.87 GFLOPS/s) | `9.2918 ms` (`8.6796-9.9431`, 22.20 GFLOPS/s) | `5.1393 ms` (`5.1028-5.1405`, 40.15 GFLOPS/s) |
+| `Emb fwd (64x32, V=10k, D=128)` | `0.2555 ms` (`0.2470-0.2686`, 8.01 Mtok/s) | `0.2704 ms` (`0.2563-0.2760`, 7.57 Mtok/s) | `0.2704 ms` (`0.2660-0.2744`, 7.57 Mtok/s) |
+| `Emb bwd (64x32, V=10k, D=128)` | `0.1158 ms` (`0.1094-0.1176`, 17.69 Mtok/s) | `0.1172 ms` (`0.1137-0.1356`, 17.48 Mtok/s) | `0.1181 ms` (`0.1171-0.1355`, 17.34 Mtok/s) |
+| `GRU fwd_seq (32,32,64->128)` | `7.0705 ms` (`6.6190-7.5519`, 21.36 GFLOPS/s) | `7.0504 ms` (`6.6404-7.1150`, 21.42 GFLOPS/s) | `8.6936 ms` (`8.6155-8.7186`, 17.37 GFLOPS/s) |
+| `GRU bwd (32,32,64->128)` | `7.9245 ms` (`7.1690-8.7214`, 38.11 GFLOPS/s) | `7.7828 ms` (`7.1881-7.9975`, 38.80 GFLOPS/s) | `7.6089 ms` (`7.4131-7.7113`, 39.69 GFLOPS/s) |
+| `LSTM fwd_seq (32,32,64->128)` | `8.3779 ms` (`7.8604-8.9760`, 24.03 GFLOPS/s) | `8.1360 ms` (`7.7585-8.3903`, 24.75 GFLOPS/s) | `9.3251 ms` (`9.2689-9.4707`, 21.59 GFLOPS/s) |
+| `LSTM bwd (32,32,64->128)` | `9.1763 ms` (`8.4209-13.9757`, 43.88 GFLOPS/s) | `9.7942 ms` (`8.4514-10.3896`, 41.11 GFLOPS/s) | `7.4172 ms` (`7.3939-7.5907`, 54.29 GFLOPS/s) |
+| `Bahdanau fwd mask (64,32,128)` | `1.4555 ms` (`1.3159-1.8028`, 48.27 GFLOPS/s) | `1.4329 ms` (`1.2704-1.6330`, 49.03 GFLOPS/s) | `0.8893 ms` (`0.8706-0.9191`, 79.00 GFLOPS/s) |
+| `Bahdanau bwd mask (64,32,128)` | `2.5960 ms` (`2.3344-2.7753`, 54.13 GFLOPS/s) | `2.5538 ms` (`2.2832-2.5656`, 55.02 GFLOPS/s) | `1.7363 ms` (`1.7245-1.7788`, 80.92 GFLOPS/s) |
+| `LuongDot fwd mask (64,32,128)` | `0.1194 ms` (`0.1185-0.1195`, 8.78 GFLOPS/s) | `0.1188 ms` (`0.1180-0.1190`, 8.83 GFLOPS/s) | `0.1160 ms` (`0.1148-0.1181`, 9.04 GFLOPS/s) |
+| `LuongDot bwd mask (64,32,128)` | `0.6098 ms` (`0.5553-0.6380`, 3.44 GFLOPS/s) | `0.5933 ms` (`0.5689-0.6056`, 3.53 GFLOPS/s) | `0.5504 ms` (`0.5347-0.5539`, 3.81 GFLOPS/s) |
+| `LuongGen fwd mask (64,32,128)` | `0.1541 ms` (`0.1520-0.1576`, 20.41 GFLOPS/s) | `0.1533 ms` (`0.1532-0.1542`, 20.52 GFLOPS/s) | `0.2692 ms` (`0.2611-0.2717`, 11.69 GFLOPS/s) |
+| `LuongGen bwd mask (64,32,128)` | `0.6767 ms` (`0.6166-0.7062`, 9.30 GFLOPS/s) | `0.6763 ms` (`0.6609-0.7032`, 9.30 GFLOPS/s) | `0.8532 ms` (`0.8158-0.8553`, 7.37 GFLOPS/s) |
+| `MHA causal RoPE (8,64,256,H=8) fwd` | `7.5807 ms` (`7.2421-7.7734`, 37.62 GFLOPS/s) | `7.6970 ms` (`7.0831-7.8764`, 37.06 GFLOPS/s) | `3.8772 ms` (`3.8117-3.8826`, 73.56 GFLOPS/s) |
+| `MHA causal RoPE (8,64,256,H=8) bwd` | `12.0846 ms` (`11.6240-13.6791`, 47.20 GFLOPS/s) | `12.6753 ms` (`11.3932-12.6964`, 45.00 GFLOPS/s) | `5.2800 ms` (`5.2247-5.3502`, 108.03 GFLOPS/s) |
+| `GQA causal RoPE (8,64,256,H=8/2) fwd` | `5.6068 ms` (`5.3769-5.8059`, 32.92 GFLOPS/s) | `5.8201 ms` (`5.0531-6.1734`, 31.71 GFLOPS/s) | `3.0916 ms` (`3.0851-3.0966`, 59.69 GFLOPS/s) |
+| `GQA causal RoPE (8,64,256,H=8/2) bwd` | `8.9348 ms` (`8.0468-9.1549`, 41.31 GFLOPS/s) | `8.6153 ms` (`7.8058-8.9477`, 42.84 GFLOPS/s) | `4.3922 ms` (`4.2982-4.4302`, 84.04 GFLOPS/s) |
+| `MHA causal RoPE (2,256,256,H=8) fwd` | `13.6133 ms` (`12.4373-13.6514`, 24.65 GFLOPS/s) | `13.9307 ms` (`12.5598-14.0386`, 24.09 GFLOPS/s) | `6.3723 ms` (`6.2703-6.4527`, 52.66 GFLOPS/s) |
+| `MHA causal RoPE (2,256,256,H=8) bwd` | `20.6164 ms` (`19.0309-21.4461`, 32.55 GFLOPS/s) | `19.6876 ms` (`19.3398-20.9349`, 34.09 GFLOPS/s) | `8.6257 ms` (`8.4531-8.6393`, 77.80 GFLOPS/s) |
+| `MHA prefill NoGrad (2,256,256,H=8)` | `12.3614 ms` (`12.0667-12.7597`, 27.14 GFLOPS/s) | `12.4151 ms` (`11.2686-13.0434`, 27.03 GFLOPS/s) | `5.3939 ms` (`5.3471-5.5138`, 62.21 GFLOPS/s) |
+| `GQA causal RoPE (2,256,256,H=8/2) fwd` | `11.3933 ms` (`10.8739-11.6682`, 20.62 GFLOPS/s) | `10.5903 ms` (`9.9332-11.7581`, 22.18 GFLOPS/s) | `5.5003 ms` (`5.4620-5.5091`, 42.70 GFLOPS/s) |
+| `GQA causal RoPE (2,256,256,H=8/2) bwd` | `16.3542 ms` (`16.2767-16.7488`, 28.72 GFLOPS/s) | `16.4725 ms` (`14.6816-16.6270`, 28.52 GFLOPS/s) | `9.2585 ms` (`9.2051-9.3158`, 50.74 GFLOPS/s) |
+| `GQA prefill NoGrad (2,256,256,H=8/2)` | `9.9682 ms` (`9.4442-10.0075`, 23.56 GFLOPS/s) | `9.6332 ms` (`8.9183-10.3742`, 24.38 GFLOPS/s) | `4.7900 ms` (`4.7295-4.8258`, 49.04 GFLOPS/s) |
+| `SDPA causal fwd (2,8,256,32)` | `7.9345 ms` (`7.2902-8.3407`, 8.46 GFLOPS/s) | `7.4756 ms` (`7.0601-8.1045`, 8.98 GFLOPS/s) | `2.2821 ms` (`2.2788-2.2950`, 29.41 GFLOPS/s) |
+| `SDPA causal bwd (2,8,256,32)` | `10.8737 ms` (`10.4383-11.6534`, 12.34 GFLOPS/s) | `9.7630 ms` (`9.2954-10.6030`, 13.75 GFLOPS/s) | `3.3807 ms` (`3.3498-3.3971`, 39.70 GFLOPS/s) |
+| `SDPA prefill NoGrad (2,8,256,32)` | `6.7811 ms` (`6.6940-6.8160`, 9.90 GFLOPS/s) | `6.8723 ms` (`6.5922-6.9344`, 9.77 GFLOPS/s) | `1.6938 ms` (`1.6514-1.6967`, 39.62 GFLOPS/s) |
+| `SDPA dec contig NoGrad (2,8,1->256)` | `0.0527 ms` (`0.0520-0.0529`, 9.95 GFLOPS/s) | `0.0597 ms` (`0.0593-0.0615`, 8.79 GFLOPS/s) | `0.2827 ms` (`0.2806-0.2910`, 1.85 GFLOPS/s) |
+| `SDPA dec strided NoGrad (2,8,1->256)` | `0.0537 ms` (`0.0529-0.0541`, 9.76 GFLOPS/s) | `0.0602 ms` (`0.0602-0.0616`, 8.71 GFLOPS/s) | `0.2921 ms` (`0.2510-0.2979`, 1.79 GFLOPS/s) |
+| `SDPA dec GQA contig (2,8/2,1->256)` | `0.0502 ms` (`0.0493-0.0531`, 10.44 GFLOPS/s) | `0.0566 ms` (`0.0549-0.0568`, 9.25 GFLOPS/s) | `0.2965 ms` (`0.2873-0.2971`, 1.77 GFLOPS/s) |
+| `SDPA dec GQA strided (2,8/2,1->256)` | `0.0505 ms` (`0.0497-0.0511`, 10.38 GFLOPS/s) | `0.0561 ms` (`0.0558-0.0571`, 9.35 GFLOPS/s) | `0.2941 ms` (`0.2896-0.2992`, 1.78 GFLOPS/s) |
+| `LayerNorm (8,64,256) fwd` | `0.1676 ms` (`0.1478-0.1911`, 3.05 Mtok/s) | `0.1564 ms` (`0.1522-0.1656`, 3.27 Mtok/s) | `0.2970 ms` (`0.2966-0.3201`, 1.72 Mtok/s) |
+| `LayerNorm (8,64,256) bwd` | `0.1772 ms` (`0.1614-0.2112`, 2.89 Mtok/s) | `0.1740 ms` (`0.1599-0.1769`, 2.94 Mtok/s) | `0.3049 ms` (`0.3021-0.3050`, 1.68 Mtok/s) |
+| `RMSNorm (8,64,256) fwd` | `0.1155 ms` (`0.1061-0.1391`, 4.43 Mtok/s) | `0.1147 ms` (`0.1121-0.1189`, 4.47 Mtok/s) | `0.3008 ms` (`0.2925-0.3144`, 1.70 Mtok/s) |
+| `RMSNorm (8,64,256) bwd` | `0.1493 ms` (`0.1457-0.1676`, 3.43 Mtok/s) | `0.1405 ms` (`0.1331-0.1486`, 3.64 Mtok/s) | `0.2959 ms` (`0.2912-0.2984`, 1.73 Mtok/s) |
+| `RoPE (8,8,64,32) fwd` | `0.1268 ms` (`0.1238-0.1608`, 4.04 Mtok/s) | `0.1106 ms` (`0.1098-0.1108`, 4.63 Mtok/s) | `0.1408 ms` (`0.1385-0.1411`, 3.64 Mtok/s) |
+| `RoPE (8,8,64,32) bwd` | `0.1223 ms` (`0.1215-0.1340`, 4.19 Mtok/s) | `0.1136 ms` (`0.1125-0.1161`, 4.51 Mtok/s) | `0.1371 ms` (`0.1366-0.1379`, 3.74 Mtok/s) |
+| `SwiGLU (8,64,256->688) fwd` | `9.7862 ms` (`9.0924-9.8696`, 55.29 GFLOPS/s) | `9.8331 ms` (`9.3049-10.0642`, 55.02 GFLOPS/s) | `3.3916 ms` (`3.3602-3.4418`, 159.53 GFLOPS/s) |
+| `SwiGLU (8,64,256->688) bwd` | `18.2363 ms` (`17.1913-18.5128`, 59.34 GFLOPS/s) | `18.1170 ms` (`16.5856-18.2820`, 59.73 GFLOPS/s) | `5.2408 ms` (`5.1874-5.2416`, 206.48 GFLOPS/s) |
+| `DecBlk RMS+RoPE+GQA+SwiGLU fwd` | `16.5450 ms` (`16.0305-18.8914`, 30.95 ktok/s) | `16.0658 ms` (`15.3279-16.3636`, 31.87 ktok/s) | `7.7373 ms` (`7.4287-7.7829`, 66.17 ktok/s) |
+| `DecBlk RMS+RoPE+GQA+SwiGLU bwd` | `27.0620 ms` (`25.8642-28.1420`, 18.92 ktok/s) | `26.7005 ms` (`25.2522-28.1872`, 19.18 ktok/s) | `10.9338 ms` (`10.8754-11.0922`, 46.83 ktok/s) |
+| `DecBlk RMS+RoPE+GQA+SwiGLU NoGrad` | `15.5661 ms` (`14.3226-16.6934`, 32.89 ktok/s) | `15.5960 ms` (`14.3857-16.0716`, 32.83 ktok/s) | `7.0962 ms` (`7.0884-7.1903`, 72.15 ktok/s) |
 
-- **`Conv2D 1x1` fast-path vs `im2col` speedup (per-run range):**
-  - `(32,64->128,16)`: OpenMP OFF `fwd=1.04x–1.12x`, `bwd=1.05x–1.10x`; OpenMP ON `fwd=0.91x–1.07x`, `bwd=1.00x–1.25x`.
-  - `(16,64->16,56)`: OpenMP OFF `fwd=1.00x–1.01x`, `bwd=1.27x–1.60x`; OpenMP ON `fwd=1.26x–1.38x`, `bwd=1.94x–2.21x`.
-- **Anti-DCE checksum:** `391.444414` (OpenMP OFF, all 3 runs) and `391.444415` (OpenMP ON, all 3 runs).
-- **Observation:** OpenMP significantly accelerates large GEMMs, `batched_matmul`, and `Conv2D`, while small-layer `MLP epoch` is faster single-threaded due to thread-pool synchronization overhead.
+- **`Conv2D 1x1` fast-path vs `im2col` speedup (per-run median and range):**
+  - `(32,64->128,16)`: `OMP=OFF` `fwd=1.12x (1.04x-1.23x)`, `bwd=1.09x (1.09x-1.11x)`; `OMP=1` `fwd=1.07x (1.06x-1.14x)`, `bwd=1.11x (1.08x-1.11x)`; `OMP=12` `fwd=1.03x (1.01x-1.07x)`, `bwd=1.18x (1.13x-1.21x)`.
+  - `(16,64->16,56)`: `OMP=OFF` `fwd=0.99x (0.98x-1.07x)`, `bwd=1.23x (1.21x-1.25x)`; `OMP=1` `fwd=1.09x (1.09x-1.11x)`, `bwd=1.22x (1.20x-1.25x)`; `OMP=12` `fwd=1.24x (1.23x-1.34x)`, `bwd=2.02x (1.96x-2.06x)`.
+- **Anti-DCE checksum:** `456.087819` (`OMP=OFF` and `OMP=1`, `max |delta|=0.00e+00`) and `456.087820` (`OMP=12`, `max |delta|=0.00e+00`).
+- **Observation:** OpenMP (`OMP=12`) delivers strong speedups on large GEMMs, `Conv2D`, `BahdanauAttention`, `MHA`/`GQA`, `SDPA` causal/prefill, `SwiGLU`, and `DecBlk`, while tiny or sequential kernels (`SDPA dec` 1-token decode, `LayerNorm`, `RMSNorm`, `RoPE`, `LuongGen`, `GRU`/`LSTM fwd_seq`) are faster with `OMP=OFF`/`OMP=1` due to thread-pool synchronization overhead. Single-threaded Phase 1/2 latencies are higher than the earlier Phase 2 snapshot because this session ran under the Windows Balanced power plan (all 57 rows were re-measured together for consistent cross-phase comparison).
 
 ## Testing & Quality Tooling
 
