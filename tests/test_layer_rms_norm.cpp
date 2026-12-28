@@ -267,13 +267,114 @@ void test_atomic_parameter_validation() {
     ai::LayerNorm ln(4);
     const ai::Tensor x = make_random_tensor(ai::TensorShape({2, 4}), 601U);
     const ai::Tensor dy = make_random_tensor(ai::TensorShape({2, 4}), 602U);
-    static_cast<void>(ln.forward(x));
+    // forward() does not touch or validate .grad, so corrupted .grad must not fail forward().
     auto& beta_mut = const_cast<ai::Parameter&>(ln.beta());
     beta_mut.grad = ai::Tensor(ai::TensorShape({2}));  // corrupt shape
+    const ai::Tensor y_ln = ln.forward(x);
+    AI_CHECK(y_ln.shape() == x.shape());
     const ai::Tensor gamma_grad_before = ln.gamma().grad.clone();
     ai::test::expect_throws<std::logic_error>([&] { static_cast<void>(ln.backward(dy)); },
                                               "LayerNorm backward with corrupted beta must throw");
     AI_CHECK(ai::test::tensors_approx_equal(ln.gamma().grad, gamma_grad_before, 0.0f, 0.0f));
+
+    ai::RMSNorm rms(4);
+    auto& rms_gamma_mut = const_cast<ai::Parameter&>(rms.gamma());
+    rms_gamma_mut.grad = ai::Tensor(ai::TensorShape({2}));  // corrupt shape
+    const ai::Tensor y_rms = rms.forward(x);
+    AI_CHECK(y_rms.shape() == x.shape());
+    ai::test::expect_throws<std::logic_error>([&] { static_cast<void>(rms.backward(dy)); },
+                                              "RMSNorm backward with corrupted gamma must throw");
+}
+
+void test_large_batch_parallel_parity() {
+    // Exercise multi-row shapes above OpenMP thresholds against a direct double reference.
+    const ai::TensorShape shape({4, 64, 64});
+    const ai::Tensor x = make_random_tensor(shape, 650U, -2.0f, 2.0f);
+    const ai::Tensor dy = make_random_tensor(shape, 651U, -1.0f, 1.0f);
+    const ai::Tensor gamma_init = make_random_tensor(ai::TensorShape({64}), 652U, 0.5f, 1.5f);
+    const ai::Tensor beta_init = make_random_tensor(ai::TensorShape({64}), 653U, -0.5f, 0.5f);
+
+    ai::LayerNorm ln(64, 1e-5f, true);
+    const_cast<ai::Tensor&>(ln.gamma().data).copy_from(gamma_init);
+    const_cast<ai::Tensor&>(ln.beta().data).copy_from(beta_init);
+    ln.zero_grad();
+    const ai::Tensor y_ln = ln.forward(x);
+    const ai::Tensor dx_ln = ln.backward(dy);
+
+    ai::RMSNorm rms(64, 1e-6f, true);
+    const_cast<ai::Tensor&>(rms.gamma().data).copy_from(gamma_init);
+    rms.zero_grad();
+    const ai::Tensor y_rms = rms.forward(x);
+    const ai::Tensor dx_rms = rms.backward(dy);
+
+    const std::size_t rows = std::size_t{4} * std::size_t{64};
+    const std::size_t dim = 64;
+    std::vector<double> ref_ln_dg(dim, 0.0);
+    std::vector<double> ref_ln_db(dim, 0.0);
+    std::vector<double> ref_rms_dg(dim, 0.0);
+    for (std::size_t r = 0; r < rows; ++r) {
+        const float* xr = x.data() + r * dim;
+        const float* dyr = dy.data() + r * dim;
+        double mean = 0.0;
+        double ms = 0.0;
+        for (std::size_t j = 0; j < dim; ++j) {
+            const double xv = static_cast<double>(xr[j]);
+            mean += xv;
+            ms += xv * xv;
+        }
+        mean /= static_cast<double>(dim);
+        ms /= static_cast<double>(dim);
+        double var = 0.0;
+        for (std::size_t j = 0; j < dim; ++j) {
+            const double d = static_cast<double>(xr[j]) - mean;
+            var += d * d;
+        }
+        var /= static_cast<double>(dim);
+        const double inv_std = 1.0 / std::sqrt(var + 1e-5);
+        const double inv_rms = 1.0 / std::sqrt(ms + 1e-6);
+        double s1 = 0.0;
+        double s2 = 0.0;
+        double c_rms = 0.0;
+        for (std::size_t j = 0; j < dim; ++j) {
+            const double g = static_cast<double>(gamma_init.data()[j]);
+            const double b = static_cast<double>(beta_init.data()[j]);
+            const double dy_v = static_cast<double>(dyr[j]);
+            const double xh_ln = (static_cast<double>(xr[j]) - mean) * inv_std;
+            const double xh_rms = static_cast<double>(xr[j]) * inv_rms;
+            AI_CHECK(ai::test::approx_equal(
+                y_ln.data()[r * dim + j], static_cast<float>(xh_ln * g + b), 1e-5f));
+            AI_CHECK(ai::test::approx_equal(
+                y_rms.data()[r * dim + j], static_cast<float>(xh_rms * g), 1e-5f));
+            ref_ln_dg[j] += dy_v * xh_ln;
+            ref_ln_db[j] += dy_v;
+            ref_rms_dg[j] += dy_v * xh_rms;
+            const double dy_t = dy_v * g;
+            s1 += dy_t;
+            s2 += dy_t * xh_ln;
+            c_rms += dy_t * xh_rms;
+        }
+        c_rms /= static_cast<double>(dim);
+        const double coeff = inv_std / static_cast<double>(dim);
+        for (std::size_t j = 0; j < dim; ++j) {
+            const double g = static_cast<double>(gamma_init.data()[j]);
+            const double dy_t = static_cast<double>(dyr[j]) * g;
+            const double xh_ln = (static_cast<double>(xr[j]) - mean) * inv_std;
+            const double xh_rms = static_cast<double>(xr[j]) * inv_rms;
+            const float expected_dx_ln =
+                static_cast<float>(coeff * (static_cast<double>(dim) * dy_t - s1 - xh_ln * s2));
+            const float expected_dx_rms = static_cast<float>(inv_rms * (dy_t - xh_rms * c_rms));
+            AI_CHECK(ai::test::approx_equal(dx_ln.data()[r * dim + j], expected_dx_ln, 1e-5f));
+            AI_CHECK(ai::test::approx_equal(dx_rms.data()[r * dim + j], expected_dx_rms, 1e-5f));
+        }
+    }
+    for (std::size_t j = 0; j < dim; ++j) {
+        AI_CHECK(ai::test::approx_equal(
+            ln.gamma().grad.data()[j], static_cast<float>(ref_ln_dg[j]), 1e-4f));
+        AI_CHECK(ai::test::approx_equal(
+            ln.beta().grad.data()[j], static_cast<float>(ref_ln_db[j]), 1e-4f));
+        AI_CHECK(ai::test::approx_equal(
+            rms.gamma().grad.data()[j], static_cast<float>(ref_rms_dg[j]), 1e-4f));
+    }
 }
 
 void test_finite_difference_gradients() {
@@ -381,6 +482,7 @@ int main() {
     test_non_contiguous_no_grad_and_accumulation();
     test_error_paths();
     test_atomic_parameter_validation();
+    test_large_batch_parallel_parity();
     test_finite_difference_gradients();
     return 0;
 }

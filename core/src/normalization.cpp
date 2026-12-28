@@ -8,6 +8,10 @@
 #include <cstddef>
 #include <stdexcept>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 namespace ai {
 
 namespace {
@@ -412,6 +416,60 @@ const Tensor& BatchNorm2D::running_var() const noexcept {
 
 namespace {
 
+constexpr std::size_t kStackNormDimLimit = 256;
+
+struct DoubleScratch {
+    std::array<double, kStackNormDimLimit> stack{};
+    std::vector<double> heap;
+
+    double* get(std::size_t count) {
+        if (count <= kStackNormDimLimit) {
+            return stack.data();
+        }
+        if (heap.size() != count) {
+            heap.resize(count);
+        }
+        return heap.data();
+    }
+};
+
+#ifdef _OPENMP
+constexpr std::size_t kMinNormOmpRows = 64;
+constexpr std::size_t kMinNormOmpElems = 16384;
+
+int compute_norm_parallel_threads(std::size_t num_rows, std::size_t dim_u) noexcept {
+    if (num_rows < kMinNormOmpRows || dim_u == 0) {
+        return 1;
+    }
+    const std::size_t min_rows_for_elems = (kMinNormOmpElems + dim_u - 1) / dim_u;
+    if (num_rows < min_rows_for_elems) {
+        return 1;
+    }
+    const int max_threads = omp_get_max_threads();
+    const std::size_t capped = static_cast<std::size_t>(max_threads > 0 ? max_threads : 1);
+    return static_cast<int>(std::min(num_rows, capped));
+}
+
+int norm_thread_index() noexcept {
+    return omp_get_thread_num();
+}
+#else
+int compute_norm_parallel_threads(std::size_t num_rows, std::size_t dim_u) noexcept {
+    static_cast<void>(num_rows);
+    static_cast<void>(dim_u);
+    return 1;
+}
+
+int norm_thread_index() noexcept {
+    return 0;
+}
+#endif
+
+std::size_t padded_double_stride(std::size_t dim_u) noexcept {
+    // Round up to a multiple of 8 doubles (64 bytes) to eliminate false sharing across threads.
+    return ((dim_u + 7) / 8) * 8;
+}
+
 void validate_last_axis_input(const Tensor& input,
                               Eigen::Index normalized_dim,
                               const char* caller) {
@@ -459,14 +517,14 @@ Tensor LayerNorm::forward(const Tensor& input) {
 
     if (use_affine_) {
         const TensorShape feature_shape = make_feature_shape(normalized_dim_);
-        validate_parameter_invariant(
-            gamma_, feature_shape, "LayerNorm::forward gamma Parameter invariant violated");
-        validate_parameter_invariant(
-            beta_, feature_shape, "LayerNorm::forward beta Parameter invariant violated");
+        validate_buffer_invariant(
+            gamma_.data, feature_shape, "LayerNorm::forward gamma Parameter invariant violated");
+        validate_buffer_invariant(
+            beta_.data, feature_shape, "LayerNorm::forward beta Parameter invariant violated");
     }
 
     const Tensor src = input.contiguous();
-    Tensor output(src.shape());
+    Tensor output = Tensor::uninitialized(src.shape());
 
     const Eigen::Index dim = normalized_dim_;
     const std::size_t dim_u = static_cast<std::size_t>(dim);
@@ -486,48 +544,62 @@ Tensor LayerNorm::forward(const Tensor& input) {
         inv_std_ptr = cached_inv_std_.data();
     }
 
+    DoubleScratch gamma_buf;
+    DoubleScratch beta_buf;
+    const double* gamma_d_ptr = nullptr;
+    const double* beta_d_ptr = nullptr;
+    if (use_affine_) {
+        double* gd = gamma_buf.get(dim_u);
+        double* bd = beta_buf.get(dim_u);
+        Eigen::Map<Eigen::ArrayXd>(gd, dim) =
+            Eigen::Map<const Eigen::ArrayXf>(gamma_.data.data(), dim).cast<double>();
+        Eigen::Map<Eigen::ArrayXd>(bd, dim) =
+            Eigen::Map<const Eigen::ArrayXf>(beta_.data.data(), dim).cast<double>();
+        gamma_d_ptr = gd;
+        beta_d_ptr = bd;
+    }
+
     const float* src_ptr = src.data();
     float* out_ptr = output.data();
+    [[maybe_unused]] const int num_threads = compute_norm_parallel_threads(num_rows, dim_u);
+    const Eigen::Index rows_i = static_cast<Eigen::Index>(num_rows);
 
-    if (use_affine_) {
-        const Eigen::Map<const Eigen::ArrayXf> gamma_arr(gamma_.data.data(), dim);
-        const Eigen::Map<const Eigen::ArrayXf> beta_arr(beta_.data.data(), dim);
-        for (std::size_t r = 0; r < num_rows; ++r) {
-            const Eigen::Index row_offset = static_cast<Eigen::Index>(r) * dim;
+#ifdef _OPENMP
+#pragma omp parallel num_threads(num_threads) if (num_threads > 1)
+#endif
+    {
+        DoubleScratch row_buf;
+        double* row_d_ptr = row_buf.get(dim_u);
+        Eigen::Map<Eigen::ArrayXd> row_d(row_d_ptr, dim);
+
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+        for (Eigen::Index r = 0; r < rows_i; ++r) {
+            const Eigen::Index row_offset = r * dim;
             const Eigen::Map<const Eigen::ArrayXf> row(src_ptr + row_offset, dim);
             Eigen::Map<Eigen::ArrayXf> out_row(out_ptr + row_offset, dim);
 
-            const double mean_d = row.cast<double>().sum() / dim_d;
-            const double var_d = (row.cast<double>() - mean_d).square().sum() / dim_d;
+            row_d = row.cast<double>();
+            const double mean_d = row_d.sum() / dim_d;
+            row_d -= mean_d;
+            const double var_d = row_d.square().sum() / dim_d;
             const double inv_std_d = 1.0 / std::sqrt(var_d + eps_d);
             if (inv_std_ptr != nullptr) {
-                inv_std_ptr[r] = inv_std_d;
+                inv_std_ptr[static_cast<std::size_t>(r)] = inv_std_d;
             }
+            row_d *= inv_std_d;
             if (xhat_base != nullptr) {
                 Eigen::Map<Eigen::ArrayXf> xhat_row(xhat_base + row_offset, dim);
-                xhat_row = ((row.cast<double>() - mean_d) * inv_std_d).cast<float>();
+                xhat_row = row_d.cast<float>();
             }
-            out_row = ((row.cast<double>() - mean_d) * inv_std_d * gamma_arr.cast<double>() +
-                       beta_arr.cast<double>())
-                          .cast<float>();
-        }
-    } else {
-        for (std::size_t r = 0; r < num_rows; ++r) {
-            const Eigen::Index row_offset = static_cast<Eigen::Index>(r) * dim;
-            const Eigen::Map<const Eigen::ArrayXf> row(src_ptr + row_offset, dim);
-            Eigen::Map<Eigen::ArrayXf> out_row(out_ptr + row_offset, dim);
-
-            const double mean_d = row.cast<double>().sum() / dim_d;
-            const double var_d = (row.cast<double>() - mean_d).square().sum() / dim_d;
-            const double inv_std_d = 1.0 / std::sqrt(var_d + eps_d);
-            if (inv_std_ptr != nullptr) {
-                inv_std_ptr[r] = inv_std_d;
+            if (use_affine_) {
+                const Eigen::Map<const Eigen::ArrayXd> gamma_d(gamma_d_ptr, dim);
+                const Eigen::Map<const Eigen::ArrayXd> beta_d(beta_d_ptr, dim);
+                out_row = (row_d * gamma_d + beta_d).cast<float>();
+            } else {
+                out_row = row_d.cast<float>();
             }
-            if (xhat_base != nullptr) {
-                Eigen::Map<Eigen::ArrayXf> xhat_row(xhat_base + row_offset, dim);
-                xhat_row = ((row.cast<double>() - mean_d) * inv_std_d).cast<float>();
-            }
-            out_row = ((row.cast<double>() - mean_d) * inv_std_d).cast<float>();
         }
     }
 
@@ -558,61 +630,110 @@ Tensor LayerNorm::backward(const Tensor& grad_output) {
     }
 
     const Tensor dy_c = grad_output.contiguous();
-    Tensor grad_input(cached_shape_);
+    Tensor grad_input = Tensor::uninitialized(cached_shape_);
 
     const std::size_t num_rows = cached_x_hat_.numel() / dim_u;
+    const Eigen::Index rows_i = static_cast<Eigen::Index>(num_rows);
     const double dim_d = static_cast<double>(dim_u);
     const float* dy_ptr = dy_c.data();
     const float* xhat_ptr = cached_x_hat_.data();
     const double* inv_std_ptr = cached_inv_std_.data();
     float* dx_ptr = grad_input.data();
+    [[maybe_unused]] const int num_threads = compute_norm_parallel_threads(num_rows, dim_u);
 
     if (use_affine_) {
-        if (dgamma_scratch_.size() != dim_u) {
-            dgamma_scratch_.resize(dim_u);
+        const std::size_t threads_u = static_cast<std::size_t>(num_threads);
+        const std::size_t acc_stride = padded_double_stride(dim_u);
+        const std::size_t needed_scratch = threads_u * acc_stride;
+        if (dgamma_scratch_.size() < needed_scratch) {
+            dgamma_scratch_.resize(needed_scratch);
         }
-        if (dbeta_scratch_.size() != dim_u) {
-            dbeta_scratch_.resize(dim_u);
+        if (dbeta_scratch_.size() < needed_scratch) {
+            dbeta_scratch_.resize(needed_scratch);
         }
-        std::fill(dgamma_scratch_.begin(), dgamma_scratch_.end(), 0.0);
-        std::fill(dbeta_scratch_.begin(), dbeta_scratch_.end(), 0.0);
+        std::fill_n(dgamma_scratch_.begin(), needed_scratch, 0.0);
+        std::fill_n(dbeta_scratch_.begin(), needed_scratch, 0.0);
 
-        Eigen::Map<Eigen::ArrayXd> dgamma_acc(dgamma_scratch_.data(), dim);
-        Eigen::Map<Eigen::ArrayXd> dbeta_acc(dbeta_scratch_.data(), dim);
-        const Eigen::Map<const Eigen::ArrayXf> gamma_arr(gamma_.data.data(), dim);
+        DoubleScratch gamma_buf;
+        double* gamma_d_ptr = gamma_buf.get(dim_u);
+        Eigen::Map<Eigen::ArrayXd>(gamma_d_ptr, dim) =
+            Eigen::Map<const Eigen::ArrayXf>(gamma_.data.data(), dim).cast<double>();
 
-        for (std::size_t r = 0; r < num_rows; ++r) {
-            const Eigen::Index row_offset = static_cast<Eigen::Index>(r) * dim;
-            const Eigen::Map<const Eigen::ArrayXf> dy_row(dy_ptr + row_offset, dim);
-            const Eigen::Map<const Eigen::ArrayXf> xhat_row(xhat_ptr + row_offset, dim);
-            Eigen::Map<Eigen::ArrayXf> dx_row(dx_ptr + row_offset, dim);
+#ifdef _OPENMP
+#pragma omp parallel num_threads(num_threads) if (num_threads > 1)
+#endif
+        {
+            const std::size_t tid = static_cast<std::size_t>(norm_thread_index());
+            Eigen::Map<Eigen::ArrayXd> dgamma_acc(dgamma_scratch_.data() + tid * acc_stride, dim);
+            Eigen::Map<Eigen::ArrayXd> dbeta_acc(dbeta_scratch_.data() + tid * acc_stride, dim);
+            const Eigen::Map<const Eigen::ArrayXd> gamma_d(gamma_d_ptr, dim);
 
-            const double coeff = inv_std_ptr[r] / dim_d;
-            dgamma_acc += dy_row.cast<double>() * xhat_row.cast<double>();
-            dbeta_acc += dy_row.cast<double>();
+            DoubleScratch dy_buf;
+            DoubleScratch xhat_buf;
+            Eigen::Map<Eigen::ArrayXd> dy_d(dy_buf.get(dim_u), dim);
+            Eigen::Map<Eigen::ArrayXd> xhat_d(xhat_buf.get(dim_u), dim);
 
-            const auto dy_tilde = dy_row.cast<double>() * gamma_arr.cast<double>();
-            const double s1 = dy_tilde.sum();
-            const double s2 = (dy_tilde * xhat_row.cast<double>()).sum();
-            dx_row = (coeff * (dim_d * dy_tilde - s1 - xhat_row.cast<double>() * s2)).cast<float>();
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (Eigen::Index r = 0; r < rows_i; ++r) {
+                const Eigen::Index row_offset = r * dim;
+                const Eigen::Map<const Eigen::ArrayXf> dy_row(dy_ptr + row_offset, dim);
+                const Eigen::Map<const Eigen::ArrayXf> xhat_row(xhat_ptr + row_offset, dim);
+                Eigen::Map<Eigen::ArrayXf> dx_row(dx_ptr + row_offset, dim);
+
+                dy_d = dy_row.cast<double>();
+                xhat_d = xhat_row.cast<double>();
+                const double coeff = inv_std_ptr[static_cast<std::size_t>(r)] / dim_d;
+                dgamma_acc += dy_d * xhat_d;
+                dbeta_acc += dy_d;
+                dy_d *= gamma_d;
+
+                const double s1 = dy_d.sum();
+                const double s2 = (dy_d * xhat_d).sum();
+                dx_row = (coeff * (dim_d * dy_d - s1 - xhat_d * s2)).cast<float>();
+            }
+        }
+
+        Eigen::Map<Eigen::ArrayXd> dgamma_total(dgamma_scratch_.data(), dim);
+        Eigen::Map<Eigen::ArrayXd> dbeta_total(dbeta_scratch_.data(), dim);
+        for (std::size_t tid = 1; tid < threads_u; ++tid) {
+            dgamma_total +=
+                Eigen::Map<const Eigen::ArrayXd>(dgamma_scratch_.data() + tid * acc_stride, dim);
+            dbeta_total +=
+                Eigen::Map<const Eigen::ArrayXd>(dbeta_scratch_.data() + tid * acc_stride, dim);
         }
 
         Eigen::Map<Eigen::ArrayXf> dgamma_out(gamma_.grad.data(), dim);
         Eigen::Map<Eigen::ArrayXf> dbeta_out(beta_.grad.data(), dim);
-        dgamma_out = (dgamma_out.cast<double>() + dgamma_acc).cast<float>();
-        dbeta_out = (dbeta_out.cast<double>() + dbeta_acc).cast<float>();
+        dgamma_out = (dgamma_out.cast<double>() + dgamma_total).cast<float>();
+        dbeta_out = (dbeta_out.cast<double>() + dbeta_total).cast<float>();
     } else {
-        for (std::size_t r = 0; r < num_rows; ++r) {
-            const Eigen::Index row_offset = static_cast<Eigen::Index>(r) * dim;
-            const Eigen::Map<const Eigen::ArrayXf> dy_row(dy_ptr + row_offset, dim);
-            const Eigen::Map<const Eigen::ArrayXf> xhat_row(xhat_ptr + row_offset, dim);
-            Eigen::Map<Eigen::ArrayXf> dx_row(dx_ptr + row_offset, dim);
+#ifdef _OPENMP
+#pragma omp parallel num_threads(num_threads) if (num_threads > 1)
+#endif
+        {
+            DoubleScratch dy_buf;
+            DoubleScratch xhat_buf;
+            Eigen::Map<Eigen::ArrayXd> dy_d(dy_buf.get(dim_u), dim);
+            Eigen::Map<Eigen::ArrayXd> xhat_d(xhat_buf.get(dim_u), dim);
 
-            const double coeff = inv_std_ptr[r] / dim_d;
-            const double s1 = dy_row.cast<double>().sum();
-            const double s2 = (dy_row.cast<double>() * xhat_row.cast<double>()).sum();
-            dx_row = (coeff * (dim_d * dy_row.cast<double>() - s1 - xhat_row.cast<double>() * s2))
-                         .cast<float>();
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (Eigen::Index r = 0; r < rows_i; ++r) {
+                const Eigen::Index row_offset = r * dim;
+                const Eigen::Map<const Eigen::ArrayXf> dy_row(dy_ptr + row_offset, dim);
+                const Eigen::Map<const Eigen::ArrayXf> xhat_row(xhat_ptr + row_offset, dim);
+                Eigen::Map<Eigen::ArrayXf> dx_row(dx_ptr + row_offset, dim);
+
+                dy_d = dy_row.cast<double>();
+                xhat_d = xhat_row.cast<double>();
+                const double coeff = inv_std_ptr[static_cast<std::size_t>(r)] / dim_d;
+                const double s1 = dy_d.sum();
+                const double s2 = (dy_d * xhat_d).sum();
+                dx_row = (coeff * (dim_d * dy_d - s1 - xhat_d * s2)).cast<float>();
+            }
         }
     }
 
@@ -668,12 +789,12 @@ Tensor RMSNorm::forward(const Tensor& input) {
 
     if (use_affine_) {
         const TensorShape feature_shape = make_feature_shape(normalized_dim_);
-        validate_parameter_invariant(
-            gamma_, feature_shape, "RMSNorm::forward gamma Parameter invariant violated");
+        validate_buffer_invariant(
+            gamma_.data, feature_shape, "RMSNorm::forward gamma Parameter invariant violated");
     }
 
     const Tensor src = input.contiguous();
-    Tensor output(src.shape());
+    Tensor output = Tensor::uninitialized(src.shape());
 
     const Eigen::Index dim = normalized_dim_;
     const std::size_t dim_u = static_cast<std::size_t>(dim);
@@ -693,43 +814,52 @@ Tensor RMSNorm::forward(const Tensor& input) {
         inv_rms_ptr = cached_inv_rms_.data();
     }
 
+    DoubleScratch gamma_buf;
+    const double* gamma_d_ptr = nullptr;
+    if (use_affine_) {
+        double* gd = gamma_buf.get(dim_u);
+        Eigen::Map<Eigen::ArrayXd>(gd, dim) =
+            Eigen::Map<const Eigen::ArrayXf>(gamma_.data.data(), dim).cast<double>();
+        gamma_d_ptr = gd;
+    }
+
     const float* src_ptr = src.data();
     float* out_ptr = output.data();
+    [[maybe_unused]] const int num_threads = compute_norm_parallel_threads(num_rows, dim_u);
+    const Eigen::Index rows_i = static_cast<Eigen::Index>(num_rows);
 
-    if (use_affine_) {
-        const Eigen::Map<const Eigen::ArrayXf> gamma_arr(gamma_.data.data(), dim);
-        for (std::size_t r = 0; r < num_rows; ++r) {
-            const Eigen::Index row_offset = static_cast<Eigen::Index>(r) * dim;
+#ifdef _OPENMP
+#pragma omp parallel num_threads(num_threads) if (num_threads > 1)
+#endif
+    {
+        DoubleScratch row_buf;
+        Eigen::Map<Eigen::ArrayXd> row_d(row_buf.get(dim_u), dim);
+
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+        for (Eigen::Index r = 0; r < rows_i; ++r) {
+            const Eigen::Index row_offset = r * dim;
             const Eigen::Map<const Eigen::ArrayXf> row(src_ptr + row_offset, dim);
             Eigen::Map<Eigen::ArrayXf> out_row(out_ptr + row_offset, dim);
 
-            const double ms_d = row.cast<double>().square().sum() / dim_d;
+            row_d = row.cast<double>();
+            const double ms_d = row_d.square().sum() / dim_d;
             const double inv_rms_d = 1.0 / std::sqrt(ms_d + eps_d);
             if (inv_rms_ptr != nullptr) {
-                inv_rms_ptr[r] = inv_rms_d;
+                inv_rms_ptr[static_cast<std::size_t>(r)] = inv_rms_d;
             }
+            row_d *= inv_rms_d;
             if (xhat_base != nullptr) {
                 Eigen::Map<Eigen::ArrayXf> xhat_row(xhat_base + row_offset, dim);
-                xhat_row = (row.cast<double>() * inv_rms_d).cast<float>();
+                xhat_row = row_d.cast<float>();
             }
-            out_row = (row.cast<double>() * inv_rms_d * gamma_arr.cast<double>()).cast<float>();
-        }
-    } else {
-        for (std::size_t r = 0; r < num_rows; ++r) {
-            const Eigen::Index row_offset = static_cast<Eigen::Index>(r) * dim;
-            const Eigen::Map<const Eigen::ArrayXf> row(src_ptr + row_offset, dim);
-            Eigen::Map<Eigen::ArrayXf> out_row(out_ptr + row_offset, dim);
-
-            const double ms_d = row.cast<double>().square().sum() / dim_d;
-            const double inv_rms_d = 1.0 / std::sqrt(ms_d + eps_d);
-            if (inv_rms_ptr != nullptr) {
-                inv_rms_ptr[r] = inv_rms_d;
+            if (use_affine_) {
+                const Eigen::Map<const Eigen::ArrayXd> gamma_d(gamma_d_ptr, dim);
+                out_row = (row_d * gamma_d).cast<float>();
+            } else {
+                out_row = row_d.cast<float>();
             }
-            if (xhat_base != nullptr) {
-                Eigen::Map<Eigen::ArrayXf> xhat_row(xhat_base + row_offset, dim);
-                xhat_row = (row.cast<double>() * inv_rms_d).cast<float>();
-            }
-            out_row = (row.cast<double>() * inv_rms_d).cast<float>();
         }
     }
 
@@ -758,48 +888,96 @@ Tensor RMSNorm::backward(const Tensor& grad_output) {
     }
 
     const Tensor dy_c = grad_output.contiguous();
-    Tensor grad_input(cached_shape_);
+    Tensor grad_input = Tensor::uninitialized(cached_shape_);
 
     const std::size_t num_rows = cached_x_hat_.numel() / dim_u;
+    const Eigen::Index rows_i = static_cast<Eigen::Index>(num_rows);
     const double dim_d = static_cast<double>(dim_u);
     const float* dy_ptr = dy_c.data();
     const float* xhat_ptr = cached_x_hat_.data();
     const double* inv_rms_ptr = cached_inv_rms_.data();
     float* dx_ptr = grad_input.data();
+    [[maybe_unused]] const int num_threads = compute_norm_parallel_threads(num_rows, dim_u);
 
     if (use_affine_) {
-        if (dgamma_scratch_.size() != dim_u) {
-            dgamma_scratch_.resize(dim_u);
+        const std::size_t threads_u = static_cast<std::size_t>(num_threads);
+        const std::size_t acc_stride = padded_double_stride(dim_u);
+        const std::size_t needed_scratch = threads_u * acc_stride;
+        if (dgamma_scratch_.size() < needed_scratch) {
+            dgamma_scratch_.resize(needed_scratch);
         }
-        std::fill(dgamma_scratch_.begin(), dgamma_scratch_.end(), 0.0);
+        std::fill_n(dgamma_scratch_.begin(), needed_scratch, 0.0);
 
-        Eigen::Map<Eigen::ArrayXd> dgamma_acc(dgamma_scratch_.data(), dim);
-        const Eigen::Map<const Eigen::ArrayXf> gamma_arr(gamma_.data.data(), dim);
+        DoubleScratch gamma_buf;
+        double* gamma_d_ptr = gamma_buf.get(dim_u);
+        Eigen::Map<Eigen::ArrayXd>(gamma_d_ptr, dim) =
+            Eigen::Map<const Eigen::ArrayXf>(gamma_.data.data(), dim).cast<double>();
 
-        for (std::size_t r = 0; r < num_rows; ++r) {
-            const Eigen::Index row_offset = static_cast<Eigen::Index>(r) * dim;
-            const Eigen::Map<const Eigen::ArrayXf> dy_row(dy_ptr + row_offset, dim);
-            const Eigen::Map<const Eigen::ArrayXf> xhat_row(xhat_ptr + row_offset, dim);
-            Eigen::Map<Eigen::ArrayXf> dx_row(dx_ptr + row_offset, dim);
+#ifdef _OPENMP
+#pragma omp parallel num_threads(num_threads) if (num_threads > 1)
+#endif
+        {
+            const std::size_t tid = static_cast<std::size_t>(norm_thread_index());
+            Eigen::Map<Eigen::ArrayXd> dgamma_acc(dgamma_scratch_.data() + tid * acc_stride, dim);
+            const Eigen::Map<const Eigen::ArrayXd> gamma_d(gamma_d_ptr, dim);
 
-            dgamma_acc += dy_row.cast<double>() * xhat_row.cast<double>();
-            const auto dy_tilde = dy_row.cast<double>() * gamma_arr.cast<double>();
-            const double c = (dy_tilde * xhat_row.cast<double>()).sum() / dim_d;
-            dx_row = (inv_rms_ptr[r] * (dy_tilde - xhat_row.cast<double>() * c)).cast<float>();
+            DoubleScratch dy_buf;
+            DoubleScratch xhat_buf;
+            Eigen::Map<Eigen::ArrayXd> dy_d(dy_buf.get(dim_u), dim);
+            Eigen::Map<Eigen::ArrayXd> xhat_d(xhat_buf.get(dim_u), dim);
+
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (Eigen::Index r = 0; r < rows_i; ++r) {
+                const Eigen::Index row_offset = r * dim;
+                const Eigen::Map<const Eigen::ArrayXf> dy_row(dy_ptr + row_offset, dim);
+                const Eigen::Map<const Eigen::ArrayXf> xhat_row(xhat_ptr + row_offset, dim);
+                Eigen::Map<Eigen::ArrayXf> dx_row(dx_ptr + row_offset, dim);
+
+                dy_d = dy_row.cast<double>();
+                xhat_d = xhat_row.cast<double>();
+                dgamma_acc += dy_d * xhat_d;
+                dy_d *= gamma_d;
+                const double c = (dy_d * xhat_d).sum() / dim_d;
+                dx_row =
+                    (inv_rms_ptr[static_cast<std::size_t>(r)] * (dy_d - xhat_d * c)).cast<float>();
+            }
+        }
+
+        Eigen::Map<Eigen::ArrayXd> dgamma_total(dgamma_scratch_.data(), dim);
+        for (std::size_t tid = 1; tid < threads_u; ++tid) {
+            dgamma_total +=
+                Eigen::Map<const Eigen::ArrayXd>(dgamma_scratch_.data() + tid * acc_stride, dim);
         }
 
         Eigen::Map<Eigen::ArrayXf> dgamma_out(gamma_.grad.data(), dim);
-        dgamma_out = (dgamma_out.cast<double>() + dgamma_acc).cast<float>();
+        dgamma_out = (dgamma_out.cast<double>() + dgamma_total).cast<float>();
     } else {
-        for (std::size_t r = 0; r < num_rows; ++r) {
-            const Eigen::Index row_offset = static_cast<Eigen::Index>(r) * dim;
-            const Eigen::Map<const Eigen::ArrayXf> dy_row(dy_ptr + row_offset, dim);
-            const Eigen::Map<const Eigen::ArrayXf> xhat_row(xhat_ptr + row_offset, dim);
-            Eigen::Map<Eigen::ArrayXf> dx_row(dx_ptr + row_offset, dim);
+#ifdef _OPENMP
+#pragma omp parallel num_threads(num_threads) if (num_threads > 1)
+#endif
+        {
+            DoubleScratch dy_buf;
+            DoubleScratch xhat_buf;
+            Eigen::Map<Eigen::ArrayXd> dy_d(dy_buf.get(dim_u), dim);
+            Eigen::Map<Eigen::ArrayXd> xhat_d(xhat_buf.get(dim_u), dim);
 
-            const double c = (dy_row.cast<double>() * xhat_row.cast<double>()).sum() / dim_d;
-            dx_row = (inv_rms_ptr[r] * (dy_row.cast<double>() - xhat_row.cast<double>() * c))
-                         .cast<float>();
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (Eigen::Index r = 0; r < rows_i; ++r) {
+                const Eigen::Index row_offset = r * dim;
+                const Eigen::Map<const Eigen::ArrayXf> dy_row(dy_ptr + row_offset, dim);
+                const Eigen::Map<const Eigen::ArrayXf> xhat_row(xhat_ptr + row_offset, dim);
+                Eigen::Map<Eigen::ArrayXf> dx_row(dx_ptr + row_offset, dim);
+
+                dy_d = dy_row.cast<double>();
+                xhat_d = xhat_row.cast<double>();
+                const double c = (dy_d * xhat_d).sum() / dim_d;
+                dx_row =
+                    (inv_rms_ptr[static_cast<std::size_t>(r)] * (dy_d - xhat_d * c)).cast<float>();
+            }
         }
     }
 

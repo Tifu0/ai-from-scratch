@@ -113,6 +113,14 @@ public:
     Tensor backward(const Tensor& grad_output) override;
 
     /**
+     * @brief Explicitly releases cached forward/backward activations without modifying parameters.
+     *
+     * Leaves trainable parameters and training mode untouched. Calling `backward()` after
+     * `clear_cache()` without a new grad-enabled `forward()` throws `std::logic_error`.
+     */
+    void clear_cache() noexcept;
+
+    /**
      * @brief Returns mutable non-owning pointers to child Linear parameters.
      * @return Deduplicated vector of Parameter pointers.
      */
@@ -214,6 +222,14 @@ public:
     Tensor backward(const Tensor& grad_output) override;
 
     /**
+     * @brief Explicitly releases cached forward/backward activations without modifying parameters.
+     *
+     * Leaves trainable parameters and training mode untouched. Calling `backward()` after
+     * `clear_cache()` without a new grad-enabled `forward()` throws `std::logic_error`.
+     */
+    void clear_cache() noexcept;
+
+    /**
      * @brief Returns mutable non-owning pointers to child Linear parameters.
      * @return Deduplicated vector of Parameter pointers.
      */
@@ -262,11 +278,12 @@ private:
     bool use_bias_;
     Linear fc_gate_;
     Linear fc_up_;
-    SiLU silu_;
     Dropout dropout_;
     Linear fc_down_;
-    Tensor cached_silu_out_;
-    Tensor cached_up_out_;
+    Tensor cached_input_;
+    Tensor cached_gate_;
+    Tensor cached_up_;
+    Tensor cached_h_;
     TensorShape cached_shape_;
 };
 
