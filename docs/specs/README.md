@@ -4,7 +4,7 @@ This directory holds **Spec-First** contracts for each feature in `ai-from-scrat
 
 Per [AGENTS.md](../../AGENTS.md), write one specification file per feature in **English** (for example, `docs/specs/<feature_name>.md`) before writing tests or implementation code.
 
-## Specification Index (24 Specs)
+## Specification Index (25 Specs)
 
 | Phase | Spec | Scope | Status |
 | :--- | :--- | :--- | :---: |
@@ -32,6 +32,7 @@ Per [AGENTS.md](../../AGENTS.md), write one specification file per feature in **
 | Phase 3A | [attention.md](attention.md) | `BahdanauAttention` and `LuongAttention` (`Dot` / `General`) | `Implemented` |
 | Phase 3B | [stage3_rnn.md](stage3_rnn.md) | Stage 3 RNN + Attention library and CLI (`ai_rnn_lib`, `ai_rnn`) | `Implemented` |
 | Phase 4A | [transformer.md](transformer.md) | `LayerNorm`, `RMSNorm`, Sinusoidal/RoPE, `ScaledDotProductAttention`, `MultiHeadAttention` (GQA), `FeedForward`, `SwiGLU`, and Pre-Norm blocks | `Implemented` |
+| Phase 4B | [stage4_transformer.md](stage4_transformer.md) | Stage 4 Transformer library and CLI (`ai_transformer_lib`, `ai_transformer`), shared `sequence_task_data` extraction | `Implemented` |
 
 ## Feature Spec Template
 

@@ -1,6 +1,5 @@
 add_library(ai_rnn_lib STATIC
     rnn_cli.cpp
-    rnn_data.cpp
     rnn_model.cpp
     rnn_trainer.cpp
 )
@@ -13,7 +12,6 @@ target_include_directories(ai_rnn_lib
 target_link_libraries(ai_rnn_lib
     PUBLIC
         ai::core
-    PRIVATE
         ai_models_common
 )
 

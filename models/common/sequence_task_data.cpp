@@ -1,9 +1,9 @@
 /**
- * @file rnn_data.cpp
- * @brief Implementation of Stage 3 synthetic sequence generators, TSV loader, and batch helpers.
+ * @file sequence_task_data.cpp
+ * @brief Implementation of shared synthetic sequence generators, TSV loader, and batch helpers.
  */
 
-#include "rnn_data.hpp"
+#include "sequence_task_data.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -20,7 +20,7 @@
 #include <utility>
 #include <vector>
 
-namespace ai::rnn {
+namespace ai::models {
 namespace {
 
 constexpr std::size_t kMaxAddOperandDigits = 9;
@@ -547,4 +547,4 @@ DecoderBatchTensors split_decoder_targets(const ai::PaddedBatch& batch) {
     };
 }
 
-}  // namespace ai::rnn
+}  // namespace ai::models
