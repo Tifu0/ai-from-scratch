@@ -81,4 +81,20 @@ void load_checkpoint(const std::filesystem::path& path,
                      LRScheduler* scheduler = nullptr,
                      Metadata* out_metadata = nullptr);
 
+/**
+ * @brief Validates an AICP v1 checkpoint envelope and returns only its metadata section.
+ *
+ * Verifies file readability, header magic, version, flags, section mask, exact payload length
+ * against EOF (zero trailing bytes), and CRC32 trailer (when flagged) before decoding the
+ * metadata table. Does not require a pre-constructed Module, Optimizer, or LRScheduler.
+ *
+ * @param path Source checkpoint file path.
+ * @return Key-sorted Metadata dictionary stored in the checkpoint, or an empty map if the
+ *         checkpoint omits the metadata section.
+ * @throws std::runtime_error On I/O errors, directory paths, bad magic, unsupported version,
+ *         unknown flags/sections, CRC32 mismatch, truncation, trailing bytes, overflowed counts
+ *         or string lengths, or duplicate metadata keys.
+ */
+[[nodiscard]] Metadata read_checkpoint_metadata(const std::filesystem::path& path);
+
 }  // namespace ai::io
