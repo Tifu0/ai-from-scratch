@@ -49,6 +49,7 @@ Namespace: `ai::io` | Header: `core/include/ai/serialization.hpp` | Source: `cor
 - **Public functions:**
   - `save_checkpoint(path, model, optimizer, scheduler, metadata)`: accepts `const std::filesystem::path& path`, `Module& model`, optional `const Optimizer* optimizer = nullptr`, optional `const LRScheduler* scheduler = nullptr`, and optional `const Metadata& metadata = {}`. Writes atomically to a sibling temporary file, flushes, closes, and renames onto `path`, removing the temporary file on any error.
   - `load_checkpoint(path, model, optimizer, scheduler, out_metadata)`: accepts `const std::filesystem::path& path`, `Module& model`, optional `Optimizer* optimizer = nullptr`, optional `LRScheduler* scheduler = nullptr`, and optional `Metadata* out_metadata = nullptr`.
+  - `read_checkpoint_metadata(path)`: validates header framing, exact `payload_size` against EOF, and IEEE 802.3 CRC32 (when flagged), then parses and returns only the `Metadata` section (or an empty `Metadata` map when the metadata section bit is absent) without requiring a pre-constructed `Module`, `Optimizer`, or `LRScheduler`.
 - **Internal encapsulation:**
   - `Optimizer`, `SGD`, `Adam`, `AdamW`, and `LRScheduler` grant access solely to a forward-declared internal `ai::detail::CheckpointAccess` type implemented inside `core/src/serialization.cpp`. No internal moment buffers, velocities, or engine structs are exposed publicly.
 - **Endianness & floating-point portability:**
