@@ -2,7 +2,7 @@
 
 - **Status:** `Implemented`
 - **Target Headers:** `models/03_rnn_attention/rnn_data.hpp`, `models/03_rnn_attention/rnn_model.hpp`, `models/03_rnn_attention/rnn_trainer.hpp`, `models/03_rnn_attention/rnn_cli.hpp`
-- **Target Sources:** `models/03_rnn_attention/rnn_data.cpp`, `models/03_rnn_attention/rnn_model.cpp`, `models/03_rnn_attention/rnn_trainer.cpp`, `models/03_rnn_attention/rnn_cli.cpp`, `models/03_rnn_attention/main.cpp`
+- **Target Sources:** `models/common/sequence_task_data.cpp`, `models/03_rnn_attention/rnn_model.cpp`, `models/03_rnn_attention/rnn_trainer.cpp`, `models/03_rnn_attention/rnn_cli.cpp`, `models/03_rnn_attention/main.cpp`
 - **Target Build Files:** `models/03_rnn_attention/CMakeLists.txt`, `models/CMakeLists.txt`, `tests/CMakeLists.txt`
 - **Target Tests:** `tests/test_rnn_model.cpp` (registered as `rnn` when `TARGET ai_rnn_lib` exists), `tests/test_rnn_e2e.cpp` (registered as `rnn_e2e` when `TARGET ai_rnn` exists)
 

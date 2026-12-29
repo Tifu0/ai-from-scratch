@@ -15,8 +15,7 @@
   - Standalone gradient-clipping utilities `ai::clip_grad_norm` (returning pre-clip total norm in `double`) and `ai::clip_grad_value`.
   - Full Eigen vectorization across parameter values, gradients, and internal state buffers.
 - **Out of scope:**
-  - Learning-rate schedulers (provided separately in `ai/schedulers.hpp`), AMSGrad, or embedding optimizers inside `ai::Module`.
-  - Serialization or checkpoint persistence of optimizer state.
+  - Learning-rate schedulers (provided separately in `ai/schedulers.hpp`), checkpoint serialization (provided separately in `ai/serialization.hpp`), AMSGrad, or embedding optimizers inside `ai::Module`.
 
 ## 2. Public API & Contracts
 Namespace: `ai` | Types: `struct ParamGroup`, `struct ParamGroups`, `class Optimizer` (abstract base), `class SGD final : public Optimizer`, `class Adam final : public Optimizer`, `class AdamW final : public Optimizer` | Free functions: `clip_grad_norm`, `clip_grad_value`

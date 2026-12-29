@@ -6,15 +6,15 @@
 - **Target Tests:** `tests/test_trainer.cpp` (always enabled, including under `-DAI_BUILD_MODELS=OFF`)
 
 ## 1. Overview & Scope
-`ai_core` promotes reusable activation/optimizer factory utilities and the dataset-agnostic supervised classification training loop from Stage 1 (`models/01_mlp/`) into namespace `ai` (`AUD-008`), allowing all future model stages (`02_cnn`, `03_rnn_attention`, `04_transformer`, `05_mini_llm`) to share configuration types, factories, and training orchestration without linking stage-specific libraries.
+`ai_core` promotes reusable activation/optimizer factory utilities and the dataset-agnostic supervised classification training loop from Stage 1 (`models/01_mlp/`) into namespace `ai` (`AUD-008`), allowing all model stages (`02_cnn`, `03_rnn_attention`, `04_transformer`, `05_mini_llm`) to share configuration types, factories, and training orchestration without linking stage-specific libraries.
 
 - **In scope (`core/`):**
   - Declarative enums and configuration structs (`ai::ActivationType`, `ai::OptimizerType`, `ai::OptimizerConfig`) alongside factory and formatting helpers (`ai::recommended_init`, `ai::to_string`, `ai::make_activation`, `ai::build_optimizer`).
   - Generic supervised classification training contracts (`ai::SchedulerStepMode`, `ai::TrainConfig`, `ai::StepMetrics`, `ai::EpochMetrics`, `ai::TrainSummary`, `ai::EpochCallback`, `ai::StepCallback`) and free function `ai::fit(...)` operating strictly against `ai::Module&`, `ai::Optimizer&`, and optional `ai::LRScheduler*` without coupling to `ai::Sequential`.
   - Support for gradient accumulation (`grad_accum_steps`, including exact scaling on trailing partial accumulation windows and partial micro-batches), optional gradient norm clipping (`max_grad_norm`), per-step or per-epoch LR scheduling, and per-optimizer-step callbacks.
   - Unifying the sample-weighted classification epoch accumulation loop inside `core/src/classification_epoch.hpp` so `ai::fit` and `ai::evaluate` (`core/src/metrics.cpp`) share one verified implementation (with `ai::evaluate` running under `ai::NoGradGuard`).
-- **Out of scope (deferred to later stages):**
-  - Model/optimizer checkpoint serialization and regression (`MSELoss`) trainer overloads.
+- **Out of scope:**
+  - Regression (`MSELoss`) trainer overloads inside `ai::fit` (checkpoint serialization is provided separately in `ai/serialization.hpp`, and stage-specific training loops live under `models/`).
 
 ## 2. Public API & Contracts
 Namespace: `ai`

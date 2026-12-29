@@ -20,7 +20,7 @@ To share the exact Stage 3 algorithmic tasks (`reverse`, `sort`, `add`, `file`) 
   - Strict CLI parser (`transformer_cli`), `AICP` v1 best-loss checkpointing saving model + optimizer + scheduler + metadata (including `vocab_bytes_hex`), `--resume` compatibility checks, greedy autoregressive decoding, and controlled Stage 3 vs Stage 4 benchmarking in `README.md`.
 - **Out of scope:**
   - Modifications to `core/` (blast radius on `ai_core` stays zero).
-  - `KVCache` incremental decoding storage (deferred to Stage 5 Mini-LLM).
+  - `KVCache` incremental decoding storage (specified separately in `llm_primitives.md`).
   - Weight tying between embeddings and `lm_head`, beam search, sampling/temperature decoding, mixed precision, or speculative model registries/factories.
   - Building `models/` when `-DAI_BUILD_MODELS=OFF`.
 
