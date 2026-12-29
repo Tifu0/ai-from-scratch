@@ -101,4 +101,17 @@ struct EvaluationResult {
  */
 [[nodiscard]] EvaluationResult evaluate(Module& model, DataLoader& loader, NLLLoss& loss_fn);
 
+/**
+ * @brief Computes overflow-safe perplexity exp(mean_nll) in IEEE-754 double precision.
+ *
+ * Accepts -0.0 and returns 1.0. Inputs equal to +infinity or greater than or equal to
+ * std::log(std::numeric_limits<double>::max()) return +infinity directly without overflow
+ * or floating-point range errors.
+ *
+ * @param mean_nll Mean negative log-likelihood in [0.0, +infinity].
+ * @return Perplexity value exp(mean_nll) in [1.0, +infinity].
+ * @throws std::invalid_argument If mean_nll is NaN or strictly negative (< 0.0).
+ */
+[[nodiscard]] double perplexity(double mean_nll);
+
 }  // namespace ai
