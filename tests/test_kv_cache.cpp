@@ -291,6 +291,7 @@ void verify_mha_cached_case(const ai::MultiHeadAttentionConfig& cfg,
 
     // 3. Single-token prefill [0, 1) + token-by-token decode [1, T)
     std::vector<std::pair<std::size_t, std::size_t>> single_step;
+    single_step.reserve(seq_len);
     for (std::size_t t = 0; t < seq_len; ++t) {
         single_step.emplace_back(t, t + 1);
     }
@@ -477,6 +478,7 @@ void verify_decoder_cached_case(const ai::TransformerBlockConfig& cfg,
     run_decoder_schedule_check(block, cache, x, ref, chunked, 1e-4f);
 
     std::vector<std::pair<std::size_t, std::size_t>> single_step;
+    single_step.reserve(seq_len);
     for (std::size_t t = 0; t < seq_len; ++t) {
         single_step.emplace_back(t, t + 1);
     }
@@ -691,6 +693,7 @@ void test_decoder_block_and_stack_cached_equivalence() {
     run_stack_schedule({{0, 3}, {3, 7}, {7, kSeqLen}});
 
     std::vector<std::pair<std::size_t, std::size_t>> single_step;
+    single_step.reserve(kSeqLen);
     for (std::size_t t = 0; t < kSeqLen; ++t) {
         single_step.emplace_back(t, t + 1);
     }

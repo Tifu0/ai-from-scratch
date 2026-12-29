@@ -19,18 +19,16 @@ constexpr float kGeluTanhCoeff = 0.044715f;
 using ConstArrayMap = Eigen::Map<const Eigen::ArrayXf>;
 using ArrayMap = Eigen::Map<Eigen::ArrayXf>;
 
-const Tensor& prepare_contiguous_and_cache(const Tensor& input,
-                                           Tensor& cache,
-                                           Tensor& scratch) {
+const Tensor* prepare_contiguous_and_cache(const Tensor& input, Tensor& cache, Tensor& scratch) {
     if (is_grad_enabled()) {
         cache.copy_from(input);
-        return cache;
+        return &cache;
     }
     if (input.is_contiguous()) {
-        return input;
+        return &input;
     }
     scratch = input.contiguous();
-    return scratch;
+    return &scratch;
 }
 
 void write_stable_sigmoid(const Tensor& src, Tensor& out) {
@@ -73,7 +71,7 @@ GeluApproximation validate_gelu_approximation(GeluApproximation approximation) {
 Tensor ReLU::forward(const Tensor& input) {
     detail::validate_forward_input(input, 1, "ReLU");
     Tensor scratch;
-    const Tensor& src = prepare_contiguous_and_cache(input, cached_input_, scratch);
+    const Tensor& src = *prepare_contiguous_and_cache(input, cached_input_, scratch);
     Tensor out = Tensor::uninitialized(src.shape());
     const Eigen::Index n = static_cast<Eigen::Index>(src.numel());
     const ConstArrayMap x(src.data(), n);
@@ -164,7 +162,7 @@ LeakyReLU::LeakyReLU(float negative_slope)
 Tensor LeakyReLU::forward(const Tensor& input) {
     detail::validate_forward_input(input, 1, "LeakyReLU");
     Tensor scratch;
-    const Tensor& src = prepare_contiguous_and_cache(input, cached_input_, scratch);
+    const Tensor& src = *prepare_contiguous_and_cache(input, cached_input_, scratch);
     Tensor out = Tensor::uninitialized(src.shape());
     const Eigen::Index n = static_cast<Eigen::Index>(src.numel());
     const ConstArrayMap x(src.data(), n);
@@ -231,7 +229,7 @@ Tensor SiLU::forward(const Tensor& input) {
     Tensor scratch_x;
     Tensor scratch_s;
     const bool grad_enabled = is_grad_enabled();
-    const Tensor& src = prepare_contiguous_and_cache(input, cached_input_, scratch_x);
+    const Tensor& src = *prepare_contiguous_and_cache(input, cached_input_, scratch_x);
     Tensor& sig = grad_enabled ? cached_sigmoid_ : scratch_s;
     write_stable_sigmoid(src, sig);
 
@@ -263,7 +261,7 @@ GELU::GELU(GeluApproximation approximation)
 Tensor GELU::forward(const Tensor& input) {
     detail::validate_forward_input(input, 1, "GELU");
     Tensor scratch;
-    const Tensor& src = prepare_contiguous_and_cache(input, cached_input_, scratch);
+    const Tensor& src = *prepare_contiguous_and_cache(input, cached_input_, scratch);
     Tensor out = Tensor::uninitialized(src.shape());
     const Eigen::Index n = static_cast<Eigen::Index>(src.numel());
     const ConstArrayMap x(src.data(), n);

@@ -371,8 +371,14 @@ StateSnapshot capture_snapshot(ai::Module& model,
     if (opt != nullptr) {
         snap.opt_lr = opt->lr();
         for (const ai::ParamGroup& g : opt->param_groups()) {
-            snap.group_lrs.push_back(*g.lr);
-            snap.group_wds.push_back(*g.weight_decay);
+            AI_CHECK(g.lr.has_value());
+            AI_CHECK(g.weight_decay.has_value());
+            if (g.lr.has_value()) {
+                snap.group_lrs.push_back(*g.lr);
+            }
+            if (g.weight_decay.has_value()) {
+                snap.group_wds.push_back(*g.weight_decay);
+            }
         }
     }
     if (sched != nullptr) {
