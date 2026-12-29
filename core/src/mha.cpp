@@ -1,4 +1,5 @@
 #include "ai/mha.hpp"
+#include "ai/kv_cache.hpp"
 #include "transformer_common.hpp"
 #include "validation.hpp"
 
@@ -123,16 +124,6 @@ void ensure_double_size(std::vector<double>& buf, std::size_t len) {
     if (buf.size() < len) {
         buf.resize(len);
     }
-}
-
-bool has_contiguous_inner_2d(const Tensor& t) noexcept {
-    if (t.is_contiguous()) {
-        return true;
-    }
-    const auto s = t.strides();
-    const std::size_t seq = t.dim(2);
-    const std::size_t d = t.dim(3);
-    return (d <= 1 || s[3] == 1) && (seq <= 1 || s[2] == d);
 }
 
 template <typename RowExpr>
@@ -548,9 +539,9 @@ SDPAOutput ScaledDotProductAttention::forward_impl(const Tensor& query,
     const bool has_mask = (validated_mask != nullptr);
 
     // Zero-copy views for rank-4 tensors whose inner (T, d) planes are contiguous (e.g. KVCache slices).
-    const Tensor q_view = has_contiguous_inner_2d(query) ? query : query.contiguous();
-    const Tensor k_view = has_contiguous_inner_2d(key) ? key : key.contiguous();
-    const Tensor v_view = has_contiguous_inner_2d(value) ? value : value.contiguous();
+    const Tensor q_view = detail::has_contiguous_inner_2d(query) ? query : query.contiguous();
+    const Tensor k_view = detail::has_contiguous_inner_2d(key) ? key : key.contiguous();
+    const Tensor v_view = detail::has_contiguous_inner_2d(value) ? value : value.contiguous();
 
     const std::size_t q_batch_stride = q_view.strides()[0];
     const std::size_t q_head_stride = q_view.strides()[1];
@@ -1653,6 +1644,73 @@ Tensor MultiHeadAttention::forward_cross(const Tensor& query,
     }
 
     return output;
+}
+
+Tensor MultiHeadAttention::forward_cached(const Tensor& input,
+                                          KVCache& kv_cache,
+                                          std::size_t layer_idx,
+                                          const std::optional<IntTensor>& key_padding_mask) {
+    if (is_grad_enabled()) {
+        throw std::logic_error("MultiHeadAttention::forward_cached requires an active NoGradGuard");
+    }
+    if (is_cross_attention_) {
+        throw std::logic_error(
+            "MultiHeadAttention::forward_cached cannot be called in cross-attention mode");
+    }
+    constexpr const char* kCaller = "MultiHeadAttention::forward_cached";
+    validate_rank3_tensor(input, embed_dim_, "input", kCaller);
+
+    const std::size_t batch = input.dim(0);
+    const std::size_t seq_len = input.dim(1);
+    const std::size_t n_heads = static_cast<std::size_t>(n_heads_);
+    const std::size_t n_kv_heads = static_cast<std::size_t>(n_kv_heads_);
+    const std::size_t head_dim = static_cast<std::size_t>(head_dim_);
+
+    // Bounds-check layer_idx before reading or mutating cache state.
+    const std::size_t pos_offset = kv_cache.seq_len(layer_idx);
+    if (batch != kv_cache.batch_size()) {
+        throw std::invalid_argument(std::string(kCaller) +
+                                    " input batch_size does not match KVCache");
+    }
+    if (n_kv_heads != kv_cache.n_kv_heads()) {
+        throw std::invalid_argument(std::string(kCaller) + " n_kv_heads does not match KVCache");
+    }
+    if (head_dim != kv_cache.head_dim()) {
+        throw std::invalid_argument(std::string(kCaller) + " head_dim does not match KVCache");
+    }
+    if (pos_offset > kv_cache.max_seq_len() || seq_len > kv_cache.max_seq_len() - pos_offset) {
+        throw std::invalid_argument(std::string(kCaller) +
+                                    " pos_offset + T exceeds KVCache max_seq_len");
+    }
+    if (rope_ != nullptr) {
+        detail::validate_seq_offset_bounds(
+            pos_offset, seq_len, static_cast<std::size_t>(rope_->max_seq_len()), kCaller);
+    }
+
+    const std::size_t total_kv_len = pos_offset + seq_len;
+    std::optional<IntTensor> validated_mask;
+    if (key_padding_mask.has_value()) {
+        validated_mask =
+            validate_padding_mask_contiguous(*key_padding_mask, batch, total_kv_len, kCaller);
+    }
+
+    const Tensor qkv = qkv_proj_->forward(input);
+    auto [q, k, v] = split_qkv_heads(qkv, batch, seq_len, n_heads, n_kv_heads, head_dim);
+
+    if (rope_ != nullptr) {
+        q = rope_->forward(q, pos_offset);
+        k = rope_->forward(k, pos_offset);
+    }
+
+    kv_cache.append(layer_idx, k, v);
+    const Tensor k_cached = kv_cache.keys(layer_idx);
+    const Tensor v_cached = kv_cache.values(layer_idx);
+
+    const IntTensor* mask_ptr = validated_mask.has_value() ? &(*validated_mask) : nullptr;
+    auto sdpa_out =
+        sdpa_.forward_validated(q, k_cached, v_cached, is_causal_, mask_ptr, pos_offset, false);
+    const Tensor merged = merge_heads(sdpa_out.output, batch, n_heads, seq_len, head_dim);
+    return o_proj_.forward(merged);
 }
 
 Tensor MultiHeadAttention::backward(const Tensor& grad_output) {

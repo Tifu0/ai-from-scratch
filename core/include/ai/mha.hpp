@@ -22,6 +22,8 @@
 
 namespace ai {
 
+class KVCache;
+
 /**
  * @brief Output context and optional applied attention weights returned by ScaledDotProductAttention.
  */
@@ -289,6 +291,30 @@ public:
                          const Tensor& key,
                          const Tensor& value,
                          const std::optional<IntTensor>& key_padding_mask = std::nullopt);
+
+    /**
+     * @brief Computes incremental self-attention using a preallocated KVCache under NoGradGuard.
+     *
+     * Validates all preconditions atomically before mutating @p kv_cache or executing projections.
+     * Applies RoPE (when enabled) at `position_offset = kv_cache.seq_len(layer_idx)` to both `Q`
+     * and `K`, appends rotated `K` and raw `V` into @p kv_cache, consumes zero-copy prefix views
+     * via `sdpa_.forward_validated` with `query_position_offset = pos_offset` and
+     * `need_weights = false`, and leaves all backward activation caches untouched.
+     *
+     * @param input Non-empty rank-3 Tensor of shape `(B, T, embed_dim())`.
+     * @param kv_cache Preallocated KVCache matching `(B, n_kv_heads(), head_dim())`.
+     * @param layer_idx Zero-based layer index in `[0, kv_cache.num_layers() - 1]`.
+     * @param key_padding_mask Optional IntTensor `(B, pos_offset + T)` with values strictly in
+     *        `{0, 1}` (`1` = `<pad>`, `0` = valid).
+     * @return Contiguous Row-Major output Tensor of shape `(B, T, embed_dim())`.
+     * @throws std::logic_error If called outside NoGradGuard or when `is_cross_attention()` is true.
+     * @throws std::out_of_range If @p layer_idx is out of bounds or RoPE bounds are exceeded.
+     * @throws std::invalid_argument If shapes mismatch, cache capacity overflows, or mask is invalid.
+     */
+    Tensor forward_cached(const Tensor& input,
+                          KVCache& kv_cache,
+                          std::size_t layer_idx,
+                          const std::optional<IntTensor>& key_padding_mask = std::nullopt);
 
     /**
      * @brief Computes self-attention input gradients and accumulates projection gradients.

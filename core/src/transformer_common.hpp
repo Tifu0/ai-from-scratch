@@ -48,6 +48,16 @@ inline void add_tensor_in_place(Tensor& dst, const Tensor& src) {
     dst_arr += src_arr;
 }
 
+[[nodiscard]] inline bool has_contiguous_inner_2d(const Tensor& t) noexcept {
+    if (t.is_contiguous()) {
+        return true;
+    }
+    const auto s = t.strides();
+    const std::size_t seq = t.dim(2);
+    const std::size_t dim = t.dim(3);
+    return (dim <= 1 || s[3] == 1) && (seq <= 1 || s[2] == dim);
+}
+
 inline float validate_dropout_prob(float p, const char* caller) {
     if (!std::isfinite(p) || p < 0.0f || p >= 1.0f) {
         throw std::invalid_argument(std::string(caller) +

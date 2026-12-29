@@ -690,6 +690,37 @@ Tensor TransformerDecoderBlock::forward_cross(const Tensor& input,
     return ffn_out;
 }
 
+Tensor TransformerDecoderBlock::forward_cached(const Tensor& input,
+                                               KVCache& kv_cache,
+                                               std::size_t layer_idx,
+                                               const std::optional<IntTensor>& key_padding_mask) {
+    if (is_grad_enabled()) {
+        throw std::logic_error(
+            "TransformerDecoderBlock::forward_cached requires an active NoGradGuard");
+    }
+    if (has_cross_attention_) {
+        throw std::logic_error(
+            "TransformerDecoderBlock::forward_cached cannot be called when "
+            "has_cross_attention() is true");
+    }
+    validate_block_input(input, d_model_, "TransformerDecoderBlock::forward_cached");
+    const Tensor x_c = input.contiguous();
+
+    Tensor attn_out =
+        self_attn_.forward_cached(norm1_->forward(x_c), kv_cache, layer_idx, key_padding_mask);
+    if (resid_dropout_p_ > 0.0f) {
+        attn_out = resid_drop1_.forward(attn_out);
+    }
+    detail::add_tensor_in_place(attn_out, x_c);
+
+    Tensor ffn_out = ffn_->forward(norm2_->forward(attn_out));
+    if (resid_dropout_p_ > 0.0f) {
+        ffn_out = resid_drop2_.forward(ffn_out);
+    }
+    detail::add_tensor_in_place(ffn_out, attn_out);
+    return ffn_out;
+}
+
 Tensor TransformerDecoderBlock::backward(const Tensor& grad_output) {
     if (cached_mode_ != CachedMode::DecoderOnly || cached_shape_.empty()) {
         throw std::logic_error(

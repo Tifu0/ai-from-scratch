@@ -21,6 +21,8 @@
 
 namespace ai {
 
+class KVCache;
+
 /**
  * @brief Normalization layer selector for Pre-Norm Transformer blocks.
  */
@@ -467,6 +469,28 @@ public:
                          const std::optional<IntTensor>& self_padding_mask = std::nullopt,
                          const std::optional<IntTensor>& memory_padding_mask = std::nullopt,
                          std::size_t position_offset = 0);
+
+    /**
+     * @brief Runs incremental decoder-only causal inference using a preallocated KVCache.
+     *
+     * Must be invoked under NoGradGuard on a decoder-only block (`!has_cross_attention()`).
+     * Leaves all backward activation caches untouched and avoids allocating `(B, H, T_q, T_k)`
+     * attention weight tensors when evaluation mode disables dropout.
+     *
+     * @param input Non-empty rank-3 Tensor of shape `(B, T, d_model())`.
+     * @param kv_cache Preallocated KVCache matching `(B, n_kv_heads(), head_dim)`.
+     * @param layer_idx Zero-based layer index in `[0, kv_cache.num_layers() - 1]`.
+     * @param key_padding_mask Optional IntTensor `(B, kv_cache.seq_len(layer_idx) + T)` with
+     *        values strictly in `{0, 1}` (`1` = `<pad>`, `0` = valid).
+     * @return Contiguous Row-Major output Tensor of shape `(B, T, d_model())`.
+     * @throws std::logic_error If called outside NoGradGuard or when `has_cross_attention()` is true.
+     * @throws std::out_of_range If @p layer_idx is out of bounds or RoPE bounds are exceeded.
+     * @throws std::invalid_argument If shapes mismatch, cache capacity overflows, or mask is invalid.
+     */
+    Tensor forward_cached(const Tensor& input,
+                          KVCache& kv_cache,
+                          std::size_t layer_idx,
+                          const std::optional<IntTensor>& key_padding_mask = std::nullopt);
 
     /**
      * @brief Computes decoder-only backward gradients.
