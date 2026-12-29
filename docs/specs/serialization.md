@@ -70,7 +70,7 @@ Namespace: `ai::io` | Header: `core/include/ai/serialization.hpp` | Source: `cor
   - **Trailer (4 bytes, little-endian, when CRC32 flag is set):**
     - Standard IEEE 802.3 CRC32 (polynomial `0xEDB88320`) computed over the 24-byte header plus all `payload_size` bytes.
 - **Partial-load & hyperparameter restoration rules (proposed default):**
-  - If the file contains optimizer or scheduler sections and the caller passes `nullptr`, those sections are still fully parsed, bounds-checked, and CRC-verified, then discarded (enabling weights-only inference loading).
+  - If the file contains optimizer or scheduler sections and the caller passes `nullptr`, those sections are still fully parsed, bounds-checked, hyperparameter-domain-validated, and CRC-verified, then discarded (enabling weights-only inference loading without silently ignoring corrupt hyperparameters).
   - If the caller passes non-null `optimizer` or `scheduler` and the corresponding section is absent from the file, `load_checkpoint` throws without mutating any state.
   - When both `optimizer` and `scheduler` are passed to `save_checkpoint`, the scheduler must reference that exact `Optimizer` instance (`std::invalid_argument` otherwise).
   - Structural mismatches (optimizer or scheduler concrete kind, `num_groups`, per-group `param_count`, `base_lrs` count, missing/extra parameter or buffer keys, shape/dtype mismatch) throw before mutating any state.

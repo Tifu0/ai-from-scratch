@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -19,6 +20,32 @@ namespace ai::llm {
 
 /// Callback invoked immediately as each non-`<eos>` token is generated and decoded.
 using TokenStreamCallback = std::function<void(std::int32_t token_id, std::string_view text_piece)>;
+
+/**
+ * @brief Stateful UTF-8 byte accumulator for flicker-free multi-byte streaming output.
+ *
+ * Buffers incomplete trailing bytes of valid UTF-8 sequences split across consecutive BPE token
+ * pieces and emits only complete UTF-8 codepoint sequences. Invalid standalone continuation,
+ * overlong, surrogate, or out-of-range bytes are emitted immediately so streaming never stalls.
+ */
+class Utf8StreamBuffer {
+public:
+    /**
+     * @brief Appends a raw byte chunk and returns all newly completed UTF-8 prefix bytes.
+     * @param chunk Newly decoded token byte piece (may begin or end mid-codepoint).
+     * @return Complete UTF-8 byte sequence ready to write and flush (may be empty).
+     */
+    [[nodiscard]] std::string push(std::string_view chunk);
+
+    /**
+     * @brief Returns and clears any trailing incomplete UTF-8 bytes remaining at end of stream.
+     * @return Buffered trailing bytes (empty if the stream ended on a codepoint boundary).
+     */
+    [[nodiscard]] std::string flush();
+
+private:
+    std::string pending_;
+};
 
 /**
  * @brief Generated token history and timing breakdown returned by `generate_stream()`.

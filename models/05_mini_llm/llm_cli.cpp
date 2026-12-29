@@ -6,6 +6,7 @@
 #include "llm_cli.hpp"
 #include "cli_utils.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -15,12 +16,31 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace ai::llm {
 namespace {
 
 constexpr std::uint64_t kFnvOffset = 14695981039346656037ULL;
 constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
+
+constexpr std::array<std::uint32_t, 256> make_crc32_table() noexcept {
+    std::array<std::uint32_t, 256> table{};
+    for (std::uint32_t i = 0U; i < 256U; ++i) {
+        std::uint32_t c = i;
+        for (int bit = 0; bit < 8; ++bit) {
+            if ((c & 1U) != 0U) {
+                c = 0xEDB88320U ^ (c >> 1U);
+            } else {
+                c >>= 1U;
+            }
+        }
+        table[i] = c;
+    }
+    return table;
+}
+
+constexpr auto kCrc32Table = make_crc32_table();
 
 void fnv1a_update(std::uint64_t& hash, std::string_view bytes) noexcept {
     for (const char ch : bytes) {
@@ -176,8 +196,8 @@ void parse_train(int argc, char* argv[], CLIConfig& out) {
         } else if (arg == "--kv-heads") {
             const std::int64_t kv = ai::models::parse_integer<std::int64_t>(
                 ai::models::require_value(i, argc, argv, arg), arg);
-            if (kv < 0) {
-                throw std::invalid_argument("--kv-heads must be >= 0");
+            if (kv < 0 || !std::in_range<std::int32_t>(kv) || !std::in_range<Eigen::Index>(kv)) {
+                throw std::invalid_argument("--kv-heads must be in [0, INT32_MAX]");
             }
             cfg.n_kv_heads = static_cast<Eigen::Index>(kv);
         } else if (arg == "--d-model") {
@@ -186,8 +206,8 @@ void parse_train(int argc, char* argv[], CLIConfig& out) {
         } else if (arg == "--d-ff") {
             const std::int64_t ff = ai::models::parse_integer<std::int64_t>(
                 ai::models::require_value(i, argc, argv, arg), arg);
-            if (ff < 0) {
-                throw std::invalid_argument("--d-ff must be >= 0");
+            if (ff < 0 || !std::in_range<std::int32_t>(ff) || !std::in_range<Eigen::Index>(ff)) {
+                throw std::invalid_argument("--d-ff must be in [0, INT32_MAX]");
             }
             cfg.d_ff = static_cast<Eigen::Index>(ff);
         } else if (arg == "--seq-len") {
@@ -274,6 +294,10 @@ void parse_train(int argc, char* argv[], CLIConfig& out) {
     if (!cfg.resume_path.has_value() && cfg.warmup_steps.has_value() &&
         *cfg.warmup_steps > cfg.steps) {
         throw std::invalid_argument("--warmup-steps must be <= --steps");
+    }
+    if (cfg.min_lr.has_value() && *cfg.min_lr > cfg.lr &&
+        (!cfg.resume_path.has_value() || cfg.lr_explicit)) {
+        throw std::invalid_argument("--min-lr must be <= --lr");
     }
 
     MiniLLMConfig probe;
@@ -394,7 +418,10 @@ std::string usage_text(std::string_view program_name) {
     oss << "Usage:\n"
         << "  " << program_name << " tokenize [options]\n"
         << "  " << program_name << " train [options]\n"
-        << "  " << program_name << " generate [options]\n\n"
+        << "  " << program_name << " generate [options]\n"
+        << "  " << program_name << " -h | --help\n\n"
+        << "Global options:\n"
+        << "  -h, --help                Show this help text and exit\n\n"
         << "Subcommand `tokenize`:\n"
         << "  --input <path>            Raw UTF-8/byte corpus file (required)\n"
         << "  --vocab-size <int>        Target BPE vocabulary size (default: 512)\n"
@@ -423,7 +450,8 @@ std::string usage_text(std::string_view program_name) {
         << "  --lr <rate>               Peak AdamW LR >= 0 (default: 3e-4)\n"
         << "  --min-lr <rate>           Cosine floor LR >= 0 (default: 0.1 * lr)\n"
         << "  --weight-decay <wd>       2D+ weight decay >= 0 (default: 0.01)\n"
-        << "  --warmup-steps <int>      Linear warmup steps >= 0 (default: 10% of steps)\n"
+        << "  --warmup-steps <int>      Linear warmup steps >= 0 (default: min(steps, max(1, "
+           "steps/10)))\n"
         << "  --clip-norm <norm>        Global L2 clip norm > 0 (default: 1.0)\n"
         << "  --log-every <int>         Log interval > 0 (default: 10)\n"
         << "  --eval-every <int>        Eval interval > 0 (default: 50)\n"
@@ -462,6 +490,20 @@ std::string compute_tokenizer_fingerprint(const ai::BPETokenizer& tokenizer) {
     }
     std::ostringstream oss;
     oss << std::hex << std::setfill('0') << std::setw(16) << hash;
+    return oss.str();
+}
+
+std::string compute_dataset_crc32(std::span<const std::int32_t> tokens) {
+    std::uint32_t crc = 0xFFFFFFFFU;
+    for (const std::int32_t token : tokens) {
+        const auto u = static_cast<std::uint32_t>(token);
+        for (unsigned shift = 0U; shift < 32U; shift += 8U) {
+            const auto byte = static_cast<std::uint8_t>((u >> shift) & 0xFFU);
+            crc = kCrc32Table[(crc ^ byte) & 0xFFU] ^ (crc >> 8U);
+        }
+    }
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0') << std::setw(8) << (~crc);
     return oss.str();
 }
 

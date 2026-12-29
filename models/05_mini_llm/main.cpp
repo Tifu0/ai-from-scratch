@@ -97,6 +97,40 @@ namespace {
     };
 }
 
+[[nodiscard]] ai::io::Metadata build_dataset_metadata(const ai::llm::TrainConfig& cfg,
+                                                      const ai::TokenDataset& full_tokens,
+                                                      const ai::TokenDataset* external_val) {
+    ai::io::Metadata meta{
+        {"val_split",
+         cfg.val_tokens_path.has_value() ? "external"
+                                         : ai::models::format_float_roundtrip(cfg.val_split)},
+        {"num_tokens", std::to_string(full_tokens.num_tokens())},
+        {"dataset_crc32", ai::llm::compute_dataset_crc32(full_tokens.tokens())},
+    };
+    if (external_val != nullptr) {
+        meta["val_num_tokens"] = std::to_string(external_val->num_tokens());
+        meta["val_dataset_crc32"] = ai::llm::compute_dataset_crc32(external_val->tokens());
+    }
+    return meta;
+}
+
+void warn_if_regime_mismatch(const ai::io::Metadata& loaded,
+                             const std::string& key,
+                             const std::string& cli_value,
+                             std::string_view flag_name) {
+    const auto it = loaded.find(key);
+    if (it == loaded.end()) {
+        std::cerr << "Warning: resume checkpoint is missing metadata key '" << key
+                  << "'; deterministic continuity cannot be verified for " << flag_name << ".\n";
+        return;
+    }
+    if (it->second != cli_value) {
+        std::cerr << "Warning: " << flag_name << " (" << cli_value << ") differs from checkpoint '"
+                  << key << "' (" << it->second
+                  << "); deterministic training continuity is broken.\n";
+    }
+}
+
 [[nodiscard]] ai::llm::MiniLLMConfig model_config_from_metadata(const ai::io::Metadata& meta) {
     if (require_meta_key(meta, "arch") != "mini_llm") {
         throw std::invalid_argument("Checkpoint 'arch' metadata is not 'mini_llm'");
@@ -226,6 +260,15 @@ int run_train(const ai::llm::TrainConfig& cfg) {
     ai::llm::MiniLLM model(model_cfg);
     const ai::llm::MiniLLMConfig& resolved = model.config();
     const ai::io::Metadata expected_meta = build_model_metadata(resolved, tokenizer);
+    const ai::io::Metadata expected_dataset_meta = build_dataset_metadata(
+        cfg, full_tokens, cfg.val_tokens_path.has_value() ? val_ds : nullptr);
+    ai::io::Metadata full_checkpoint_meta = expected_meta;
+    for (const auto& [key, value] : expected_dataset_meta) {
+        full_checkpoint_meta[key] = value;
+    }
+    full_checkpoint_meta["seed"] = std::to_string(cfg.seed);
+    full_checkpoint_meta["batch_size"] = std::to_string(cfg.batch_size);
+    full_checkpoint_meta["grad_accum_steps"] = std::to_string(cfg.grad_accum_steps);
 
     auto groups = ai::llm::build_param_groups(model, cfg.weight_decay);
     ai::AdamW optimizer(ai::ParamGroups::from_vector(std::move(groups)),
@@ -256,7 +299,7 @@ int run_train(const ai::llm::TrainConfig& cfg) {
     opts.save_every = cfg.save_every;
     opts.seed = cfg.seed;
     opts.save_dir = cfg.save_dir;
-    opts.checkpoint_metadata = expected_meta;
+    opts.checkpoint_metadata = full_checkpoint_meta;
 
     if (cfg.resume_path.has_value()) {
         ai::io::Metadata loaded;
@@ -264,6 +307,10 @@ int run_train(const ai::llm::TrainConfig& cfg) {
         for (const auto& [key, value] : expected_meta) {
             (void)value;
             ai::models::require_metadata_match(loaded, expected_meta, key);
+        }
+        for (const auto& [key, value] : expected_dataset_meta) {
+            (void)value;
+            ai::models::require_metadata_match(loaded, expected_dataset_meta, key);
         }
         if (cfg.steps != scheduler.total_steps()) {
             throw std::invalid_argument(
@@ -274,6 +321,12 @@ int run_train(const ai::llm::TrainConfig& cfg) {
         }
         opts.start_step = parse_metadata_step(loaded);
         opts.initial_best_loss = ai::models::parse_metadata_best_loss(loaded);
+
+        warn_if_regime_mismatch(loaded, "seed", std::to_string(cfg.seed), "--seed");
+        warn_if_regime_mismatch(
+            loaded, "batch_size", std::to_string(cfg.batch_size), "--batch-size");
+        warn_if_regime_mismatch(
+            loaded, "grad_accum_steps", std::to_string(cfg.grad_accum_steps), "--grad-accum");
 
         if (cfg.lr_explicit) {
             std::cerr << "Warning: --lr with --resume is overridden by checkpoint optimizer "
@@ -358,9 +411,18 @@ int run_generate(const ai::llm::GenerateConfig& cfg) {
     ai::llm::MiniLLM model(model_cfg);
     ai::io::load_checkpoint(cfg.checkpoint_path, model);
 
-    if (!cfg.prompt.empty()) {
-        std::cout << cfg.prompt << std::flush;
-    }
+    // Defer printing cfg.prompt until generate_stream passes all pre-checks (sampling, <bos>,
+    // prompt_ids.size() <= max_seq_len) so error exits leave stdout completely clean.
+    ai::llm::Utf8StreamBuffer utf8_buf;
+    bool prompt_printed = false;
+    auto emit_prompt_once = [&]() {
+        if (!prompt_printed) {
+            prompt_printed = true;
+            if (!cfg.prompt.empty()) {
+                std::cout << cfg.prompt;
+            }
+        }
+    };
     const ai::llm::GenerateResult result = ai::llm::generate_stream(
         model,
         tokenizer,
@@ -368,7 +430,18 @@ int run_generate(const ai::llm::GenerateConfig& cfg) {
         cfg.max_new_tokens,
         cfg.sampling,
         cfg.seed,
-        [](std::int32_t, std::string_view piece) { std::cout << piece << std::flush; });
+        [&utf8_buf, &emit_prompt_once](std::int32_t, std::string_view piece) {
+            const std::string ready = utf8_buf.push(piece);
+            if (!ready.empty()) {
+                emit_prompt_once();
+                std::cout << ready << std::flush;
+            }
+        });
+    const std::string tail = utf8_buf.flush();
+    emit_prompt_once();
+    if (!tail.empty()) {
+        std::cout << tail;
+    }
     std::cout << "\n" << std::flush;
 
     const double prefill_tps =

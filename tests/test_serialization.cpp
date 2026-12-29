@@ -858,6 +858,52 @@ void test_truncation_bitflips_and_trailing_garbage(const fs::path& dir) {
                                                 "NaN optimizer lr must throw even with valid CRC");
         AI_CHECK_MSG(float_bitwise_equal(sgd.lr(), 0.1f),
                      "NaN optimizer lr must leave optimizer unchanged");
+
+        // Same corrupt optimizer hyperparameter must also be rejected when optimizer == nullptr
+        const ai::Tensor orig_w = lin.weight().data.clone();
+        ai::test::expect_throws<std::runtime_error>(
+            [&]() { ai::io::load_checkpoint(p, lin, nullptr, nullptr); },
+            "NaN optimizer lr must throw even when optimizer pointer is nullptr");
+        AI_CHECK_MSG(tensors_bitwise_equal(lin.weight().data, orig_w),
+                     "NaN optimizer lr with nullptr optimizer must leave model unchanged");
+    }
+
+    // Corrupt scheduler hyperparameter (negative min_lr) rejected even when scheduler == nullptr
+    {
+        ai::Linear lin(2, 2, ai::InitStrategy::Xavier, 5U, false);
+        ai::SGD sgd(lin.parameters(), 0.1f);
+        ai::CosineAnnealingLR sched(sgd, 8U, 0.02f);
+        const fs::path p = dir / "neg_min_lr.aicp";
+        ai::io::save_checkpoint(p, lin, &sgd, &sched);
+        auto bytes = read_file_bytes(p);
+        // Locate 0.02f (min_lr) in the scheduler section near the end of payload and make it
+        // negative
+        const std::uint32_t target_bits = std::bit_cast<std::uint32_t>(0.02f);
+        const std::uint32_t neg_bits = std::bit_cast<std::uint32_t>(-0.02f);
+        bool patched = false;
+        for (std::size_t i = bytes.size() - 4U; i >= 28U; --i) {
+            const std::size_t off = i - 4U;
+            const std::uint32_t w = static_cast<std::uint32_t>(bytes[off]) |
+                                    (static_cast<std::uint32_t>(bytes[off + 1]) << 8U) |
+                                    (static_cast<std::uint32_t>(bytes[off + 2]) << 16U) |
+                                    (static_cast<std::uint32_t>(bytes[off + 3]) << 24U);
+            if (w == target_bits) {
+                write_u32_le(bytes, off, neg_bits);
+                patched = true;
+                break;
+            }
+        }
+        AI_CHECK_MSG(patched, "failed to locate min_lr float in test checkpoint");
+        const std::uint32_t new_crc = compute_crc32(bytes, bytes.size() - 4U);
+        write_u32_le(bytes, bytes.size() - 4U, new_crc);
+        write_file_bytes(p, bytes);
+
+        const ai::Tensor orig_w = lin.weight().data.clone();
+        ai::test::expect_throws<std::runtime_error>(
+            [&]() { ai::io::load_checkpoint(p, lin, nullptr, nullptr); },
+            "negative scheduler min_lr must throw even when scheduler pointer is nullptr");
+        AI_CHECK_MSG(tensors_bitwise_equal(lin.weight().data, orig_w),
+                     "negative scheduler min_lr with nullptr scheduler must leave model unchanged");
     }
 
     // Missing buffer key against StatefulNet

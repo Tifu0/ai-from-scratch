@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -89,8 +90,8 @@ struct GenerateConfig {
     std::filesystem::path tokenizer_path;   ///< Matching `AIBP` v1 tokenizer file.
     std::string prompt;               ///< Prompt text (may be empty if tokenizer has `<bos>`).
     std::size_t max_new_tokens{64U};  ///< Maximum tokens to generate.
+    /// Default sampling configuration.
     ai::SamplingConfig sampling{
-        ///< Default sampling configuration.
         .temperature = 0.8f,
         .top_k = 40U,
         .top_p = 0.9f,
@@ -139,5 +140,16 @@ struct CLIConfig {
  * @return 16-character lowercase hexadecimal fingerprint string.
  */
 [[nodiscard]] std::string compute_tokenizer_fingerprint(const ai::BPETokenizer& tokenizer);
+
+/**
+ * @brief Computes a deterministic IEEE 802.3 CRC32 hex fingerprint over a token ID sequence.
+ *
+ * Encodes each token ID as little-endian `uint32_t` bytes so the fingerprint is portable across
+ * host endianness and independent of on-disk `uint16`/`uint32` `AITD` packing.
+ *
+ * @param tokens Flat token ID sequence to fingerprint.
+ * @return 8-character lowercase hexadecimal CRC32 string.
+ */
+[[nodiscard]] std::string compute_dataset_crc32(std::span<const std::int32_t> tokens);
 
 }  // namespace ai::llm

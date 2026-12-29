@@ -52,7 +52,7 @@ namespace ai::llm {
  * @brief Hyperparameters defining a weight-tied RoPE decoder-only `MiniLLM` model.
  */
 struct MiniLLMConfig {
-    Eigen::Index vocab_size{0};     ///< Vocabulary size V (must be > 0).
+    Eigen::Index vocab_size{0};     ///< Vocabulary size V (must be in `[1, INT32_MAX]`).
     Eigen::Index d_model{128};      ///< Model width D (must be > 0, divisible by n_heads).
     std::size_t n_layers{4};        ///< Number of causal decoder blocks (must be > 0).
     Eigen::Index n_heads{4};        ///< Query attention head count H (must be > 0).
@@ -150,7 +150,7 @@ public:
 
     /**
      * @brief Runs incremental causal forward pass using a preallocated `KVCache` under
-     *        `NoGradGuard`.
+     *        `NoGradGuard` and evaluation mode.
      *
      * Validates all preconditions atomically before mutating @p kv_cache and leaves all backward
      * activation caches untouched.
@@ -160,8 +160,8 @@ public:
      * @param kv_cache Preallocated `KVCache` matching `(n_layers, B, n_kv_heads, head_dim)` with
      *        uniform sequence length cursor across all layers.
      * @return Contiguous Row-Major raw logit Tensor of shape `(B, T, vocab_size)`.
-     * @throws std::logic_error If called outside `NoGradGuard` or if the tied weight invariant is
-     *         violated.
+     * @throws std::logic_error If called outside `NoGradGuard`, while `is_training()` is true, or
+     *         if the tied weight invariant is violated.
      * @throws std::invalid_argument If @p input_ids is invalid, @p kv_cache dimensions mismatch,
      *         layer cursors are non-uniform, or `pos_offset + T > kv_cache.max_seq_len()`.
      * @throws std::out_of_range If `pos_offset + T > config().max_seq_len`.

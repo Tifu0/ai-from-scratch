@@ -194,8 +194,9 @@ void validate_config(const MiniLLMConfig& config) {
     if (!is_valid_ffn(config.ffn_type)) {
         throw std::invalid_argument("Invalid FFNType enumerator");
     }
-    if (config.vocab_size <= 0) {
-        throw std::invalid_argument("MiniLLMConfig::vocab_size must be > 0");
+    if (config.vocab_size <= 0 ||
+        config.vocab_size > static_cast<Eigen::Index>(std::numeric_limits<std::int32_t>::max())) {
+        throw std::invalid_argument("MiniLLMConfig::vocab_size must be in [1, INT32_MAX]");
     }
     if (config.d_model <= 0) {
         throw std::invalid_argument("MiniLLMConfig::d_model must be > 0");
@@ -386,6 +387,10 @@ void MiniLLM::backward_tokens(const ai::Tensor& grad_logits) {
 ai::Tensor MiniLLM::forward_cached(const ai::IntTensor& input_ids, ai::KVCache& kv_cache) {
     if (ai::is_grad_enabled()) {
         throw std::logic_error("MiniLLM::forward_cached requires an active NoGradGuard");
+    }
+    if (is_training()) {
+        throw std::logic_error(
+            "MiniLLM::forward_cached requires evaluation mode (set_training(false))");
     }
     validate_tied_weight(
         impl_->tied_weight, impl_->cfg.vocab_size, impl_->cfg.d_model, "MiniLLM::forward_cached");

@@ -156,6 +156,13 @@ void test_config_and_weight_tying_grad_check() {
         bad.vocab_size = 0;
         ai::test::expect_throws<std::invalid_argument>([&]() { ai::llm::validate_config(bad); },
                                                        "vocab_size == 0 must throw");
+        if constexpr (sizeof(Eigen::Index) > sizeof(std::int32_t)) {
+            bad = cfg;
+            bad.vocab_size =
+                static_cast<Eigen::Index>(std::numeric_limits<std::int32_t>::max()) + 1;
+            ai::test::expect_throws<std::invalid_argument>([&]() { ai::llm::validate_config(bad); },
+                                                           "vocab_size > INT32_MAX must throw");
+        }
         bad = cfg;
         bad.n_heads = 4;  // head_dim = 2 ok; try d_model = 6, n_heads = 2 -> head_dim = 3 (odd)
         bad.d_model = 6;
@@ -321,6 +328,16 @@ void check_kv_equivalence_for_config(ai::NormType norm_type,
         ai::test::expect_throws<std::logic_error>(
             [&]() { static_cast<void>(model.forward_cached(full_ids, cache)); },
             "forward_cached outside NoGradGuard must throw");
+    }
+
+    // forward_cached while is_training() == true must throw even under NoGradGuard
+    {
+        ai::TrainingModeGuard train_guard(model, true);
+        ai::NoGradGuard no_grad;
+        ai::KVCache cache = model.make_kv_cache(batch);
+        ai::test::expect_throws<std::logic_error>(
+            [&]() { static_cast<void>(model.forward_cached(full_ids, cache)); },
+            "forward_cached while is_training() must throw");
     }
 
     ai::NoGradGuard no_grad;
@@ -540,12 +557,58 @@ void test_eval_dropout_and_generate_edge_cases() {
     AI_CHECK_MSG(saw_divergence,
                  "generate_stream should diverge across different seeds when T > 0");
 
-    // 3. max_new_tokens == 0 returns cleanly
+    // 3. max_new_tokens == 0 returns cleanly, yet still validates sampling_config first
     const auto g_zero =
         ai::llm::generate_stream(model, tok, "Once", 0U, ai::SamplingConfig::greedy(), 42U);
     AI_CHECK_MSG(
         g_zero.generated_ids.empty() && !g_zero.stopped_on_eos && !g_zero.stopped_on_max_seq_len,
         "max_new_tokens == 0 must return empty result");
+    {
+        ai::SamplingConfig bad_temp{.temperature = -0.5f};
+        ai::test::expect_throws<std::invalid_argument>(
+            [&]() {
+                static_cast<void>(ai::llm::generate_stream(model, tok, "Once", 0U, bad_temp, 42U));
+            },
+            "max_new_tokens == 0 must still reject negative temperature");
+        ai::SamplingConfig bad_top_p{.top_p = 0.0f};
+        ai::test::expect_throws<std::invalid_argument>(
+            [&]() {
+                static_cast<void>(ai::llm::generate_stream(model, tok, "Once", 0U, bad_top_p, 42U));
+            },
+            "max_new_tokens == 0 must still reject top_p == 0");
+        ai::SamplingConfig bad_rep{.repetition_penalty = 0.0f};
+        ai::test::expect_throws<std::invalid_argument>(
+            [&]() {
+                static_cast<void>(ai::llm::generate_stream(model, tok, "Once", 0U, bad_rep, 42U));
+            },
+            "max_new_tokens == 0 must still reject repetition_penalty == 0");
+    }
+
+    // 3b. Utf8StreamBuffer holds incomplete multi-byte codepoints across pieces and drains on flush
+    {
+        ai::llm::Utf8StreamBuffer buf;
+        AI_CHECK_MSG(buf.push("ok ") == "ok ", "ASCII must emit immediately");
+        // 2-byte UTF-8: 'á' = C3 A1
+        AI_CHECK_MSG(buf.push("caf\xC3") == "caf", "leading 2-byte UTF-8 must be held back");
+        AI_CHECK_MSG(buf.push("\xA1!") == "\xC3\xA1!", "completed 2-byte UTF-8 must emit");
+        // 3-byte UTF-8: '€' = E2 82 AC
+        AI_CHECK_MSG(buf.push("\xE2").empty(), "1/3 byte must be held back");
+        AI_CHECK_MSG(buf.push("\x82").empty(), "2/3 byte must be held back");
+        AI_CHECK_MSG(buf.push("\xAC") == "\xE2\x82\xAC", "3/3 byte must emit complete euro sign");
+        // 4-byte UTF-8 emoji: U+1F600 = F0 9F 98 80
+        AI_CHECK_MSG(buf.push("\xF0\x9F").empty(), "2/4 emoji bytes must be held back");
+        AI_CHECK_MSG(buf.push("\x98\x80") == "\xF0\x9F\x98\x80",
+                     "4/4 emoji bytes must emit complete emoji");
+        // Invalid standalone/overlong/surrogate bytes release without stalling following ASCII
+        AI_CHECK_MSG(buf.push("\x80X") == "\x80X", "bare continuation byte must not stall");
+        AI_CHECK_MSG(buf.push("\xC0Y") == "\xC0Y", "overlong lead byte must not stall");
+        AI_CHECK_MSG(buf.push("\xED\xA0Z") == "\xED\xA0Z", "UTF-16 surrogate must not stall");
+        AI_CHECK_MSG(buf.push("\xF4\x90W") == "\xF4\x90W", "out-of-range U+110000 must not stall");
+        // Incomplete tail drained cleanly on flush()
+        AI_CHECK_MSG(buf.push("\xF0\x9F").empty(), "trailing incomplete emoji held");
+        AI_CHECK_MSG(buf.flush() == "\xF0\x9F", "flush() must drain trailing bytes");
+        AI_CHECK_MSG(buf.flush().empty(), "second flush() must be empty");
+    }
 
     // 4. Empty prompt uses <bos> when configured
     const auto g_empty =
@@ -749,6 +812,51 @@ void test_trainer_split_grad_accum_and_resume(const std::filesystem::path& dir) 
     ai::io::Metadata loaded;
     ai::io::load_checkpoint(save_dir / "latest.ckpt", m_part2, &opt_p2, &sched_p2, &loaded);
     AI_CHECK_MSG(loaded.at("step") == "6", "saved step metadata must be 6");
+    AI_CHECK_MSG(loaded.at("seed") == "707", "saved seed metadata must be 707");
+    AI_CHECK_MSG(loaded.at("batch_size") == "4", "saved batch_size metadata must be 4");
+    AI_CHECK_MSG(loaded.at("grad_accum_steps") == "2", "saved grad_accum_steps metadata must be 2");
+
+    // 4. Double-precision perplexity/loss metadata does not overflow float when loss > 88.72
+    {
+        const std::filesystem::path high_dir = dir / "high_loss_meta";
+        ai::llm::MiniLLM m_hi(cfg);
+        for (ai::Parameter* p : m_hi.parameters()) {
+            if (p->data.rank() == 2) {
+                p->data.fill(0.0f);
+            }
+        }
+        // Push tied embedding row 0 strongly negative and row 1 strongly positive for huge loss
+        auto named = m_hi.named_parameters();
+        for (const auto& [name, p] : named) {
+            if (name == "embedding.weight") {
+                for (std::size_t r = 0; r < p->data.dim(0); ++r) {
+                    for (std::size_t c = 0; c < p->data.dim(1); ++c) {
+                        p->data.data()[r * p->data.dim(1) + c] = (r == 0U) ? -25.0f : 25.0f;
+                    }
+                }
+            }
+        }
+        // Use a tiny dataset whose target is token 0 while inputs drive logits toward row 1
+        std::vector<std::int32_t> hi_tokens = {1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0};
+        ai::TokenDataset hi_ds(hi_tokens, 4U);
+        auto g_hi = ai::llm::build_param_groups(m_hi, 0.0f);
+        ai::AdamW opt_hi(ai::ParamGroups::from_vector(std::move(g_hi)), 0.0f);
+        ai::llm::LLMTrainOptions opts_hi;
+        opts_hi.total_steps = 1U;
+        opts_hi.batch_size = 2U;
+        opts_hi.save_every = 1U;
+        opts_hi.save_dir = high_dir;
+        opts_hi.clip_norm = std::nullopt;
+        const auto res_hi = ai::llm::train_llm(m_hi, opt_hi, hi_ds, opts_hi);
+        const ai::io::Metadata hi_meta = ai::io::read_checkpoint_metadata(high_dir / "latest.ckpt");
+        AI_CHECK_MSG(res_hi.last_loss > 88.72,
+                     "test setup requires loss > 88.72 to detect float32 perplexity overflow");
+        AI_CHECK_MSG(hi_meta.at("perplexity") != "inf" && hi_meta.at("perplexity") != "+inf",
+                     "checkpoint perplexity metadata must remain finite in double precision");
+        const double parsed_ppl = std::stod(hi_meta.at("perplexity"));
+        AI_CHECK_MSG(std::isfinite(parsed_ppl) && parsed_ppl > 1e38,
+                     "checkpoint perplexity metadata must preserve values exceeding FLT_MAX");
+    }
 
     ai::llm::LLMTrainOptions opts_p2 = opts_full;
     opts_p2.start_step = 6U;
@@ -779,11 +887,16 @@ void test_trainer_split_grad_accum_and_resume(const std::filesystem::path& dir) 
 }
 
 void test_cli_parse_args() {
-    // Help
+    // Help and usage_text content
     {
         ArgvBuilder args({"ai_llm", "--help"});
         const auto cfg = ai::llm::parse_args(args.argc(), args.argv());
         AI_CHECK_MSG(cfg.subcommand == ai::llm::Subcommand::Help, "--help must select Help");
+        const std::string help = ai::llm::usage_text("ai_llm");
+        AI_CHECK_MSG(help.find("-h") != std::string::npos &&
+                         help.find("--help") != std::string::npos &&
+                         help.find("min(steps, max(1, steps/10))") != std::string::npos,
+                     "usage_text must document -h/--help and exact --warmup-steps formula");
     }
 
     // Tokenize
@@ -890,6 +1003,60 @@ void test_cli_parse_args() {
                 "2"},
                "odd head_dim must throw");
     expect_bad({"ai_llm",
+                "train",
+                "--tokens",
+                "d.bin",
+                "--tokenizer",
+                "b.bin",
+                "--kv-heads",
+                "2147483648"},
+               "--kv-heads > INT32_MAX must throw");
+    expect_bad(
+        {"ai_llm", "train", "--tokens", "d.bin", "--tokenizer", "b.bin", "--d-ff", "2147483648"},
+        "--d-ff > INT32_MAX must throw");
+    expect_bad({"ai_llm",
+                "train",
+                "--tokens",
+                "d.bin",
+                "--tokenizer",
+                "b.bin",
+                "--lr",
+                "1e-3",
+                "--min-lr",
+                "2e-3"},
+               "--min-lr > --lr must throw");
+    expect_bad({"ai_llm", "train", "--tokens", "d.bin", "--tokenizer", "b.bin", "--min-lr", "1e-2"},
+               "--min-lr > default --lr must throw");
+    expect_bad({"ai_llm",
+                "train",
+                "--tokens",
+                "d.bin",
+                "--tokenizer",
+                "b.bin",
+                "--resume",
+                "c.ckpt",
+                "--lr",
+                "1e-3",
+                "--min-lr",
+                "2e-3"},
+               "--min-lr > explicit --lr on --resume must throw");
+    // On --resume without explicit --lr, --min-lr is allowed (checkpoint supplies actual lr)
+    {
+        ArgvBuilder args({"ai_llm",
+                          "train",
+                          "--tokens",
+                          "d.bin",
+                          "--tokenizer",
+                          "b.bin",
+                          "--resume",
+                          "c.ckpt",
+                          "--min-lr",
+                          "1e-3"});
+        const auto cfg = ai::llm::parse_args(args.argc(), args.argv());
+        AI_CHECK_MSG(cfg.train.min_lr_explicit && !cfg.train.lr_explicit,
+                     "--resume with --min-lr only must parse cleanly");
+    }
+    expect_bad({"ai_llm",
                 "generate",
                 "--checkpoint",
                 "c.ckpt",
@@ -900,6 +1067,17 @@ void test_cli_parse_args() {
                 "--top-p",
                 "0.0"},
                "top_p == 0.0 must throw");
+
+    // Dataset CRC32 determinism, sensitivity, and 8-char lowercase hex formatting
+    {
+        const std::vector<std::int32_t> a{1, 2, 3, 4, 5};
+        const std::vector<std::int32_t> b{1, 2, 3, 4, 6};
+        const std::string crc_a1 = ai::llm::compute_dataset_crc32(a);
+        const std::string crc_a2 = ai::llm::compute_dataset_crc32(a);
+        const std::string crc_b = ai::llm::compute_dataset_crc32(b);
+        AI_CHECK_MSG(crc_a1.size() == 8U && crc_a1 == crc_a2 && crc_a1 != crc_b,
+                     "compute_dataset_crc32 must be deterministic, sensitive, and 8 hex chars");
+    }
 
     // Tokenizer fingerprint determinism and sensitivity
     ai::BPETokenizer t1;

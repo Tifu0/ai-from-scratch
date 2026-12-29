@@ -665,6 +665,8 @@ void load_checkpoint(const std::filesystem::path& path,
                 "Checkpoint does not contain the requested optimizer section");
         }
         detail::CheckpointAccess::validate_optimizer_snapshot(*optimizer, staged_opt);
+    } else if (has_opt_section) {
+        detail::CheckpointAccess::validate_optimizer_snapshot_domain(staged_opt);
     }
 
     if (scheduler != nullptr) {
@@ -680,6 +682,8 @@ void load_checkpoint(const std::filesystem::path& path,
         const Optimizer* effective_opt = (optimizer != nullptr) ? optimizer : &bound_opt;
         detail::CheckpointAccess::validate_scheduler_snapshot(
             *scheduler, staged_sched, effective_opt);
+    } else if (has_sched_section) {
+        detail::CheckpointAccess::validate_scheduler_snapshot_domain(staged_sched);
     }
 
     // Phase 3: Non-throwing commit.

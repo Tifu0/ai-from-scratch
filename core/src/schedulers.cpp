@@ -287,13 +287,54 @@ SchedulerSnapshot CheckpointAccess::snapshot_scheduler(const LRScheduler& schedu
     throw std::invalid_argument("Unsupported LRScheduler subclass for checkpoint serialization");
 }
 
-void CheckpointAccess::validate_scheduler_snapshot(const LRScheduler& target,
-                                                   const SchedulerSnapshot& snapshot,
-                                                   const Optimizer* effective_optimizer) {
+void CheckpointAccess::validate_scheduler_snapshot_domain(const SchedulerSnapshot& snapshot) {
     validate_ckpt_size_t(snapshot.step_count, "step_count");
     if (snapshot.base_lrs.empty()) {
         throw std::runtime_error("Checkpoint scheduler base_lrs must not be empty");
     }
+    for (const float base_lr : snapshot.base_lrs) {
+        validate_ckpt_sched_non_negative(base_lr, "base_lr");
+    }
+
+    switch (snapshot.kind) {
+        case SchedulerKind::StepLR:
+            validate_ckpt_size_t(snapshot.step_size, "step_size");
+            if (snapshot.step_size == 0) {
+                throw std::runtime_error("Checkpoint StepLR step_size must be > 0");
+            }
+            validate_ckpt_sched_non_negative(snapshot.gamma, "gamma");
+            return;
+        case SchedulerKind::LinearWarmup:
+            validate_ckpt_size_t(snapshot.warmup_steps, "warmup_steps");
+            validate_ckpt_sched_start_factor(snapshot.start_factor);
+            return;
+        case SchedulerKind::CosineAnnealingLR:
+            validate_ckpt_size_t(snapshot.total_steps, "total_steps");
+            if (snapshot.total_steps == 0) {
+                throw std::runtime_error("Checkpoint CosineAnnealingLR total_steps must be > 0");
+            }
+            validate_ckpt_sched_non_negative(snapshot.min_lr, "min_lr");
+            return;
+        case SchedulerKind::WarmupCosineLR:
+            validate_ckpt_size_t(snapshot.warmup_steps, "warmup_steps");
+            validate_ckpt_size_t(snapshot.total_steps, "total_steps");
+            if (snapshot.total_steps == 0 || snapshot.warmup_steps > snapshot.total_steps) {
+                throw std::runtime_error(
+                    "Checkpoint WarmupCosineLR requires total_steps > 0 and warmup_steps <= "
+                    "total_steps");
+            }
+            validate_ckpt_sched_non_negative(snapshot.min_lr, "min_lr");
+            validate_ckpt_sched_start_factor(snapshot.start_factor);
+            return;
+    }
+    throw std::runtime_error("Unsupported scheduler kind in checkpoint");
+}
+
+void CheckpointAccess::validate_scheduler_snapshot(const LRScheduler& target,
+                                                   const SchedulerSnapshot& snapshot,
+                                                   const Optimizer* effective_optimizer) {
+    validate_scheduler_snapshot_domain(snapshot);
+
     if (snapshot.base_lrs.size() != target.base_lrs_.size()) {
         throw std::invalid_argument(
             "Checkpoint scheduler base_lrs count does not match target scheduler");
@@ -307,9 +348,6 @@ void CheckpointAccess::validate_scheduler_snapshot(const LRScheduler& target,
                 "Checkpoint scheduler base_lrs count does not match optimizer group count");
         }
     }
-    for (const float base_lr : snapshot.base_lrs) {
-        validate_ckpt_sched_non_negative(base_lr, "base_lr");
-    }
 
     switch (snapshot.kind) {
         case SchedulerKind::StepLR:
@@ -317,19 +355,12 @@ void CheckpointAccess::validate_scheduler_snapshot(const LRScheduler& target,
                 throw std::invalid_argument(
                     "Checkpoint scheduler kind (StepLR) does not match target scheduler");
             }
-            validate_ckpt_size_t(snapshot.step_size, "step_size");
-            if (snapshot.step_size == 0) {
-                throw std::runtime_error("Checkpoint StepLR step_size must be > 0");
-            }
-            validate_ckpt_sched_non_negative(snapshot.gamma, "gamma");
             return;
         case SchedulerKind::LinearWarmup:
             if (dynamic_cast<const LinearWarmup*>(&target) == nullptr) {
                 throw std::invalid_argument(
                     "Checkpoint scheduler kind (LinearWarmup) does not match target scheduler");
             }
-            validate_ckpt_size_t(snapshot.warmup_steps, "warmup_steps");
-            validate_ckpt_sched_start_factor(snapshot.start_factor);
             return;
         case SchedulerKind::CosineAnnealingLR:
             if (dynamic_cast<const CosineAnnealingLR*>(&target) == nullptr) {
@@ -337,26 +368,12 @@ void CheckpointAccess::validate_scheduler_snapshot(const LRScheduler& target,
                     "Checkpoint scheduler kind (CosineAnnealingLR) does not match target "
                     "scheduler");
             }
-            validate_ckpt_size_t(snapshot.total_steps, "total_steps");
-            if (snapshot.total_steps == 0) {
-                throw std::runtime_error("Checkpoint CosineAnnealingLR total_steps must be > 0");
-            }
-            validate_ckpt_sched_non_negative(snapshot.min_lr, "min_lr");
             return;
         case SchedulerKind::WarmupCosineLR:
             if (dynamic_cast<const WarmupCosineLR*>(&target) == nullptr) {
                 throw std::invalid_argument(
                     "Checkpoint scheduler kind (WarmupCosineLR) does not match target scheduler");
             }
-            validate_ckpt_size_t(snapshot.warmup_steps, "warmup_steps");
-            validate_ckpt_size_t(snapshot.total_steps, "total_steps");
-            if (snapshot.total_steps == 0 || snapshot.warmup_steps > snapshot.total_steps) {
-                throw std::runtime_error(
-                    "Checkpoint WarmupCosineLR requires total_steps > 0 and warmup_steps <= "
-                    "total_steps");
-            }
-            validate_ckpt_sched_non_negative(snapshot.min_lr, "min_lr");
-            validate_ckpt_sched_start_factor(snapshot.start_factor);
             return;
     }
     throw std::runtime_error("Unsupported scheduler kind in checkpoint");
