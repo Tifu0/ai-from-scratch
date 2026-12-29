@@ -3,6 +3,7 @@
 #include "ai/conv2d.hpp"
 #include "ai/data.hpp"
 #include "ai/embedding.hpp"
+#include "ai/kv_cache.hpp"
 #include "ai/linear.hpp"
 #include "ai/losses.hpp"
 #include "ai/mha.hpp"
@@ -134,6 +135,7 @@ public:
 
         print_conv_speedup("(32,64->128,16)");
         print_conv_speedup("(16,64->16,56)");
+        print_kv_cache_speedup();
     }
 
 private:
@@ -176,6 +178,16 @@ private:
         std::cout << "Conv2D 1x1 fast-path speedup " << tag << ": fwd=" << std::fixed
                   << std::setprecision(2) << (*im2col_fwd / *fast_fwd)
                   << "x, bwd=" << (*im2col_bwd / *fast_bwd) << "x\n";
+    }
+
+    void print_kv_cache_speedup() const {
+        const auto full_ms = median_for("Decode 4xBlk full-prefix (P=64,G=128)");
+        const auto kv_ms = median_for("Decode 4xBlk KVCache (P=64,G=128)");
+        if (!full_ms || !kv_ms || *kv_ms <= 0.0) {
+            return;
+        }
+        std::cout << "KVCache decode speedup (4xBlk, P=64, G=128): " << std::fixed
+                  << std::setprecision(2) << (*full_ms / *kv_ms) << "x\n";
     }
 
     std::vector<BenchEntry> entries_;
@@ -1083,6 +1095,87 @@ double bench_transformer_decoder_block(BenchRecorder& recorder) {
     return sink;
 }
 
+double bench_kv_cache_decode(BenchRecorder& recorder) {
+    double sink = 0.0;
+    constexpr std::size_t kLayers = 4;
+    constexpr std::size_t kDim = 128;
+    constexpr std::size_t kHeads = 4;
+    constexpr std::size_t kKvHeads = 2;
+    constexpr std::size_t kFfnDim = 352;
+    constexpr std::size_t kPromptLen = 64;
+    constexpr std::size_t kGenTokens = 128;
+    constexpr std::size_t kMaxSeqLen = kPromptLen + kGenTokens;
+
+    std::vector<std::unique_ptr<ai::TransformerDecoderBlock>> blocks;
+    blocks.reserve(kLayers);
+    for (std::size_t layer = 0; layer < kLayers; ++layer) {
+        auto blk = std::make_unique<ai::TransformerDecoderBlock>(ai::TransformerBlockConfig{
+            .d_model = static_cast<Eigen::Index>(kDim),
+            .n_heads = static_cast<Eigen::Index>(kHeads),
+            .n_kv_heads = static_cast<Eigen::Index>(kKvHeads),
+            .d_ff = static_cast<Eigen::Index>(kFfnDim),
+            .norm_type = ai::NormType::RMSNorm,
+            .ffn_type = ai::FFNType::SwiGLU,
+            .use_bias = false,
+            .use_rope = true,
+            .rope_max_seq_len = static_cast<Eigen::Index>(kMaxSeqLen),
+            .has_cross_attention = false,
+            .seed = 1600U + static_cast<std::uint32_t>(layer * 17U),
+        });
+        blk->set_training(false);
+        blocks.push_back(std::move(blk));
+    }
+
+    const ai::Tensor full_seq = make_random_tensor(ai::TensorShape({1U, kMaxSeqLen, kDim}), 1701U);
+    std::vector<ai::Tensor> full_prefixes;
+    full_prefixes.reserve(kGenTokens);
+    for (std::size_t step = 0; step < kGenTokens; ++step) {
+        full_prefixes.push_back(full_seq.slice(1U, 0U, kPromptLen + step + 1U).contiguous());
+    }
+    const ai::Tensor prompt = full_seq.slice(1U, 0U, kPromptLen).contiguous();
+    std::vector<ai::Tensor> decode_steps;
+    decode_steps.reserve(kGenTokens);
+    for (std::size_t step = 0; step < kGenTokens; ++step) {
+        decode_steps.push_back(
+            full_seq.slice(1U, kPromptLen + step, kPromptLen + step + 1U).contiguous());
+    }
+
+    ai::KVCache cache(kLayers, 1U, kKvHeads, kMaxSeqLen, kDim / kHeads);
+    const double gen_tokens = static_cast<double>(kGenTokens);
+
+    const double full_ms = benchmark_median_ms(1, 3, [&]() {
+        ai::NoGradGuard guard;
+        for (std::size_t step = 0; step < kGenTokens; ++step) {
+            ai::Tensor h = full_prefixes[step];
+            for (std::size_t layer = 0; layer < kLayers; ++layer) {
+                h = blocks[layer]->forward(h);
+            }
+            const std::size_t last_idx = h.dim(1U) - 1U;
+            sink += static_cast<double>(h.at({0U, last_idx, 0U}));
+        }
+    });
+    recorder.record_rate("Decode 4xBlk full-prefix (P=64,G=128)", full_ms, gen_tokens, "tok/s");
+
+    const double kv_ms = benchmark_median_ms(1, 3, [&]() {
+        ai::NoGradGuard guard;
+        cache.reset();
+        ai::Tensor h = prompt;
+        for (std::size_t layer = 0; layer < kLayers; ++layer) {
+            h = blocks[layer]->forward_cached(h, cache, layer);
+        }
+        sink += static_cast<double>(h.at({0U, h.dim(1U) - 1U, 0U}));
+        for (std::size_t step = 0; step < kGenTokens; ++step) {
+            ai::Tensor step_h = decode_steps[step];
+            for (std::size_t layer = 0; layer < kLayers; ++layer) {
+                step_h = blocks[layer]->forward_cached(step_h, cache, layer);
+            }
+            sink += static_cast<double>(step_h.at({0U, 0U, 0U}));
+        }
+    });
+    recorder.record_rate("Decode 4xBlk KVCache (P=64,G=128)", kv_ms, gen_tokens, "tok/s");
+    return sink;
+}
+
 double run_all_benchmarks(BenchRecorder& recorder) {
     double checksum = 0.0;
     checksum += bench_linear(recorder, 64, 784, 256);
@@ -1098,6 +1191,7 @@ double run_all_benchmarks(BenchRecorder& recorder) {
     checksum += bench_sdpa_long_and_inference(recorder);
     checksum += bench_phase4_primitives(recorder);
     checksum += bench_transformer_decoder_block(recorder);
+    checksum += bench_kv_cache_decode(recorder);
     return checksum;
 }
 
