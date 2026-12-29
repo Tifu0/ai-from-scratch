@@ -232,6 +232,8 @@ void test_kv_cache_zero_copy_and_strides() {
     check_kv_zero_copy_case(3, 3, 6, 2, 12, 8, 100U);
     // MHA with B > 1 and n_kv_heads == n_heads > 1
     check_kv_zero_copy_case(1, 3, 4, 4, 10, 4, 200U);
+    // MQA with B > 1 and n_kv_heads == 1
+    check_kv_zero_copy_case(2, 3, 4, 1, 12, 8, 250U);
 }
 
 void run_mha_schedule_check(ai::MultiHeadAttention& mha,
@@ -367,6 +369,39 @@ void test_mha_forward_cached_equivalence() {
         16,
         331U);
 
+    // B=2, MQA (H=4, H_kv=1), with RoPE
+    verify_mha_cached_case(
+        ai::MultiHeadAttentionConfig{
+            .embed_dim = 16,
+            .n_heads = 4,
+            .n_kv_heads = 1,
+            .is_causal = true,
+            .use_bias = false,
+            .use_rope = true,
+            .rope_max_seq_len = 16,
+            .seed = 335U,
+        },
+        2,
+        11,
+        16,
+        336U);
+
+    // B=2, MQA (H=4, H_kv=1), without RoPE
+    verify_mha_cached_case(
+        ai::MultiHeadAttentionConfig{
+            .embed_dim = 16,
+            .n_heads = 4,
+            .n_kv_heads = 1,
+            .is_causal = true,
+            .use_bias = true,
+            .use_rope = false,
+            .seed = 337U,
+        },
+        2,
+        11,
+        16,
+        338U);
+
     // Eval mode with configured attn_dropout > 0 matches zero-dropout full forward.
     const ai::MultiHeadAttentionConfig drop_cfg{
         .embed_dim = 16,
@@ -486,6 +521,74 @@ void test_decoder_block_and_stack_cached_equivalence() {
             16,
             430U + static_cast<std::uint32_t>(batch_size));
     }
+
+    // Remaining NormType x FFNType combinations, use_rope = false, and MQA (n_kv_heads = 1).
+    verify_decoder_cached_case(
+        ai::TransformerBlockConfig{
+            .d_model = 16,
+            .n_heads = 4,
+            .n_kv_heads = 2,
+            .d_ff = 32,
+            .norm_type = ai::NormType::LayerNorm,
+            .ffn_type = ai::FFNType::SwiGLU,
+            .use_bias = true,
+            .use_rope = true,
+            .rope_max_seq_len = 16,
+            .seed = 440U,
+        },
+        2,
+        11,
+        16,
+        441U);
+    verify_decoder_cached_case(
+        ai::TransformerBlockConfig{
+            .d_model = 16,
+            .n_heads = 4,
+            .n_kv_heads = 1,
+            .d_ff = 32,
+            .norm_type = ai::NormType::LayerNorm,
+            .ffn_type = ai::FFNType::SwiGLU,
+            .use_bias = false,
+            .use_rope = false,
+            .seed = 442U,
+        },
+        2,
+        11,
+        16,
+        443U);
+    verify_decoder_cached_case(
+        ai::TransformerBlockConfig{
+            .d_model = 16,
+            .n_heads = 4,
+            .n_kv_heads = 1,
+            .d_ff = 32,
+            .norm_type = ai::NormType::RMSNorm,
+            .ffn_type = ai::FFNType::GELU,
+            .use_bias = false,
+            .use_rope = true,
+            .rope_max_seq_len = 16,
+            .seed = 444U,
+        },
+        2,
+        11,
+        16,
+        445U);
+    verify_decoder_cached_case(
+        ai::TransformerBlockConfig{
+            .d_model = 16,
+            .n_heads = 4,
+            .n_kv_heads = 2,
+            .d_ff = 32,
+            .norm_type = ai::NormType::RMSNorm,
+            .ffn_type = ai::FFNType::GELU,
+            .use_bias = true,
+            .use_rope = false,
+            .seed = 446U,
+        },
+        2,
+        11,
+        16,
+        447U);
 
     // Multi-layer stack (L = 3) sharing one KVCache(3, ...) with B = 2 and H_kv = 2.
     constexpr std::size_t kLayers = 3;
@@ -771,6 +874,87 @@ void test_padding_mask_and_isolation() {
             [&] { static_cast<void>(dec.forward_cached(dec_tok, cache_clean, 0, bad_val_mask)); },
             "DecoderBlock forward_cached mask with value 2 must throw");
         AI_CHECK(cache_clean.seq_len(0) == 4);
+    }
+
+    // 3. Exact isolation when masked <pad> positions contain NaN, +inf, and -inf.
+    {
+        ai::Tensor x_poisoned = x.clone();
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pos_inf = std::numeric_limits<float>::infinity();
+        const float neg_inf = -std::numeric_limits<float>::infinity();
+        for (std::size_t b = 0; b < kBatch; ++b) {
+            for (std::size_t t = 0; t < kSeqLen; ++t) {
+                if (full_mask.at({b, t}) == 1) {
+                    for (std::size_t d = 0; d < kDModel; ++d) {
+                        const std::size_t kind = (b + t + d) % 3;
+                        x_poisoned.at({b, t, d}) =
+                            (kind == 0) ? qnan : ((kind == 1) ? pos_inf : neg_inf);
+                    }
+                }
+            }
+        }
+
+        const std::vector<std::pair<std::size_t, std::size_t>> schedule{
+            {0, 4}, {4, 5}, {5, 6}, {6, 8}};
+
+        ai::MultiHeadAttention mha(ai::MultiHeadAttentionConfig{
+            .embed_dim = static_cast<Eigen::Index>(kDModel),
+            .n_heads = 4,
+            .n_kv_heads = 1,
+            .is_causal = true,
+            .use_bias = false,
+            .use_rope = true,
+            .rope_max_seq_len = static_cast<Eigen::Index>(kMaxSeq),
+            .seed = 520U,
+        });
+        ai::TransformerDecoderBlock dec(ai::TransformerBlockConfig{
+            .d_model = static_cast<Eigen::Index>(kDModel),
+            .n_heads = 4,
+            .n_kv_heads = 1,
+            .d_ff = 32,
+            .norm_type = ai::NormType::RMSNorm,
+            .ffn_type = ai::FFNType::GELU,
+            .use_bias = true,
+            .use_rope = false,
+            .seed = 521U,
+        });
+        mha.set_training(false);
+        dec.set_training(false);
+
+        ai::NoGradGuard guard;
+        ai::KVCache mha_clean(1, kBatch, 1, kMaxSeq, 4);
+        ai::KVCache mha_pois(1, kBatch, 1, kMaxSeq, 4);
+        ai::KVCache dec_clean(1, kBatch, 1, kMaxSeq, 4);
+        ai::KVCache dec_pois(1, kBatch, 1, kMaxSeq, 4);
+
+        for (const auto& [start, end] : schedule) {
+            const ai::IntTensor step_mask = full_mask.slice(1, 0, end).contiguous();
+            const ai::Tensor x_c = x.slice(1, start, end).contiguous();
+            const ai::Tensor x_p = x_poisoned.slice(1, start, end).contiguous();
+
+            const ai::Tensor mo_c = mha.forward_cached(x_c, mha_clean, 0, step_mask);
+            const ai::Tensor mo_p = mha.forward_cached(x_p, mha_pois, 0, step_mask);
+            const ai::Tensor do_c = dec.forward_cached(x_c, dec_clean, 0, step_mask);
+            const ai::Tensor do_p = dec.forward_cached(x_p, dec_pois, 0, step_mask);
+
+            for (std::size_t b = 0; b < kBatch; ++b) {
+                for (std::size_t local_t = 0; local_t < end - start; ++local_t) {
+                    if (full_mask.at({b, start + local_t}) == 0) {
+                        for (std::size_t d = 0; d < kDModel; ++d) {
+                            const float mv_c = mo_c.at({b, local_t, d});
+                            const float mv_p = mo_p.at({b, local_t, d});
+                            const float dv_c = do_c.at({b, local_t, d});
+                            const float dv_p = do_p.at({b, local_t, d});
+                            AI_CHECK_MSG(std::isfinite(mv_p) && mv_p == mv_c,
+                                         "MHA unpadded output contaminated by NaN/inf <pad>");
+                            AI_CHECK_MSG(std::isfinite(dv_p) && dv_p == dv_c,
+                                         "DecoderBlock unpadded output contaminated by NaN/inf "
+                                         "<pad>");
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

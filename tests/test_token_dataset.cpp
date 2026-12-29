@@ -792,17 +792,35 @@ void test_from_bin_corruption_and_error_handling() {
             "from_bin with UInt32 token ID > INT32_MAX must throw std::runtime_error");
     }
 
-    // Valid UInt32 file single-bit payload flip must throw std::runtime_error.
+    // Valid UInt16 and UInt32 files: single-bit payload flips must be caught specifically by CRC32
+    // (regression M7) even though the flipped token IDs remain in valid numeric range.
     {
+        std::vector<std::uint8_t> u16_flipped = valid_raw;
+        u16_flipped[kAitdHeaderBytes + 1U] ^= 0x01U;
+        write_raw_bytes(corrupt_path, u16_flipped);
+        bool u16_crc_failed = false;
+        try {
+            static_cast<void>(ai::TokenDataset::from_bin(corrupt_path, 1U));
+        } catch (const std::runtime_error& err) {
+            u16_crc_failed = (std::string(err.what()).find("CRC32") != std::string::npos);
+        }
+        AI_CHECK_MSG(u16_crc_failed,
+                     "from_bin on UInt16 payload bit-flip must fail AITD CRC32 integrity check");
+
         const auto u32_path = tmp.file("valid_u32_flip.bin");
         ai::TokenDataset::save_bin(
             u32_path, std::vector<std::int32_t>{10, 20, 30, 40}, ai::TokenDType::UInt32);
         std::vector<std::uint8_t> u32_flipped = read_raw_bytes(u32_path);
         u32_flipped[kAitdHeaderBytes + 2U] ^= 0x04U;
         write_raw_bytes(u32_path, u32_flipped);
-        ai::test::expect_throws<std::runtime_error>(
-            [&]() { static_cast<void>(ai::TokenDataset::from_bin(u32_path, 1U)); },
-            "from_bin on UInt32 payload bit-flip must throw std::runtime_error");
+        bool u32_crc_failed = false;
+        try {
+            static_cast<void>(ai::TokenDataset::from_bin(u32_path, 1U));
+        } catch (const std::runtime_error& err) {
+            u32_crc_failed = (std::string(err.what()).find("CRC32") != std::string::npos);
+        }
+        AI_CHECK_MSG(u32_crc_failed,
+                     "from_bin on UInt32 payload bit-flip must fail AITD CRC32 integrity check");
     }
 }
 

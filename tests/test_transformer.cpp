@@ -205,10 +205,12 @@ void test_ffn_and_swiglu_finite_diff() {
         ai::test::expect_throws<std::logic_error>([&] { static_cast<void>(sg_nb.backward(w_nb)); },
                                                   "SwiGLU backward after clear_cache() must throw");
 
-        // FeedForward::clear_cache() invalidates backward, is idempotent, and preserves weights & mode.
+        // FeedForward::clear_cache() invalidates backward, is idempotent, preserves weights & mode,
+        // and allows a subsequent forward()/backward() cycle cleanly.
         ai::FeedForward ff_cc(6, 12, 219U, 0.0f, true, ai::GeluApproximation::Exact);
         ff_cc.zero_grad();
-        static_cast<void>(ff_cc.forward(x_nb));
+        const ai::Tensor ff_y_before = ff_cc.forward(x_nb);
+        const ai::Tensor ff_dx_before = ff_cc.backward(w_nb);
         const ai::Tensor ff_w0_before = ff_cc.named_parameters()[0].second->data.clone();
         ff_cc.set_training(false);
         ff_cc.clear_cache();
@@ -219,6 +221,11 @@ void test_ffn_and_swiglu_finite_diff() {
         ai::test::expect_throws<std::logic_error>(
             [&] { static_cast<void>(ff_cc.backward(w_nb)); },
             "FeedForward backward after clear_cache() must throw");
+        ff_cc.zero_grad();
+        const ai::Tensor ff_y_after = ff_cc.forward(x_nb);
+        const ai::Tensor ff_dx_after = ff_cc.backward(w_nb);
+        AI_CHECK(ai::test::tensors_approx_equal(ff_y_after, ff_y_before, 0.0f, 0.0f));
+        AI_CHECK(ai::test::tensors_approx_equal(ff_dx_after, ff_dx_before, 0.0f, 0.0f));
 
         // Canonical lowercase string formatters for NormType and FFNType.
         AI_CHECK(ai::to_string(ai::NormType::LayerNorm) == "layernorm");

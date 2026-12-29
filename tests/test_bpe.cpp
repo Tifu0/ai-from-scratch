@@ -430,6 +430,20 @@ void test_training_merges_tie_breaking_and_retraining() {
     AI_CHECK(tok.num_merges() == 2U);
     AI_CHECK(tok.vocab_size() == tok.base_vocab_size() + 2U);
 
+    // Regression (M6): retraining from non-zero merges with 100'000'000 vocab_size on empty and
+    // 1-byte corpora resets cleanly to the exact base vocabulary without std::bad_alloc.
+    constexpr std::size_t kLargeVocab = 100'000'000U;
+    tok.train("ababab", 260U, 2U);
+    AI_CHECK(tok.num_merges() == 1U);
+    tok.train("", kLargeVocab, 2U);
+    AI_CHECK(tok.num_merges() == 0U);
+    AI_CHECK(tok.vocab_size() == tok.base_vocab_size());
+    tok.train("ababab", 260U, 2U);
+    AI_CHECK(tok.num_merges() == 1U);
+    tok.train("z", kLargeVocab, 1U);
+    AI_CHECK(tok.num_merges() == 0U);
+    AI_CHECK(tok.vocab_size() == tok.base_vocab_size());
+
     // Idempotent retraining resets prior merges while keeping custom special tokens fixed.
     ai::BPETokenizer retrain({"<pad>", "<eos>"});
     retrain.train("ababab", 259U, 2U);
@@ -888,6 +902,33 @@ void test_serialization_round_trip_and_corruption() {
         append_i32_le(payload, byte_id(3U, 'a'));
         expect_corrupt(build_aibp_frame("AIBP", kAibpVersion, 3U, 1U, payload),
                        "truncated merge operand with valid CRC32 must throw");
+    }
+
+    // Exponential merge bomb: 28 doubling merges expand past 256 MiB and must be rejected cleanly
+    // before allocating the overflowing token.
+    {
+        constexpr std::uint32_t kBombMerges = 28U;
+        std::vector<std::uint8_t> payload;
+        append_str(payload, "<pad>");
+        append_str(payload, "<bos>");
+        append_str(payload, "<eos>");
+        std::int32_t prev_id = byte_id(3U, 'a');
+        for (std::uint32_t r = 0U; r < kBombMerges; ++r) {
+            append_i32_le(payload, prev_id);
+            append_i32_le(payload, prev_id);
+            prev_id = static_cast<std::int32_t>(3U + kByteAlphabetSize + r);
+        }
+        write_file_bytes(corrupt_path,
+                         build_aibp_frame("AIBP", kAibpVersion, 3U, kBombMerges, payload));
+        bool hit_size_limit = false;
+        try {
+            static_cast<void>(ai::BPETokenizer::load(corrupt_path));
+        } catch (const std::runtime_error& err) {
+            const std::string_view msg(err.what());
+            hit_size_limit = (msg.find("maximum byte size") != std::string_view::npos);
+        }
+        AI_CHECK_MSG(hit_size_limit,
+                     "exponential AIBP merge bomb exceeding 256 MiB must fail the byte-size guard");
     }
 }
 

@@ -1090,6 +1090,94 @@ void test_read_checkpoint_metadata(const fs::path& dir) {
             [&]() { static_cast<void>(ai::io::read_checkpoint_metadata(dir)); },
             "read_checkpoint_metadata must reject directory path");
     }
+
+    // 4. Valid-CRC32 semantic metadata rejections, flags == 0 (accepted per AICP v1), and
+    // unknown flags rejection.
+    {
+        const auto expect_meta_err = [&](const std::vector<std::uint8_t>& frame,
+                                         const char* name,
+                                         const char* expected_substr,
+                                         const char* msg) {
+            const fs::path p = dir / name;
+            write_file_bytes(p, frame);
+            bool matched = false;
+            try {
+                static_cast<void>(ai::io::read_checkpoint_metadata(p));
+            } catch (const std::runtime_error& err) {
+                matched = (std::string(err.what()).find(expected_substr) != std::string::npos);
+            }
+            AI_CHECK_MSG(matched, msg);
+        };
+
+        // Valid CRC32 with duplicate metadata keys.
+        std::vector<std::uint8_t> dup_payload;
+        append_u32_le(dup_payload, 2U);
+        append_str(dup_payload, "dup");
+        append_str(dup_payload, "a");
+        append_str(dup_payload, "dup");
+        append_str(dup_payload, "b");
+        append_u32_le(dup_payload, 0U);
+        expect_meta_err(build_aicp_frame(1, kFlagHasCrc32, kSecMetadata | kSecParams, dup_payload),
+                        "meta_dup.aicp",
+                        "duplicate metadata key",
+                        "read_checkpoint_metadata must reject duplicate metadata keys");
+
+        // Valid CRC32 with overflowed meta_count (0xFFFFFFFF).
+        std::vector<std::uint8_t> overflow_payload;
+        append_u32_le(overflow_payload, 0xFFFFFFFFU);
+        expect_meta_err(
+            build_aicp_frame(1, kFlagHasCrc32, kSecMetadata | kSecParams, overflow_payload),
+            "meta_count_overflow.aicp",
+            "exceeds remaining payload",
+            "read_checkpoint_metadata must reject overflowed meta_count");
+
+        // Valid CRC32 with meta_count exceeding remaining payload bytes.
+        std::vector<std::uint8_t> short_payload;
+        append_u32_le(short_payload, 3U);
+        append_str(short_payload, "k");
+        append_str(short_payload, "v");
+        append_u32_le(short_payload, 0U);
+        expect_meta_err(
+            build_aicp_frame(1, kFlagHasCrc32, kSecMetadata | kSecParams, short_payload),
+            "meta_count_too_large.aicp",
+            "exceeds remaining payload",
+            "read_checkpoint_metadata must reject meta_count inconsistent with payload size");
+
+        // Valid CRC32 where meta_count passes remaining / 8 check but payload truncates entry 2.
+        std::vector<std::uint8_t> trunc_entry_payload;
+        append_u32_le(trunc_entry_payload, 2U);
+        append_str(trunc_entry_payload, "only");
+        append_str(trunc_entry_payload, "one!");
+        expect_meta_err(
+            build_aicp_frame(1, kFlagHasCrc32, kSecMetadata | kSecParams, trunc_entry_payload),
+            "meta_trunc_entry.aicp",
+            "Unexpected end of checkpoint",
+            "read_checkpoint_metadata must reject truncated metadata entry");
+
+        // Per AICP v1 spec and core/src/serialization.cpp, flags == 0 (no CRC32 trailer) is valid
+        // on read, while any bit outside kFlagHasCrc32 is rejected.
+        std::vector<std::uint8_t> ok_payload;
+        append_u32_le(ok_payload, 1U);
+        append_str(ok_payload, "arch");
+        append_str(ok_payload, "gpt");
+        append_u32_le(ok_payload, 0U);
+        const fs::path no_crc_path = dir / "meta_flags_zero.aicp";
+        write_file_bytes(no_crc_path,
+                         build_aicp_frame(1, 0U, kSecMetadata | kSecParams, ok_payload));
+        const ai::io::Metadata no_crc_meta = ai::io::read_checkpoint_metadata(no_crc_path);
+        AI_CHECK_MSG(no_crc_meta == (ai::io::Metadata{{"arch", "gpt"}}),
+                     "flags == 0 metadata checkpoint without CRC32 must load cleanly per AICP v1");
+
+        expect_meta_err(build_aicp_frame(1, 1U, kSecMetadata | kSecParams, ok_payload),
+                        "meta_bad_flag_bit0.aicp",
+                        "unsupported flags",
+                        "read_checkpoint_metadata must reject unsupported flags bit 0");
+        expect_meta_err(
+            build_aicp_frame(1, kFlagHasCrc32 | (1U << 2U), kSecMetadata | kSecParams, ok_payload),
+            "meta_bad_flag_bit2.aicp",
+            "unsupported flags",
+            "read_checkpoint_metadata must reject unsupported flags bit 2");
+    }
 }
 
 }  // namespace
