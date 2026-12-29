@@ -1,13 +1,12 @@
 #include "ai/serialization.hpp"
 
+#include "binary_io.hpp"
 #include "checkpoint_access.hpp"
 
 #include <array>
 #include <bit>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <fstream>
 #include <limits>
 #include <span>
 #include <stdexcept>
@@ -39,57 +38,15 @@ constexpr std::size_t kTrailerSize = 4;
 
 constexpr std::uint8_t kDtypeFloat32 = 1U;
 
-constexpr std::array<std::uint32_t, 256> make_crc32_table() noexcept {
-    std::array<std::uint32_t, 256> table{};
-    for (std::uint32_t i = 0; i < 256U; ++i) {
-        std::uint32_t c = i;
-        for (int bit = 0; bit < 8; ++bit) {
-            if ((c & 1U) != 0U) {
-                c = 0xEDB88320U ^ (c >> 1U);
-            } else {
-                c >>= 1U;
-            }
-        }
-        table[i] = c;
-    }
-    return table;
-}
-
-constexpr auto kCrc32Table = make_crc32_table();
-
-std::uint32_t update_crc32(std::uint32_t crc, std::span<const std::uint8_t> bytes) noexcept {
-    for (const std::uint8_t b : bytes) {
-        crc = kCrc32Table[(crc ^ b) & 0xFFU] ^ (crc >> 8U);
-    }
-    return crc;
-}
-
-std::uint32_t compute_crc32(std::span<const std::uint8_t> bytes) noexcept {
-    return ~update_crc32(0xFFFFFFFFU, bytes);
-}
-
-void write_u32_le(std::vector<std::uint8_t>& out, std::uint32_t value) {
-    out.push_back(static_cast<std::uint8_t>(value & 0xFFU));
-    out.push_back(static_cast<std::uint8_t>((value >> 8U) & 0xFFU));
-    out.push_back(static_cast<std::uint8_t>((value >> 16U) & 0xFFU));
-    out.push_back(static_cast<std::uint8_t>((value >> 24U) & 0xFFU));
-}
-
-void write_u64_le(std::vector<std::uint8_t>& out, std::uint64_t value) {
-    for (unsigned shift = 0; shift < 64U; shift += 8U) {
-        out.push_back(static_cast<std::uint8_t>((value >> shift) & 0xFFU));
-    }
-}
-
 void write_f32_le(std::vector<std::uint8_t>& out, float value) {
-    write_u32_le(out, std::bit_cast<std::uint32_t>(value));
+    detail::append_u32_le(out, std::bit_cast<std::uint32_t>(value));
 }
 
 void write_string(std::vector<std::uint8_t>& out, std::string_view value) {
     if (value.size() > std::numeric_limits<std::uint32_t>::max()) {
         throw std::runtime_error("Checkpoint string exceeds uint32_t length limit");
     }
-    write_u32_le(out, static_cast<std::uint32_t>(value.size()));
+    detail::append_u32_le(out, static_cast<std::uint32_t>(value.size()));
     const auto* ptr = reinterpret_cast<const std::uint8_t*>(value.data());
     out.insert(out.end(), ptr, ptr + value.size());
 }
@@ -106,7 +63,7 @@ void write_tensor_body(std::vector<std::uint8_t>& out, const Tensor& tensor, con
     out.push_back(kDtypeFloat32);
     out.push_back(static_cast<std::uint8_t>(rank));
     for (const std::size_t dim : contig.shape().dims()) {
-        write_u64_le(out, static_cast<std::uint64_t>(dim));
+        detail::append_u64_le(out, static_cast<std::uint64_t>(dim));
     }
     const float* data = contig.data();
     const std::size_t numel = contig.numel();
@@ -120,7 +77,7 @@ void write_u32_count(std::vector<std::uint8_t>& out, std::size_t count, const ch
         throw std::runtime_error(std::string("Checkpoint ") + label +
                                  " count exceeds uint32_t limit");
     }
-    write_u32_le(out, static_cast<std::uint32_t>(count));
+    detail::append_u32_le(out, static_cast<std::uint32_t>(count));
 }
 
 class ByteReader {
@@ -138,20 +95,14 @@ public:
 
     [[nodiscard]] std::uint32_t read_u32_le(const char* label) {
         ensure_available(4, label);
-        const std::uint32_t v = static_cast<std::uint32_t>(data_[pos_ + 0]) |
-                                (static_cast<std::uint32_t>(data_[pos_ + 1]) << 8U) |
-                                (static_cast<std::uint32_t>(data_[pos_ + 2]) << 16U) |
-                                (static_cast<std::uint32_t>(data_[pos_ + 3]) << 24U);
+        const std::uint32_t v = detail::read_u32_le(data_, pos_);
         pos_ += 4;
         return v;
     }
 
     [[nodiscard]] std::uint64_t read_u64_le(const char* label) {
         ensure_available(8, label);
-        std::uint64_t v = 0;
-        for (unsigned i = 0; i < 8U; ++i) {
-            v |= static_cast<std::uint64_t>(data_[pos_ + i]) << (i * 8U);
-        }
+        const std::uint64_t v = detail::read_u64_le(data_, pos_);
         pos_ += 8;
         return v;
     }
@@ -223,34 +174,17 @@ private:
     std::size_t pos_{0};
 };
 
-std::uint32_t read_header_u32_le(std::span<const std::uint8_t> header,
-                                 std::size_t offset) noexcept {
-    return static_cast<std::uint32_t>(header[offset + 0]) |
-           (static_cast<std::uint32_t>(header[offset + 1]) << 8U) |
-           (static_cast<std::uint32_t>(header[offset + 2]) << 16U) |
-           (static_cast<std::uint32_t>(header[offset + 3]) << 24U);
-}
-
-std::uint64_t read_header_u64_le(std::span<const std::uint8_t> header,
-                                 std::size_t offset) noexcept {
-    std::uint64_t v = 0;
-    for (unsigned i = 0; i < 8U; ++i) {
-        v |= static_cast<std::uint64_t>(header[offset + i]) << (i * 8U);
-    }
-    return v;
-}
-
 void write_optimizer_section(std::vector<std::uint8_t>& out, const Optimizer& optimizer) {
     const detail::OptimizerSnapshot snap = detail::CheckpointAccess::snapshot_optimizer(optimizer);
     out.push_back(static_cast<std::uint8_t>(snap.kind));
-    write_u64_le(out, snap.step_count);
+    detail::append_u64_le(out, snap.step_count);
     write_f32_le(out, snap.default_lr);
     write_f32_le(out, snap.default_weight_decay);
     write_u32_count(out, snap.groups.size(), "optimizer group");
     for (const detail::GroupSnapshot& g : snap.groups) {
         write_f32_le(out, g.lr);
         write_f32_le(out, g.weight_decay);
-        write_u32_le(out, g.param_count);
+        detail::append_u32_le(out, g.param_count);
     }
     if (snap.kind == detail::OptimizerKind::SGD) {
         write_f32_le(out, snap.momentum);
@@ -348,23 +282,23 @@ detail::OptimizerSnapshot read_optimizer_section(ByteReader& reader) {
 void write_scheduler_section(std::vector<std::uint8_t>& out, const LRScheduler& scheduler) {
     const detail::SchedulerSnapshot snap = detail::CheckpointAccess::snapshot_scheduler(scheduler);
     out.push_back(static_cast<std::uint8_t>(snap.kind));
-    write_u64_le(out, snap.step_count);
+    detail::append_u64_le(out, snap.step_count);
     switch (snap.kind) {
         case detail::SchedulerKind::StepLR:
-            write_u64_le(out, snap.step_size);
+            detail::append_u64_le(out, snap.step_size);
             write_f32_le(out, snap.gamma);
             break;
         case detail::SchedulerKind::LinearWarmup:
-            write_u64_le(out, snap.warmup_steps);
+            detail::append_u64_le(out, snap.warmup_steps);
             write_f32_le(out, snap.start_factor);
             break;
         case detail::SchedulerKind::CosineAnnealingLR:
-            write_u64_le(out, snap.total_steps);
+            detail::append_u64_le(out, snap.total_steps);
             write_f32_le(out, snap.min_lr);
             break;
         case detail::SchedulerKind::WarmupCosineLR:
-            write_u64_le(out, snap.warmup_steps);
-            write_u64_le(out, snap.total_steps);
+            detail::append_u64_le(out, snap.warmup_steps);
+            detail::append_u64_le(out, snap.total_steps);
             write_f32_le(out, snap.min_lr);
             write_f32_le(out, snap.start_factor);
             break;
@@ -453,100 +387,6 @@ std::unordered_map<std::string, Tensor> read_named_tensor_table(ByteReader& read
     return entries;
 }
 
-struct TempFileCleanup {
-    std::filesystem::path temp_path;
-    bool committed{false};
-
-    explicit TempFileCleanup(std::filesystem::path path) : temp_path(std::move(path)) {}
-
-    ~TempFileCleanup() {
-        if (!committed) {
-            std::error_code ec;
-            std::filesystem::remove(temp_path, ec);
-        }
-    }
-
-    TempFileCleanup(const TempFileCleanup&) = delete;
-    TempFileCleanup& operator=(const TempFileCleanup&) = delete;
-};
-
-void validate_target_path_for_save(const std::filesystem::path& path) {
-    if (path.empty() || path.filename().empty()) {
-        throw std::runtime_error("Checkpoint destination path must specify a file name");
-    }
-    std::error_code ec;
-    if (std::filesystem::is_directory(path, ec) && !ec) {
-        throw std::runtime_error("Checkpoint destination path refers to an existing directory");
-    }
-}
-
-void write_atomic_file(const std::filesystem::path& target,
-                       std::span<const std::uint8_t> header,
-                       std::span<const std::uint8_t> payload,
-                       std::uint32_t crc32) {
-    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
-    const std::filesystem::path temp_path = target.string() + ".tmp." + std::to_string(nonce);
-    TempFileCleanup cleanup(temp_path);
-
-    {
-        std::ofstream out(temp_path, std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) {
-            throw std::runtime_error("Failed to open temporary checkpoint file for writing");
-        }
-        out.write(reinterpret_cast<const char*>(header.data()),
-                  static_cast<std::streamsize>(header.size()));
-        if (!payload.empty()) {
-            out.write(reinterpret_cast<const char*>(payload.data()),
-                      static_cast<std::streamsize>(payload.size()));
-        }
-        std::vector<std::uint8_t> trailer;
-        trailer.reserve(kTrailerSize);
-        write_u32_le(trailer, crc32);
-        out.write(reinterpret_cast<const char*>(trailer.data()),
-                  static_cast<std::streamsize>(trailer.size()));
-        out.flush();
-        if (!out) {
-            throw std::runtime_error("Failed while writing checkpoint file bytes");
-        }
-    }
-
-    std::error_code ec;
-    std::filesystem::rename(temp_path, target, ec);
-    if (ec) {
-        throw std::runtime_error("Failed to atomically rename temporary checkpoint file: " +
-                                 ec.message());
-    }
-    cleanup.committed = true;
-}
-
-std::vector<std::uint8_t> read_entire_file(const std::filesystem::path& path) {
-    std::error_code ec;
-    if (std::filesystem::is_directory(path, ec) && !ec) {
-        throw std::runtime_error("Checkpoint path refers to a directory");
-    }
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in.is_open()) {
-        throw std::runtime_error("Failed to open checkpoint file for reading");
-    }
-    const std::streamoff end_pos = in.tellg();
-    if (end_pos < 0) {
-        throw std::runtime_error("Failed to determine checkpoint file size");
-    }
-    const std::size_t file_size = static_cast<std::size_t>(end_pos);
-    in.seekg(0, std::ios::beg);
-    if (!in) {
-        throw std::runtime_error("Failed to seek to beginning of checkpoint file");
-    }
-    std::vector<std::uint8_t> bytes(file_size);
-    if (file_size > 0) {
-        in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(file_size));
-        if (!in) {
-            throw std::runtime_error("Failed to read checkpoint file contents");
-        }
-    }
-    return bytes;
-}
-
 struct VerifiedCheckpoint {
     std::vector<std::uint8_t> bytes;
     std::uint32_t section_mask{0};
@@ -554,7 +394,7 @@ struct VerifiedCheckpoint {
 };
 
 VerifiedCheckpoint read_and_verify_checkpoint(const std::filesystem::path& path) {
-    std::vector<std::uint8_t> file_bytes = read_entire_file(path);
+    std::vector<std::uint8_t> file_bytes = detail::read_entire_file(path, "Checkpoint");
     if (file_bytes.size() < kHeaderSize) {
         throw std::runtime_error("Checkpoint file is smaller than the AICP header");
     }
@@ -564,22 +404,22 @@ VerifiedCheckpoint read_and_verify_checkpoint(const std::filesystem::path& path)
             throw std::runtime_error("Invalid checkpoint magic bytes (expected AICP)");
         }
     }
-    const std::uint32_t version = read_header_u32_le(header, 4);
+    const std::uint32_t version = detail::read_u32_le(header, 4);
     if (version != kFormatVersion) {
         throw std::runtime_error("Unsupported checkpoint format version");
     }
-    const std::uint32_t flags = read_header_u32_le(header, 8);
+    const std::uint32_t flags = detail::read_u32_le(header, 8);
     if ((flags & ~kAllowedFlags) != 0U) {
         throw std::runtime_error("Checkpoint header contains unsupported flags bits");
     }
-    const std::uint32_t section_mask = read_header_u32_le(header, 12);
+    const std::uint32_t section_mask = detail::read_u32_le(header, 12);
     if ((section_mask & ~kAllowedSections) != 0U) {
         throw std::runtime_error("Checkpoint header contains unknown section mask bits");
     }
     if ((section_mask & kSecParams) == 0U) {
         throw std::runtime_error("Checkpoint header is missing required parameters section");
     }
-    const std::uint64_t payload_size_u64 = read_header_u64_le(header, 16);
+    const std::uint64_t payload_size_u64 = detail::read_u64_le(header, 16);
     const bool has_crc32 = (flags & kFlagHasCrc32) != 0U;
     const std::size_t trailer_size = has_crc32 ? kTrailerSize : 0;
     if (file_bytes.size() < kHeaderSize + trailer_size) {
@@ -593,8 +433,8 @@ VerifiedCheckpoint read_and_verify_checkpoint(const std::filesystem::path& path)
         const std::span<const std::uint8_t> covered(file_bytes.data(),
                                                     kHeaderSize + actual_payload_size);
         const std::uint32_t expected_crc =
-            read_header_u32_le(file_bytes, kHeaderSize + actual_payload_size);
-        if (compute_crc32(covered) != expected_crc) {
+            detail::read_u32_le(file_bytes, kHeaderSize + actual_payload_size);
+        if (detail::compute_crc32(covered) != expected_crc) {
             throw std::runtime_error("Checkpoint CRC32 integrity check failed");
         }
     }
@@ -625,7 +465,7 @@ void save_checkpoint(const std::filesystem::path& path,
                      const Optimizer* optimizer,
                      const LRScheduler* scheduler,
                      const Metadata& metadata) {
-    validate_target_path_for_save(path);
+    detail::validate_save_target_path(path, "Checkpoint");
 
     if (optimizer != nullptr && scheduler != nullptr) {
         const Optimizer& bound_opt = detail::CheckpointAccess::scheduler_optimizer(*scheduler);
@@ -700,16 +540,25 @@ void save_checkpoint(const std::filesystem::path& path,
     std::vector<std::uint8_t> header;
     header.reserve(kHeaderSize);
     header.insert(header.end(), kMagic.begin(), kMagic.end());
-    write_u32_le(header, kFormatVersion);
-    write_u32_le(header, kFlagHasCrc32);
-    write_u32_le(header, section_mask);
-    write_u64_le(header, static_cast<std::uint64_t>(payload.size()));
+    detail::append_u32_le(header, kFormatVersion);
+    detail::append_u32_le(header, kFlagHasCrc32);
+    detail::append_u32_le(header, section_mask);
+    detail::append_u64_le(header, static_cast<std::uint64_t>(payload.size()));
 
-    std::uint32_t crc = update_crc32(0xFFFFFFFFU, header);
-    crc = update_crc32(crc, payload);
+    std::uint32_t crc = detail::update_crc32(0xFFFFFFFFU, header);
+    crc = detail::update_crc32(crc, payload);
     crc = ~crc;
 
-    write_atomic_file(path, header, payload, crc);
+    std::vector<std::uint8_t> trailer;
+    trailer.reserve(kTrailerSize);
+    detail::append_u32_le(trailer, crc);
+
+    const std::array<std::span<const std::uint8_t>, 3> segments{
+        std::span<const std::uint8_t>(header),
+        std::span<const std::uint8_t>(payload),
+        std::span<const std::uint8_t>(trailer),
+    };
+    detail::write_atomic_segments(path, segments, "checkpoint");
 }
 
 Metadata read_checkpoint_metadata(const std::filesystem::path& path) {

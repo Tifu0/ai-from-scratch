@@ -805,6 +805,8 @@ void test_guards_cross_rejection_and_backward_protection() {
             .rope_max_seq_len = static_cast<Eigen::Index>(kMaxSeq),
             .seed = 611U,
         });
+        mha.set_training(false);
+        dec.set_training(false);
         ai::KVCache cache(2, kBatch, 2, kMaxSeq, 4);
 
         ai::test::expect_throws<std::logic_error>(
@@ -832,9 +834,24 @@ void test_guards_cross_rejection_and_backward_protection() {
             "DecoderBlock forward_cached outside NoGradGuard on non-empty cache must throw");
         AI_CHECK(cache.seq_len(0) == 3);
         AI_CHECK(cache.seq_len(1) == 2);
+
+        // Training mode rejection under NoGradGuard leaves cache cursors untouched.
+        mha.set_training(true);
+        dec.set_training(true);
+        {
+            ai::NoGradGuard guard;
+            ai::test::expect_throws<std::logic_error>(
+                [&] { static_cast<void>(mha.forward_cached(x_tok, cache, 0)); },
+                "MHA forward_cached in training mode must throw");
+            ai::test::expect_throws<std::logic_error>(
+                [&] { static_cast<void>(dec.forward_cached(x_tok, cache, 1)); },
+                "DecoderBlock forward_cached in training mode must throw");
+        }
+        AI_CHECK(cache.seq_len(0) == 3);
+        AI_CHECK(cache.seq_len(1) == 2);
     }
 
-    // 2. Cross-attention rejection.
+    // 2. Cross-attention and non-causal rejection.
     {
         ai::MultiHeadAttention cross_mha(ai::MultiHeadAttentionConfig{
             .embed_dim = static_cast<Eigen::Index>(kDModel),
@@ -842,6 +859,14 @@ void test_guards_cross_rejection_and_backward_protection() {
             .n_kv_heads = 2,
             .is_cross_attention = true,
             .seed = 620U,
+        });
+        ai::MultiHeadAttention non_causal_mha(ai::MultiHeadAttentionConfig{
+            .embed_dim = static_cast<Eigen::Index>(kDModel),
+            .n_heads = 4,
+            .n_kv_heads = 2,
+            .is_cross_attention = false,
+            .is_causal = false,
+            .seed = 622U,
         });
         ai::TransformerDecoderBlock cross_dec(ai::TransformerBlockConfig{
             .d_model = static_cast<Eigen::Index>(kDModel),
@@ -851,11 +876,17 @@ void test_guards_cross_rejection_and_backward_protection() {
             .has_cross_attention = true,
             .seed = 621U,
         });
+        cross_mha.set_training(false);
+        non_causal_mha.set_training(false);
+        cross_dec.set_training(false);
         ai::KVCache cache(2, kBatch, 2, kMaxSeq, 4);
         ai::NoGradGuard guard;
         ai::test::expect_throws<std::logic_error>(
             [&] { static_cast<void>(cross_mha.forward_cached(x, cache, 0)); },
             "cross-attention MHA forward_cached must throw");
+        ai::test::expect_throws<std::logic_error>(
+            [&] { static_cast<void>(non_causal_mha.forward_cached(x, cache, 0)); },
+            "non-causal MHA forward_cached must throw");
         ai::test::expect_throws<std::logic_error>(
             [&] { static_cast<void>(cross_dec.forward_cached(x, cache, 1)); },
             "cross-attention DecoderBlock forward_cached must throw");
@@ -884,12 +915,14 @@ void test_guards_cross_rejection_and_backward_protection() {
         static_cast<void>(mha_ref.forward(x));
         static_cast<void>(mha_test.forward(x));
         {
+            mha_test.set_training(false);
             ai::NoGradGuard guard;
             ai::KVCache cache(1, kBatch, 2, kMaxSeq, 4);
             static_cast<void>(mha_test.forward_cached(x, cache, 0));
             static_cast<void>(mha_test.forward_cached(x_tok, cache, 0));
             AI_CHECK(cache.seq_len(0) == 5);
         }
+        mha_test.set_training(true);
 
         const ai::Tensor dx_ref = mha_ref.backward(dy);
         const ai::Tensor dx_test = mha_test.backward(dy);
@@ -923,6 +956,7 @@ void test_guards_cross_rejection_and_backward_protection() {
         static_cast<void>(dec_ref.forward(x));
         static_cast<void>(dec_test.forward(x));
         {
+            ai::TrainingModeGuard mode_guard(dec_test, false);
             ai::NoGradGuard guard;
             ai::KVCache cache(1, kBatch, 2, kMaxSeq, 4);
             static_cast<void>(dec_test.forward_cached(x, cache, 0));

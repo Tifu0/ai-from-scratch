@@ -74,8 +74,8 @@ public:
      *
      * Validates readability, non-directory path, 24-byte header (magic `"AITD"`, version 1,
      * known dtype, zero reserved field), overflow-safe byte size, exact EOF (no truncation and no
-     * trailing bytes), non-zero token count exceeding @p seq_len, and non-overflowing UInt32 IDs
-     * (<= INT32_MAX).
+     * trailing bytes), trailing 4-byte IEEE 802.3 CRC32 checksum over header plus payload, non-zero
+     * token count exceeding @p seq_len, and non-overflowing UInt32 IDs (<= INT32_MAX).
      *
      * @param path Filesystem path to the AITD v1 binary file.
      * @param seq_len Fixed context window length T (must be > 0).
@@ -91,8 +91,9 @@ public:
      * @brief Serializes token IDs to a portable little-endian AITD v1 binary file atomically.
      *
      * Validates @p dtype and every token ID's range before opening or modifying any file on disk.
-     * Writes to a sibling temporary file and atomically renames it into place so existing files
-     * remain untouched on validation or I/O failure.
+     * Writes the 24-byte header, payload chunks, and trailing 4-byte IEEE 802.3 CRC32 checksum to
+     * a sibling temporary file and atomically renames it into place so existing files remain
+     * untouched on validation or I/O failure.
      *
      * @param path Destination binary file path.
      * @param tokens Contiguous span of non-negative token IDs to write.

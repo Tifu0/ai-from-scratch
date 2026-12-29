@@ -205,6 +205,29 @@ void test_ffn_and_swiglu_finite_diff() {
         ai::test::expect_throws<std::logic_error>([&] { static_cast<void>(sg_nb.backward(w_nb)); },
                                                   "SwiGLU backward after clear_cache() must throw");
 
+        // FeedForward::clear_cache() invalidates backward, is idempotent, and preserves weights & mode.
+        ai::FeedForward ff_cc(6, 12, 219U, 0.0f, true, ai::GeluApproximation::Exact);
+        ff_cc.zero_grad();
+        static_cast<void>(ff_cc.forward(x_nb));
+        const ai::Tensor ff_w0_before = ff_cc.named_parameters()[0].second->data.clone();
+        ff_cc.set_training(false);
+        ff_cc.clear_cache();
+        ff_cc.clear_cache();
+        AI_CHECK(!ff_cc.is_training());
+        AI_CHECK(ai::test::tensors_approx_equal(
+            ff_cc.named_parameters()[0].second->data, ff_w0_before, 0.0f, 0.0f));
+        ai::test::expect_throws<std::logic_error>(
+            [&] { static_cast<void>(ff_cc.backward(w_nb)); },
+            "FeedForward backward after clear_cache() must throw");
+
+        // Canonical lowercase string formatters for NormType and FFNType.
+        AI_CHECK(ai::to_string(ai::NormType::LayerNorm) == "layernorm");
+        AI_CHECK(ai::to_string(ai::NormType::RMSNorm) == "rmsnorm");
+        AI_CHECK(ai::to_string(static_cast<ai::NormType>(99)) == "unknown");
+        AI_CHECK(ai::to_string(ai::FFNType::GELU) == "gelu");
+        AI_CHECK(ai::to_string(ai::FFNType::SwiGLU) == "swiglu");
+        AI_CHECK(ai::to_string(static_cast<ai::FFNType>(99)) == "unknown");
+
         // Dropout path: eval mode matches zero-dropout deterministically; train mode runs cleanly.
         ai::SwiGLU sg_drop(6, 10, 217U, 0.4f, true);
         sg_drop.set_training(true);

@@ -77,12 +77,13 @@ Both classes precompute immutable trigonometric tables in `double` precision at 
 
 ### 2.4 FFN & Pre-Norm Transformer Blocks (`core/include/ai/transformer.hpp`)
 - **Enums & config structs:**
-  - `enum class NormType`: `LayerNorm`, `RMSNorm`.
-  - `enum class FFNType`: `GELU`, `SwiGLU`.
+  - `enum class NormType`: `LayerNorm`, `RMSNorm`. Free helper `to_string(NormType) noexcept -> std::string_view` returns `"layernorm"`, `"rmsnorm"`, or `"unknown"`.
+  - `enum class FFNType`: `GELU`, `SwiGLU`. Free helper `to_string(FFNType) noexcept -> std::string_view` returns `"gelu"`, `"swiglu"`, or `"unknown"`.
   - `struct TransformerBlockConfig`: `d_model`, `n_heads`, `n_kv_heads` (`0` = `n_heads`), `d_ff`, `norm_type` (`NormType::LayerNorm`), `ffn_type` (`FFNType::GELU`), `gelu_approx` (`GeluApproximation::Exact`), `norm_eps` (`1e-5f`), `attn_dropout` (`0.0f`), `ffn_dropout` (`0.0f`), `resid_dropout` (`0.0f`), `use_bias` (`false`), `use_rope` (`false`), `rope_max_seq_len` (`0`), `rope_base` (`10000.0f`), `has_cross_attention` (`false`), `seed` (`0`).
   - `struct TransformerDecoderBackward`: `Tensor grad_input` `(B, T_q, D)` and `Tensor grad_memory` `(B, T_k, D)`.
 - **`class FeedForward final : public Module`**
   - Constructor: `(Eigen::Index d_model, Eigen::Index d_ff, std::uint32_t seed, float dropout = 0.0f, bool use_bias = true, GeluApproximation gelu_approx = GeluApproximation::Exact)`. Composes `fc1_` (`Linear(d_model, d_ff, He)`), `act_` (`ai::GELU`), optional `dropout_` (`ai::Dropout`, applied only when `dropout > 0.0f`), and `fc2_` (`Linear(d_ff, d_model, Xavier)`).
+  - `clear_cache() noexcept -> void`: resets cached forward shape state without modifying parameters or training mode so a subsequent `backward()` without a new grad-enabled `forward()` throws `std::logic_error`. Child layers (`Linear`, `GELU`, `Dropout`) do not yet expose `clear_cache()`, so their internal buffers remain until overwritten or destroyed.
   - Canonical `named_parameters()`: `fc1.*`, `fc2.*`. Propagates `set_training(bool)` to `dropout_`.
   - Const getters (`const noexcept`): `d_model()`, `d_ff()`, `dropout()`, `has_bias()`, `gelu_approx()`.
 - **`class SwiGLU final : public Module`**

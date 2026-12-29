@@ -1657,6 +1657,15 @@ Tensor MultiHeadAttention::forward_cached(const Tensor& input,
         throw std::logic_error(
             "MultiHeadAttention::forward_cached cannot be called in cross-attention mode");
     }
+    if (is_training()) {
+        throw std::logic_error(
+            "MultiHeadAttention::forward_cached requires evaluation mode (set_training(false))");
+    }
+    if (!is_causal_) {
+        throw std::logic_error(
+            "MultiHeadAttention::forward_cached requires causal self-attention (is_causal == "
+            "true)");
+    }
     constexpr const char* kCaller = "MultiHeadAttention::forward_cached";
     validate_rank3_tensor(input, embed_dim_, "input", kCaller);
 

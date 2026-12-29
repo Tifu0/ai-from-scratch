@@ -415,6 +415,21 @@ void test_training_merges_tie_breaking_and_retraining() {
     tok.train("abcdefgh", 300U, 2U);
     AI_CHECK(tok.num_merges() == 0U);
 
+    // Huge vocab_size with empty/short corpora must not reserve O(vocab_size) or throw bad_alloc.
+    const auto huge_vocab = static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
+    tok.train("", huge_vocab, 2U);
+    AI_CHECK(tok.num_merges() == 0U);
+    AI_CHECK(tok.vocab_size() == tok.base_vocab_size());
+    tok.train("x", huge_vocab, 1U);
+    AI_CHECK(tok.num_merges() == 0U);
+    AI_CHECK(tok.vocab_size() == tok.base_vocab_size());
+    tok.train("ab", huge_vocab, 2U);
+    AI_CHECK(tok.num_merges() == 0U);
+    AI_CHECK(tok.vocab_size() == tok.base_vocab_size());
+    tok.train("abc", huge_vocab, 1U);
+    AI_CHECK(tok.num_merges() == 2U);
+    AI_CHECK(tok.vocab_size() == tok.base_vocab_size() + 2U);
+
     // Idempotent retraining resets prior merges while keeping custom special tokens fixed.
     ai::BPETokenizer retrain({"<pad>", "<eos>"});
     retrain.train("ababab", 259U, 2U);

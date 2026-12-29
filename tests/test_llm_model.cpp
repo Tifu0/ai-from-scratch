@@ -409,6 +409,7 @@ void test_forward_cached_equivalence() {
     const ai::Tensor dy = make_random_tensor(ai::TensorShape({1U, 3U, 11U}), 304U);
     static_cast<void>(model.forward_tokens(train_ids));
     {
+        ai::TrainingModeGuard mode_guard(model, false);
         ai::NoGradGuard no_grad;
         ai::KVCache cache = model.make_kv_cache(1U);
         static_cast<void>(model.forward_cached(train_ids, cache));

@@ -22,6 +22,7 @@ namespace {
 constexpr std::array<std::uint8_t, 4> kAitdMagic{'A', 'I', 'T', 'D'};
 constexpr std::uint32_t kAitdVersion = 1U;
 constexpr std::size_t kAitdHeaderBytes = 24U;
+constexpr std::size_t kAitdTrailerBytes = 4U;
 constexpr std::int32_t kMaxUInt16TokenId = 65535;
 constexpr std::uint32_t kMaxInt32AsU32 =
     static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
@@ -86,13 +87,14 @@ TokenDataset TokenDataset::from_bin(const std::filesystem::path& path, std::size
 
     std::ifstream in;
     const std::uint64_t file_size = detail::open_and_measure_file(path, in, "AITD");
-    if (file_size < static_cast<std::uint64_t>(kAitdHeaderBytes)) {
-        throw std::runtime_error("AITD file is empty or has a truncated header");
+    if (file_size < static_cast<std::uint64_t>(kAitdHeaderBytes + kAitdTrailerBytes)) {
+        throw std::runtime_error("AITD file is empty or truncated before header/trailer");
     }
 
     std::array<std::uint8_t, kAitdHeaderBytes> header{};
     in.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()));
-    if (!in) {
+    const std::streamsize header_got = in.gcount();
+    if (!in || header_got < 0 || static_cast<std::size_t>(header_got) != header.size()) {
         throw std::runtime_error("Failed to read AITD header bytes");
     }
 
@@ -135,7 +137,7 @@ TokenDataset TokenDataset::from_bin(const std::filesystem::path& path, std::size
 
     const std::uint64_t expected_payload_bytes = token_count_u64 * elem_size_u64;
     const std::uint64_t actual_payload_bytes =
-        file_size - static_cast<std::uint64_t>(kAitdHeaderBytes);
+        file_size - static_cast<std::uint64_t>(kAitdHeaderBytes + kAitdTrailerBytes);
     if (actual_payload_bytes < expected_payload_bytes) {
         throw std::runtime_error("AITD payload is truncated");
     }
@@ -147,6 +149,8 @@ TokenDataset TokenDataset::from_bin(const std::filesystem::path& path, std::size
         throw std::invalid_argument(
             "TokenDataset::from_bin token count must strictly exceed seq_len");
     }
+
+    std::uint32_t crc = detail::update_crc32(0xFFFFFFFFU, header);
 
     const auto token_count = static_cast<std::size_t>(token_count_u64);
     const std::size_t elem_size = dtype_element_size(dtype);
@@ -160,9 +164,11 @@ TokenDataset TokenDataset::from_bin(const std::filesystem::path& path, std::size
         const std::size_t batch_elems = std::min(remaining, chunk_capacity_elems);
         const std::size_t batch_bytes = batch_elems * elem_size;
         in.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(batch_bytes));
-        if (!in) {
+        const std::streamsize batch_got = in.gcount();
+        if (!in || batch_got < 0 || static_cast<std::size_t>(batch_got) != batch_bytes) {
             throw std::runtime_error("Failed while reading AITD payload bytes");
         }
+        crc = detail::update_crc32(crc, std::span<const std::uint8_t>(chunk.data(), batch_bytes));
 
         if (dtype == TokenDType::UInt16) {
             for (std::size_t i = 0U; i < batch_elems; ++i) {
@@ -179,6 +185,16 @@ TokenDataset TokenDataset::from_bin(const std::filesystem::path& path, std::size
             }
         }
         remaining -= batch_elems;
+    }
+
+    std::array<std::uint8_t, kAitdTrailerBytes> trailer{};
+    in.read(reinterpret_cast<char*>(trailer.data()), static_cast<std::streamsize>(trailer.size()));
+    const std::streamsize trailer_got = in.gcount();
+    if (!in || trailer_got < 0 || static_cast<std::size_t>(trailer_got) != trailer.size()) {
+        throw std::runtime_error("Failed to read AITD CRC32 trailer");
+    }
+    if (~crc != detail::read_u32_le(trailer, 0U)) {
+        throw std::runtime_error("AITD CRC32 integrity check failed");
     }
 
     return TokenDataset(std::move(tokens), seq_len);
@@ -221,6 +237,7 @@ void TokenDataset::save_bin(const std::filesystem::path& path,
     detail::write_atomic_stream(
         path,
         [&](std::ofstream& out) {
+            std::uint32_t crc = detail::update_crc32(0xFFFFFFFFU, header);
             detail::write_bytes_chunked(out, header, "AITD");
             std::size_t offset = 0;
             while (offset < tokens.size()) {
@@ -237,9 +254,14 @@ void TokenDataset::save_bin(const std::filesystem::path& path,
                                               static_cast<std::uint32_t>(tokens[offset + i]));
                     }
                 }
+                crc = detail::update_crc32(crc, chunk_bytes);
                 detail::write_bytes_chunked(out, chunk_bytes, "AITD");
                 offset += count;
             }
+            std::vector<std::uint8_t> trailer;
+            trailer.reserve(kAitdTrailerBytes);
+            detail::append_u32_le(trailer, ~crc);
+            detail::write_bytes_chunked(out, trailer, "AITD");
         },
         "AITD");
 }
