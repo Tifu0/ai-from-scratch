@@ -547,6 +547,77 @@ std::vector<std::uint8_t> read_entire_file(const std::filesystem::path& path) {
     return bytes;
 }
 
+struct VerifiedCheckpoint {
+    std::vector<std::uint8_t> bytes;
+    std::uint32_t section_mask{0};
+    std::size_t payload_size{0};
+};
+
+VerifiedCheckpoint read_and_verify_checkpoint(const std::filesystem::path& path) {
+    std::vector<std::uint8_t> file_bytes = read_entire_file(path);
+    if (file_bytes.size() < kHeaderSize) {
+        throw std::runtime_error("Checkpoint file is smaller than the AICP header");
+    }
+    const std::span<const std::uint8_t> header(file_bytes.data(), kHeaderSize);
+    for (std::size_t i = 0; i < kMagic.size(); ++i) {
+        if (header[i] != kMagic[i]) {
+            throw std::runtime_error("Invalid checkpoint magic bytes (expected AICP)");
+        }
+    }
+    const std::uint32_t version = read_header_u32_le(header, 4);
+    if (version != kFormatVersion) {
+        throw std::runtime_error("Unsupported checkpoint format version");
+    }
+    const std::uint32_t flags = read_header_u32_le(header, 8);
+    if ((flags & ~kAllowedFlags) != 0U) {
+        throw std::runtime_error("Checkpoint header contains unsupported flags bits");
+    }
+    const std::uint32_t section_mask = read_header_u32_le(header, 12);
+    if ((section_mask & ~kAllowedSections) != 0U) {
+        throw std::runtime_error("Checkpoint header contains unknown section mask bits");
+    }
+    if ((section_mask & kSecParams) == 0U) {
+        throw std::runtime_error("Checkpoint header is missing required parameters section");
+    }
+    const std::uint64_t payload_size_u64 = read_header_u64_le(header, 16);
+    const bool has_crc32 = (flags & kFlagHasCrc32) != 0U;
+    const std::size_t trailer_size = has_crc32 ? kTrailerSize : 0;
+    if (file_bytes.size() < kHeaderSize + trailer_size) {
+        throw std::runtime_error("Checkpoint file is truncated before header/trailer completion");
+    }
+    const std::size_t actual_payload_size = file_bytes.size() - kHeaderSize - trailer_size;
+    if (payload_size_u64 != static_cast<std::uint64_t>(actual_payload_size)) {
+        throw std::runtime_error("Checkpoint file size does not match header payload_size");
+    }
+    if (has_crc32) {
+        const std::span<const std::uint8_t> covered(file_bytes.data(),
+                                                    kHeaderSize + actual_payload_size);
+        const std::uint32_t expected_crc =
+            read_header_u32_le(file_bytes, kHeaderSize + actual_payload_size);
+        if (compute_crc32(covered) != expected_crc) {
+            throw std::runtime_error("Checkpoint CRC32 integrity check failed");
+        }
+    }
+    return VerifiedCheckpoint{std::move(file_bytes), section_mask, actual_payload_size};
+}
+
+Metadata read_metadata_section(ByteReader& reader) {
+    Metadata metadata;
+    const std::size_t meta_count = static_cast<std::size_t>(reader.read_u32_le("metadata"));
+    // Minimum serialized size per metadata entry is 8 bytes (two uint32_t lengths).
+    if (meta_count > reader.remaining() / 8) {
+        throw std::runtime_error("Checkpoint metadata count exceeds remaining payload");
+    }
+    for (std::size_t i = 0; i < meta_count; ++i) {
+        std::string key = reader.read_string("metadata key");
+        std::string value = reader.read_string("metadata value");
+        if (!metadata.emplace(std::move(key), std::move(value)).second) {
+            throw std::runtime_error("Checkpoint contains duplicate metadata key");
+        }
+    }
+    return metadata;
+}
+
 }  // namespace
 
 void save_checkpoint(const std::filesystem::path& path,
@@ -641,56 +712,25 @@ void save_checkpoint(const std::filesystem::path& path,
     write_atomic_file(path, header, payload, crc);
 }
 
+Metadata read_checkpoint_metadata(const std::filesystem::path& path) {
+    const VerifiedCheckpoint verified = read_and_verify_checkpoint(path);
+    if ((verified.section_mask & kSecMetadata) == 0U) {
+        return {};
+    }
+    ByteReader reader(
+        std::span<const std::uint8_t>(verified.bytes.data() + kHeaderSize, verified.payload_size));
+    return read_metadata_section(reader);
+}
+
 void load_checkpoint(const std::filesystem::path& path,
                      Module& model,
                      Optimizer* optimizer,
                      LRScheduler* scheduler,
                      Metadata* out_metadata) {
     // Phase 1: Integrity and exact framing verification.
-    const std::vector<std::uint8_t> file_bytes = read_entire_file(path);
-    if (file_bytes.size() < kHeaderSize) {
-        throw std::runtime_error("Checkpoint file is smaller than the AICP header");
-    }
-    const std::span<const std::uint8_t> header(file_bytes.data(), kHeaderSize);
-    for (std::size_t i = 0; i < kMagic.size(); ++i) {
-        if (header[i] != kMagic[i]) {
-            throw std::runtime_error("Invalid checkpoint magic bytes (expected AICP)");
-        }
-    }
-    const std::uint32_t version = read_header_u32_le(header, 4);
-    if (version != kFormatVersion) {
-        throw std::runtime_error("Unsupported checkpoint format version");
-    }
-    const std::uint32_t flags = read_header_u32_le(header, 8);
-    if ((flags & ~kAllowedFlags) != 0U) {
-        throw std::runtime_error("Checkpoint header contains unsupported flags bits");
-    }
-    const std::uint32_t section_mask = read_header_u32_le(header, 12);
-    if ((section_mask & ~kAllowedSections) != 0U) {
-        throw std::runtime_error("Checkpoint header contains unknown section mask bits");
-    }
-    if ((section_mask & kSecParams) == 0U) {
-        throw std::runtime_error("Checkpoint header is missing required parameters section");
-    }
-    const std::uint64_t payload_size_u64 = read_header_u64_le(header, 16);
-    const bool has_crc32 = (flags & kFlagHasCrc32) != 0U;
-    const std::size_t trailer_size = has_crc32 ? kTrailerSize : 0;
-    if (file_bytes.size() < kHeaderSize + trailer_size) {
-        throw std::runtime_error("Checkpoint file is truncated before header/trailer completion");
-    }
-    const std::size_t actual_payload_size = file_bytes.size() - kHeaderSize - trailer_size;
-    if (payload_size_u64 != static_cast<std::uint64_t>(actual_payload_size)) {
-        throw std::runtime_error("Checkpoint file size does not match header payload_size");
-    }
-    const std::size_t payload_size = actual_payload_size;
-    if (has_crc32) {
-        const std::span<const std::uint8_t> covered(file_bytes.data(), kHeaderSize + payload_size);
-        const std::uint32_t expected_crc =
-            read_header_u32_le(file_bytes, kHeaderSize + payload_size);
-        if (compute_crc32(covered) != expected_crc) {
-            throw std::runtime_error("Checkpoint CRC32 integrity check failed");
-        }
-    }
+    const VerifiedCheckpoint verified = read_and_verify_checkpoint(path);
+    const std::uint32_t section_mask = verified.section_mask;
+    const std::size_t payload_size = verified.payload_size;
 
     // Phase 2: Full staging and validation into temporary structures.
     const std::vector<NamedParameter> target_params =
@@ -705,22 +745,12 @@ void load_checkpoint(const std::filesystem::path& path,
         }
     }
 
-    ByteReader reader(std::span<const std::uint8_t>(file_bytes.data() + kHeaderSize, payload_size));
+    ByteReader reader(
+        std::span<const std::uint8_t>(verified.bytes.data() + kHeaderSize, payload_size));
 
     Metadata staged_metadata;
     if ((section_mask & kSecMetadata) != 0U) {
-        const std::size_t meta_count = static_cast<std::size_t>(reader.read_u32_le("metadata"));
-        // Minimum serialized size per metadata entry is 8 bytes (two uint32_t lengths).
-        if (meta_count > reader.remaining() / 8) {
-            throw std::runtime_error("Checkpoint metadata count exceeds remaining payload");
-        }
-        for (std::size_t i = 0; i < meta_count; ++i) {
-            std::string key = reader.read_string("metadata key");
-            std::string value = reader.read_string("metadata value");
-            if (!staged_metadata.emplace(std::move(key), std::move(value)).second) {
-                throw std::runtime_error("Checkpoint contains duplicate metadata key");
-            }
-        }
+        staged_metadata = read_metadata_section(reader);
     }
 
     auto staged_param_map = read_named_tensor_table(reader, "parameter");

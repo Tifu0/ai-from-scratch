@@ -1009,6 +1009,89 @@ void test_partial_load_mismatches_and_edge_cases(const fs::path& dir) {
         "save_checkpoint to existing directory must throw std::runtime_error");
 }
 
+void test_read_checkpoint_metadata(const fs::path& dir) {
+    // 1. Round-trip key-sorted metadata from a full checkpoint (params + opt + sched + meta)
+    {
+        ai::Linear model(3, 2, ai::InitStrategy::Xavier, 91U, true);
+        ai::AdamW opt(model.parameters(), 1e-3f, 0.9f, 0.999f, 1e-8f, 0.01f);
+        ai::StepLR sched(opt, 2U, 0.5f);
+        const ai::io::Metadata expected{
+            {"arch", "mini_llm"},
+            {"step", "7"},
+            {"tokenizer_hash", "0123456789abcdef"},
+        };
+        const fs::path p = dir / "meta_full.aicp";
+        ai::io::save_checkpoint(p, model, &opt, &sched, expected);
+
+        const ai::io::Metadata loaded = ai::io::read_checkpoint_metadata(p);
+        AI_CHECK_MSG(loaded == expected,
+                     "read_checkpoint_metadata round-trip must match saved metadata");
+    }
+
+    // 2. Checkpoint without metadata section returns an empty map
+    {
+        ai::Linear model(2, 2, ai::InitStrategy::Xavier, 92U, false);
+        const fs::path p = dir / "meta_empty.aicp";
+        ai::io::save_checkpoint(p, model);
+
+        const ai::io::Metadata loaded = ai::io::read_checkpoint_metadata(p);
+        AI_CHECK_MSG(loaded.empty(),
+                     "read_checkpoint_metadata must return empty map when metadata absent");
+    }
+
+    // 3. Corrupt CRC32, truncation, trailing bytes, bad magic, missing file, and directory reject
+    {
+        ai::Linear model(2, 2, ai::InitStrategy::Xavier, 93U, true);
+        const ai::io::Metadata expected{{"k", "v"}};
+        const fs::path valid = dir / "meta_valid.aicp";
+        ai::io::save_checkpoint(valid, model, nullptr, nullptr, expected);
+        const std::vector<std::uint8_t> good = read_file_bytes(valid);
+
+        // Corrupt CRC32 (flip last byte)
+        std::vector<std::uint8_t> bad_crc = good;
+        bad_crc.back() ^= 0x01U;
+        const fs::path bad_crc_path = dir / "meta_bad_crc.aicp";
+        write_file_bytes(bad_crc_path, bad_crc);
+        ai::test::expect_throws<std::runtime_error>(
+            [&]() { static_cast<void>(ai::io::read_checkpoint_metadata(bad_crc_path)); },
+            "read_checkpoint_metadata must reject CRC32 mismatch");
+
+        // Truncated header
+        std::vector<std::uint8_t> trunc(good.begin(), good.begin() + 10);
+        const fs::path trunc_path = dir / "meta_trunc.aicp";
+        write_file_bytes(trunc_path, trunc);
+        ai::test::expect_throws<std::runtime_error>(
+            [&]() { static_cast<void>(ai::io::read_checkpoint_metadata(trunc_path)); },
+            "read_checkpoint_metadata must reject truncated file");
+
+        // Trailing garbage byte
+        std::vector<std::uint8_t> trailing = good;
+        trailing.push_back(0xAAU);
+        const fs::path trailing_path = dir / "meta_trailing.aicp";
+        write_file_bytes(trailing_path, trailing);
+        ai::test::expect_throws<std::runtime_error>(
+            [&]() { static_cast<void>(ai::io::read_checkpoint_metadata(trailing_path)); },
+            "read_checkpoint_metadata must reject trailing bytes");
+
+        // Bad magic
+        std::vector<std::uint8_t> bad_magic = good;
+        bad_magic[0] = 'X';
+        const fs::path bad_magic_path = dir / "meta_bad_magic.aicp";
+        write_file_bytes(bad_magic_path, bad_magic);
+        ai::test::expect_throws<std::runtime_error>(
+            [&]() { static_cast<void>(ai::io::read_checkpoint_metadata(bad_magic_path)); },
+            "read_checkpoint_metadata must reject bad magic");
+
+        // Missing file & directory path
+        ai::test::expect_throws<std::runtime_error>(
+            [&]() { static_cast<void>(ai::io::read_checkpoint_metadata(dir / "missing.aicp")); },
+            "read_checkpoint_metadata must reject missing file");
+        ai::test::expect_throws<std::runtime_error>(
+            [&]() { static_cast<void>(ai::io::read_checkpoint_metadata(dir)); },
+            "read_checkpoint_metadata must reject directory path");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1016,6 +1099,7 @@ int main() {
     test_bitwise_round_trip_optimizers_and_schedulers(temp.path());
     test_truncation_bitflips_and_trailing_garbage(temp.path());
     test_partial_load_mismatches_and_edge_cases(temp.path());
+    test_read_checkpoint_metadata(temp.path());
 
     std::cout << "Serialization tests passed.\n";
     return 0;
