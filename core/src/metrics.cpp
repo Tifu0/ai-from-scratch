@@ -2,6 +2,8 @@
 #include "classification_epoch.hpp"
 #include "validation.hpp"
 
+#include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace ai {
@@ -88,6 +90,20 @@ EvaluationResult evaluate(Module& model, DataLoader& loader, CrossEntropyLoss& l
 
 EvaluationResult evaluate(Module& model, DataLoader& loader, NLLLoss& loss_fn) {
     return evaluate_impl(model, loader, loss_fn);
+}
+
+double perplexity(double mean_nll) {
+    if (std::isnan(mean_nll) || mean_nll < 0.0) {
+        throw std::invalid_argument("perplexity requires non-negative, non-NaN mean_nll");
+    }
+    if (mean_nll == 0.0) {
+        return 1.0;
+    }
+    static const double kMaxExpArg = std::log(std::numeric_limits<double>::max());
+    if (std::isinf(mean_nll) || mean_nll >= kMaxExpArg) {
+        return std::numeric_limits<double>::infinity();
+    }
+    return std::exp(mean_nll);
 }
 
 }  // namespace ai
