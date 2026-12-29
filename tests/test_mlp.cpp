@@ -209,9 +209,9 @@ void test_cli_defaults_and_parsing() {
         AI_CHECK_MSG(std::isfinite(subnormal_cfg.optimizer.lr) && subnormal_cfg.optimizer.lr > 0.0f,
                      "Valid float32 subnormal --lr 1e-40 must be accepted");
 
-        const auto zero_argc_cfg = ai::mlp::parse_args(0, nullptr);
-        AI_CHECK_MSG(zero_argc_cfg.mlp.input_dim == 784 && !zero_argc_cfg.show_help,
-                     "parse_args(0, nullptr) must return default CLIConfig");
+        ai::test::expect_throws<std::invalid_argument>(
+            []() { static_cast<void>(ai::mlp::parse_args(0, nullptr)); },
+            "parse_args(0, nullptr) must throw std::invalid_argument");
 
         const ai::mlp::DatasetPaths resolved = ai::mlp::resolve_dataset_paths(multi_cfg);
         AI_CHECK_MSG(resolved.train_images == std::filesystem::path("tr_img.idx"),
@@ -268,6 +268,11 @@ void test_cli_validation_errors() {
     const std::vector<std::vector<std::string>> invalid_invocations = {
         {"ai_mlp", "--unknown-flag"},
         {"ai_mlp", "unexpected_positional"},
+        {"ai_mlp", "--data-dir", ""},
+        {"ai_mlp", "--train-images", ""},
+        {"ai_mlp", "--train-labels", ""},
+        {"ai_mlp", "--test-images", ""},
+        {"ai_mlp", "--test-labels", ""},
         {"ai_mlp", "--epochs"},
         {"ai_mlp", "--lr"},
         {"ai_mlp", "--hidden"},

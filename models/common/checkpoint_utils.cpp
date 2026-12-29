@@ -26,6 +26,50 @@ void require_metadata_match(const ai::io::Metadata& loaded,
     }
 }
 
+void require_all_metadata_match(const ai::io::Metadata& loaded, const ai::io::Metadata& expected) {
+    for (const auto& [key, value] : expected) {
+        static_cast<void>(value);
+        require_metadata_match(loaded, expected, key);
+    }
+}
+
+ai::io::Metadata build_epoch_checkpoint_metadata(const ai::io::Metadata& base_metadata,
+                                                 int epoch,
+                                                 float best_loss,
+                                                 std::optional<float> best_metric) {
+    ai::io::Metadata meta = base_metadata;
+    meta["epoch"] = std::to_string(epoch);
+    meta["best_loss"] = format_float_roundtrip(best_loss);
+    if (best_metric.has_value()) {
+        meta["best_metric"] = format_float_roundtrip(*best_metric);
+    }
+    return meta;
+}
+
+bool maybe_save_best(ai::Module& model,
+                     const ai::Optimizer& optimizer,
+                     const ai::LRScheduler* scheduler,
+                     const std::optional<std::filesystem::path>& save_path,
+                     float monitored_loss,
+                     float& best_loss,
+                     bool& saved_checkpoint,
+                     const std::function<ai::io::Metadata(float)>& build_metadata) {
+    if (!std::isfinite(monitored_loss) || !(monitored_loss < best_loss)) {
+        return false;
+    }
+    if (save_path.has_value()) {
+        if (!build_metadata) {
+            throw std::invalid_argument(
+                "maybe_save_best requires a metadata callback when save_path is engaged");
+        }
+        const ai::io::Metadata meta = build_metadata(monitored_loss);
+        ai::io::save_checkpoint(*save_path, model, &optimizer, scheduler, meta);
+        saved_checkpoint = true;
+    }
+    best_loss = monitored_loss;
+    return true;
+}
+
 int parse_metadata_epoch(const ai::io::Metadata& loaded) {
     const auto it = loaded.find("epoch");
     if (it == loaded.end()) {

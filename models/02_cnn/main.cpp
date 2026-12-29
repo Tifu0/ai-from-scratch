@@ -144,7 +144,6 @@ int main(int argc, char* argv[]) {
 
         ai::cnn::CNNTrainOptions train_opts;
         train_opts.train = config.train;
-        train_opts.scheduler = config.scheduler;
         train_opts.save_checkpoint_path = config.save_checkpoint_path;
         train_opts.checkpoint_metadata = expected_meta;
 
@@ -153,10 +152,7 @@ int main(int argc, char* argv[]) {
             ai::io::load_checkpoint(
                 *config.resume_path, *model, optimizer.get(), scheduler.get(), &loaded_meta);
 
-            for (const auto& [key, val] : expected_meta) {
-                static_cast<void>(val);
-                ai::models::require_metadata_match(loaded_meta, expected_meta, key);
-            }
+            ai::models::require_all_metadata_match(loaded_meta, expected_meta);
             train_opts.start_epoch = ai::models::parse_metadata_epoch(loaded_meta);
             train_opts.initial_best_loss = ai::models::parse_metadata_best_loss(loaded_meta);
 

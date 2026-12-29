@@ -6,9 +6,13 @@
 #pragma once
 
 #include "ai/factories.hpp"
+#include "ai/transformer.hpp"
+#include "sequence_task_data.hpp"
 
 #include <Eigen/Core>
 #include <charconv>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -53,6 +57,24 @@ namespace ai::models {
 [[nodiscard]] float parse_non_negative_float(std::string_view text, std::string_view flag);
 
 /**
+ * @brief Strictly parses a finite float32 value constrained to > 0.0f.
+ * @param text Raw string token to parse.
+ * @param flag Flag name used in error diagnostics.
+ * @return Parsed strictly positive finite float32 value.
+ * @throws std::invalid_argument If parsing fails or the parsed value is <= 0.0f.
+ */
+[[nodiscard]] float parse_positive_float(std::string_view text, std::string_view flag);
+
+/**
+ * @brief Strictly parses a finite float32 value constrained to [0.0f, 1.0f).
+ * @param text Raw string token to parse.
+ * @param flag Flag name used in error diagnostics.
+ * @return Parsed finite float32 value in [0.0f, 1.0f).
+ * @throws std::invalid_argument If parsing fails or the parsed value is outside [0.0f, 1.0f).
+ */
+[[nodiscard]] float parse_unit_interval_open_right(std::string_view text, std::string_view flag);
+
+/**
  * @brief Strictly parses a base-10 integer of type IntT using std::from_chars.
  * @tparam IntT Target integral type supported by std::from_chars.
  * @param text Raw string token to parse.
@@ -86,6 +108,42 @@ template <typename IntT>
 [[nodiscard]] Eigen::Index parse_positive_index(std::string_view text, std::string_view flag);
 
 /**
+ * @brief Strictly parses a strictly positive int value (> 0).
+ * @param text Raw string token to parse.
+ * @param flag Flag name used in error diagnostics.
+ * @return Parsed positive int value.
+ * @throws std::invalid_argument If parsing fails or the parsed value is <= 0.
+ */
+[[nodiscard]] int parse_positive_int(std::string_view text, std::string_view flag);
+
+/**
+ * @brief Strictly parses a strictly positive std::size_t value (> 0).
+ * @param text Raw string token to parse.
+ * @param flag Flag name used in error diagnostics.
+ * @return Parsed positive std::size_t value.
+ * @throws std::invalid_argument If parsing fails or the parsed value is <= 0 or overflows.
+ */
+[[nodiscard]] std::size_t parse_positive_size(std::string_view text, std::string_view flag);
+
+/**
+ * @brief Strictly parses a non-negative std::size_t value (>= 0).
+ * @param text Raw string token to parse.
+ * @param flag Flag name used in error diagnostics.
+ * @return Parsed non-negative std::size_t value.
+ * @throws std::invalid_argument If parsing fails or the parsed value is negative or overflows.
+ */
+[[nodiscard]] std::size_t parse_nonneg_size(std::string_view text, std::string_view flag);
+
+/**
+ * @brief Strictly parses an unsigned 32-bit RNG seed in [0, UINT32_MAX].
+ * @param text Raw string token to parse.
+ * @param flag Flag name used in error diagnostics.
+ * @return Parsed 32-bit unsigned seed value.
+ * @throws std::invalid_argument If parsing fails or the parsed value is outside [0, UINT32_MAX].
+ */
+[[nodiscard]] std::uint32_t parse_u32_seed(std::string_view text, std::string_view flag);
+
+/**
  * @brief Parses a canonical lowercase activation name into ai::ActivationType.
  * @param text Activation name (relu|leaky_relu|elu|sigmoid|tanh|silu|gelu).
  * @return Matching ai::ActivationType enumerator.
@@ -100,6 +158,30 @@ template <typename IntT>
  * @throws std::invalid_argument If text does not match a supported optimizer name.
  */
 [[nodiscard]] ai::OptimizerType parse_optimizer(std::string_view text);
+
+/**
+ * @brief Parses a canonical lowercase sequence task name into TaskType.
+ * @param text Task name (reverse|sort|add|file).
+ * @return Matching TaskType enumerator.
+ * @throws std::invalid_argument If text does not match a supported task name.
+ */
+[[nodiscard]] TaskType parse_task(std::string_view text);
+
+/**
+ * @brief Parses a canonical lowercase normalization name into ai::NormType.
+ * @param text Normalization name (layernorm|rmsnorm).
+ * @return Matching ai::NormType enumerator.
+ * @throws std::invalid_argument If text does not match a supported normalization name.
+ */
+[[nodiscard]] ai::NormType parse_norm(std::string_view text);
+
+/**
+ * @brief Parses a canonical lowercase feed-forward name into ai::FFNType.
+ * @param text Feed-forward name (gelu|swiglu).
+ * @return Matching ai::FFNType enumerator.
+ * @throws std::invalid_argument If text does not match a supported feed-forward name.
+ */
+[[nodiscard]] ai::FFNType parse_ffn(std::string_view text);
 
 /**
  * @brief Validates that a CLI path argument is non-empty and wraps it as std::filesystem::path.

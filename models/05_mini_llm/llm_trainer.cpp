@@ -304,16 +304,23 @@ LLMTrainResult train_llm(MiniLLM& model,
         const bool should_check_best = (val_dataset != nullptr) ? should_eval : true;
         if (should_check_best) {
             const float monitored = static_cast<float>(metrics.val_loss.value_or(metrics.loss));
-            if (std::isfinite(monitored) && monitored < result.best_loss) {
-                result.best_loss = monitored;
+            const std::optional<std::filesystem::path> best_path =
+                options.save_dir.has_value()
+                    ? std::optional<std::filesystem::path>(*options.save_dir / "best.ckpt")
+                    : std::nullopt;
+            if (ai::models::maybe_save_best(
+                    model,
+                    optimizer,
+                    scheduler,
+                    best_path,
+                    monitored,
+                    result.best_loss,
+                    result.saved_best,
+                    [&](float best_loss) {
+                        return build_step_metadata(
+                            options.checkpoint_metadata, options, step, best_loss, metrics);
+                    })) {
                 result.best_step = step;
-                if (options.save_dir.has_value()) {
-                    const ai::io::Metadata meta = build_step_metadata(
-                        options.checkpoint_metadata, options, step, result.best_loss, metrics);
-                    ai::io::save_checkpoint(
-                        *options.save_dir / "best.ckpt", model, &optimizer, scheduler, meta);
-                    result.saved_best = true;
-                }
             }
         }
 

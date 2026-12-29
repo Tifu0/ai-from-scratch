@@ -2,8 +2,6 @@
 #include "cli_utils.hpp"
 
 #include <cmath>
-#include <cstdint>
-#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -12,23 +10,6 @@
 namespace ai::rnn {
 
 namespace {
-
-TaskType parse_task(std::string_view text) {
-    if (text == "reverse") {
-        return TaskType::Reverse;
-    }
-    if (text == "sort") {
-        return TaskType::Sort;
-    }
-    if (text == "add") {
-        return TaskType::Add;
-    }
-    if (text == "file") {
-        return TaskType::File;
-    }
-    throw std::invalid_argument("Invalid --task '" + std::string(text) +
-                                "' (expected reverse|sort|add|file)");
-}
 
 ModelMode parse_mode(std::string_view text) {
     if (text == "seq2seq") {
@@ -89,7 +70,7 @@ CLIConfig parse_args(int argc, char* argv[]) {
         if (arg == "-h" || arg == "--help") {
             config.show_help = true;
         } else if (arg == "--task") {
-            config.task = parse_task(ai::models::require_value(i, argc, argv, arg));
+            config.task = ai::models::parse_task(ai::models::require_value(i, argc, argv, arg));
         } else if (arg == "--data-file") {
             config.data_file = ai::models::parse_non_empty_path(
                 ai::models::require_value(i, argc, argv, arg), arg);
@@ -117,19 +98,11 @@ CLIConfig parse_args(int argc, char* argv[]) {
             config.teacher_forcing = value;
             teacher_forcing_explicit = true;
         } else if (arg == "--clip-norm") {
-            const float value =
-                ai::models::parse_float(ai::models::require_value(i, argc, argv, arg), arg);
-            if (!std::isfinite(value) || value <= 0.0f) {
-                throw std::invalid_argument("--clip-norm must be finite and > 0.0");
-            }
-            config.clip_norm = value;
+            config.clip_norm = ai::models::parse_positive_float(
+                ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--epochs") {
-            const int epochs =
-                ai::models::parse_integer<int>(ai::models::require_value(i, argc, argv, arg), arg);
-            if (epochs <= 0) {
-                throw std::invalid_argument("--epochs must be > 0");
-            }
-            config.epochs = epochs;
+            config.epochs =
+                ai::models::parse_positive_int(ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--batch-size") {
             config.batch_size = ai::models::parse_positive_index(
                 ai::models::require_value(i, argc, argv, arg), arg);
@@ -144,13 +117,8 @@ CLIConfig parse_args(int argc, char* argv[]) {
             config.resume_path = ai::models::parse_non_empty_path(
                 ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--seed") {
-            const std::int64_t seed = ai::models::parse_integer<std::int64_t>(
-                ai::models::require_value(i, argc, argv, arg), arg);
-            if (seed < 0 ||
-                seed > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max())) {
-                throw std::invalid_argument("--seed must be in [0, UINT32_MAX]");
-            }
-            config.seed = static_cast<std::uint32_t>(seed);
+            config.seed =
+                ai::models::parse_u32_seed(ai::models::require_value(i, argc, argv, arg), arg);
         } else {
             throw std::invalid_argument("Unknown or unexpected argument: " + std::string(arg));
         }

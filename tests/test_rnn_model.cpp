@@ -972,6 +972,94 @@ void test_rnn_trainer_hardening() {
             }
         }
     }
+
+    // Resume shuffle parity: continuous 2-epoch run matches 1-epoch + checkpoint + 1-epoch resume
+    ai::test::TempDirGuard tmp("rnn_resume_parity");
+    {
+        const auto splits = ai::rnn::generate_task_data(
+            ai::rnn::TaskType::Sort, ai::rnn::ModelMode::Classify, 64, 16, 16, 99U, 2, 4);
+        ai::rnn::ClassifierConfig cfg;
+        cfg.vocab_size = static_cast<Eigen::Index>(splits.tokenizer.vocab_size());
+        cfg.embed_dim = 8;
+        cfg.hidden_size = 8;
+        cfg.num_classes = splits.num_classes;
+        cfg.seed = 99U;
+
+        ai::rnn::SequenceClassifier cont(cfg);
+        ai::AdamW opt_cont(cont.parameters(), 1e-2f);
+        ai::rnn::RNNTrainOptions cont_opts;
+        cont_opts.epochs = 2;
+        cont_opts.batch_size = 16;
+        cont_opts.seed = 123U;
+        cont_opts.clip_norm = 5.0;
+        const auto cont_res =
+            ai::rnn::train_classifier(cont, opt_cont, splits.train, cont_opts, &splits.val);
+
+        const auto ckpt = tmp.file("cls_epoch1.aicp");
+        ai::rnn::SequenceClassifier split_m(cfg);
+        ai::AdamW opt_split(split_m.parameters(), 1e-2f);
+        ai::rnn::RNNTrainOptions e1_opts = cont_opts;
+        e1_opts.epochs = 1;
+        e1_opts.save_checkpoint_path = ckpt;
+        const auto e1_res =
+            ai::rnn::train_classifier(split_m, opt_split, splits.train, e1_opts, &splits.val);
+        AI_CHECK(e1_res.saved_checkpoint);
+
+        ai::rnn::SequenceClassifier resumed(cfg);
+        ai::AdamW opt_res(resumed.parameters(), 1e-2f);
+        ai::io::load_checkpoint(ckpt, resumed, &opt_res, nullptr, nullptr);
+        ai::rnn::RNNTrainOptions e2_opts = cont_opts;
+        e2_opts.epochs = 1;
+        e2_opts.start_epoch = 1;
+        const auto e2_res =
+            ai::rnn::train_classifier(resumed, opt_res, splits.train, e2_opts, &splits.val);
+        AI_CHECK(e2_res.history[0].train_loss == cont_res.history[1].train_loss);
+        AI_CHECK(params_equal(resumed, snapshot_params(cont)));
+    }
+    {
+        const auto splits = ai::rnn::generate_task_data(
+            ai::rnn::TaskType::Reverse, ai::rnn::ModelMode::Seq2Seq, 64, 16, 16, 77U, 2, 4);
+        const auto vocab = static_cast<Eigen::Index>(splits.tokenizer.vocab_size());
+        ai::rnn::Seq2SeqConfig cfg;
+        cfg.src_vocab_size = vocab;
+        cfg.tgt_vocab_size = vocab;
+        cfg.embed_dim = 8;
+        cfg.hidden_size = 8;
+        cfg.seed = 77U;
+
+        ai::rnn::Seq2Seq cont(cfg);
+        ai::AdamW opt_cont(cont.parameters(), 1e-2f);
+        ai::rnn::RNNTrainOptions cont_opts;
+        cont_opts.epochs = 2;
+        cont_opts.batch_size = 16;
+        cont_opts.seed = 321U;
+        cont_opts.teacher_forcing = 1.0f;
+        cont_opts.clip_norm = 5.0;
+        cont_opts.max_decode_len = splits.max_target_len + 2U;
+        const auto cont_res =
+            ai::rnn::train_seq2seq(cont, opt_cont, splits.train, cont_opts, &splits.val);
+
+        const auto ckpt = tmp.file("s2s_epoch1.aicp");
+        ai::rnn::Seq2Seq split_m(cfg);
+        ai::AdamW opt_split(split_m.parameters(), 1e-2f);
+        ai::rnn::RNNTrainOptions e1_opts = cont_opts;
+        e1_opts.epochs = 1;
+        e1_opts.save_checkpoint_path = ckpt;
+        const auto e1_res =
+            ai::rnn::train_seq2seq(split_m, opt_split, splits.train, e1_opts, &splits.val);
+        AI_CHECK(e1_res.saved_checkpoint);
+
+        ai::rnn::Seq2Seq resumed(cfg);
+        ai::AdamW opt_res(resumed.parameters(), 1e-2f);
+        ai::io::load_checkpoint(ckpt, resumed, &opt_res, nullptr, nullptr);
+        ai::rnn::RNNTrainOptions e2_opts = cont_opts;
+        e2_opts.epochs = 1;
+        e2_opts.start_epoch = 1;
+        const auto e2_res =
+            ai::rnn::train_seq2seq(resumed, opt_res, splits.train, e2_opts, &splits.val);
+        AI_CHECK(e2_res.history[0].train_loss == cont_res.history[1].train_loss);
+        AI_CHECK(params_equal(resumed, snapshot_params(cont)));
+    }
 }
 
 }  // namespace

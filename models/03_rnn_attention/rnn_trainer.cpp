@@ -49,6 +49,9 @@ void validate_common_options(const ai::SequenceDataset& train_dataset,
     if (options.start_epoch < 0) {
         throw std::invalid_argument("RNNTrainOptions::start_epoch must be non-negative");
     }
+    if (options.start_epoch > std::numeric_limits<int>::max() - options.epochs) {
+        throw std::invalid_argument("RNNTrainOptions::start_epoch + epochs overflows int");
+    }
     if (std::isnan(options.initial_best_loss) ||
         options.initial_best_loss == -std::numeric_limits<float>::infinity()) {
         throw std::invalid_argument(
@@ -82,32 +85,6 @@ ai::IntTensor make_classifier_targets(const ai::PaddedBatch& batch) {
         dst[b] = batch.targets.data()[b * stride];
     }
     return labels;
-}
-
-void maybe_save_best(ai::Module& model,
-                     const ai::Optimizer& optimizer,
-                     const RNNTrainOptions& options,
-                     const RNNEpochMetrics& metrics,
-                     float monitored_loss,
-                     float& best_loss,
-                     int& best_epoch,
-                     bool& saved_checkpoint) {
-    if (!std::isfinite(monitored_loss) || !(monitored_loss < best_loss)) {
-        return;
-    }
-    best_loss = monitored_loss;
-    best_epoch = metrics.epoch;
-    if (!options.save_checkpoint_path.has_value()) {
-        return;
-    }
-    ai::io::Metadata meta = options.checkpoint_metadata;
-    meta["epoch"] = std::to_string(metrics.epoch);
-    meta["best_loss"] = ai::models::format_float_roundtrip(best_loss);
-    if (metrics.val_metric.has_value()) {
-        meta["best_metric"] = ai::models::format_float_roundtrip(*metrics.val_metric);
-    }
-    ai::io::save_checkpoint(*options.save_checkpoint_path, model, &optimizer, nullptr, meta);
-    saved_checkpoint = true;
 }
 
 }  // namespace
@@ -219,15 +196,19 @@ RNNTrainResult train_classifier(SequenceClassifier& model,
     result.history.reserve(static_cast<std::size_t>(options.epochs));
 
     ai::CrossEntropyLoss loss_fn(ai::Reduction::Mean);
-    std::mt19937 shuffle_rng(options.seed);
-    std::vector<std::size_t> indices = ai::models::make_indices(train_dataset.size());
     const std::size_t bs = static_cast<std::size_t>(options.batch_size);
     const auto& params = optimizer.parameters();
 
     for (int epoch = 1; epoch <= options.epochs; ++epoch) {
         const auto t0 = std::chrono::steady_clock::now();
         model.set_training(true);
-        std::shuffle(indices.begin(), indices.end(), shuffle_rng);
+        const int cumulative_epoch = options.start_epoch + epoch;
+        const std::uint32_t epoch_seed_idx =
+            static_cast<std::uint32_t>(options.start_epoch) + static_cast<std::uint32_t>(epoch);
+        // Reset to identity before shuffling so resuming from epoch k matches continuous training.
+        std::vector<std::size_t> indices = ai::models::make_indices(train_dataset.size());
+        std::mt19937 epoch_rng(ai::models::derive_seed(options.seed, epoch_seed_idx));
+        std::shuffle(indices.begin(), indices.end(), epoch_rng);
 
         double loss_sum = 0.0;
         std::size_t total_samples = 0;
@@ -273,7 +254,6 @@ RNNTrainResult train_classifier(SequenceClassifier& model,
         const auto train_t1 = std::chrono::steady_clock::now();
         const double train_seconds = std::chrono::duration<double>(train_t1 - t0).count();
 
-        const int cumulative_epoch = options.start_epoch + epoch;
         if (skipped_steps > 0U) {
             std::cerr << "Warning: epoch " << cumulative_epoch << " skipped " << skipped_steps
                       << " optimizer step(s) due to non-finite gradient norm.\n";
@@ -298,14 +278,20 @@ RNNTrainResult train_classifier(SequenceClassifier& model,
         metrics.elapsed_seconds = std::chrono::duration<double>(t1 - t0).count();
 
         const float monitored = metrics.val_loss.value_or(metrics.train_loss);
-        maybe_save_best(model,
-                        optimizer,
-                        options,
-                        metrics,
-                        monitored,
-                        result.best_loss,
-                        result.best_epoch,
-                        result.saved_checkpoint);
+        if (ai::models::maybe_save_best(
+                model,
+                optimizer,
+                nullptr,
+                options.save_checkpoint_path,
+                monitored,
+                result.best_loss,
+                result.saved_checkpoint,
+                [&](float best_loss) {
+                    return ai::models::build_epoch_checkpoint_metadata(
+                        options.checkpoint_metadata, metrics.epoch, best_loss, metrics.val_metric);
+                })) {
+            result.best_epoch = metrics.epoch;
+        }
         result.history.push_back(metrics);
         if (on_epoch) {
             on_epoch(metrics);
@@ -334,9 +320,7 @@ RNNTrainResult train_seq2seq(Seq2Seq& model,
     result.history.reserve(static_cast<std::size_t>(options.epochs));
 
     ai::CrossEntropyLoss loss_fn(ai::Reduction::Mean, ai::kPadTokenId);
-    std::mt19937 shuffle_rng(options.seed);
     std::mt19937 tf_rng(ai::models::splitmix32(options.seed ^ 0x5A5A5A5AU));
-    std::vector<std::size_t> indices = ai::models::make_indices(train_dataset.size());
     const std::size_t bs = static_cast<std::size_t>(options.batch_size);
     const auto& params = optimizer.parameters();
     const bool need_tf_rng = (options.teacher_forcing > 0.0f && options.teacher_forcing < 1.0f);
@@ -344,7 +328,13 @@ RNNTrainResult train_seq2seq(Seq2Seq& model,
     for (int epoch = 1; epoch <= options.epochs; ++epoch) {
         const auto t0 = std::chrono::steady_clock::now();
         model.set_training(true);
-        std::shuffle(indices.begin(), indices.end(), shuffle_rng);
+        const int cumulative_epoch = options.start_epoch + epoch;
+        const std::uint32_t epoch_seed_idx =
+            static_cast<std::uint32_t>(options.start_epoch) + static_cast<std::uint32_t>(epoch);
+        // Reset to identity before shuffling so resuming from epoch k matches continuous training.
+        std::vector<std::size_t> indices = ai::models::make_indices(train_dataset.size());
+        std::mt19937 epoch_rng(ai::models::derive_seed(options.seed, epoch_seed_idx));
+        std::shuffle(indices.begin(), indices.end(), epoch_rng);
 
         double loss_sum = 0.0;
         std::size_t total_tokens = 0;
@@ -392,7 +382,6 @@ RNNTrainResult train_seq2seq(Seq2Seq& model,
         const auto train_t1 = std::chrono::steady_clock::now();
         const double train_seconds = std::chrono::duration<double>(train_t1 - t0).count();
 
-        const int cumulative_epoch = options.start_epoch + epoch;
         if (skipped_steps > 0U) {
             std::cerr << "Warning: epoch " << cumulative_epoch << " skipped " << skipped_steps
                       << " optimizer step(s) due to non-finite gradient norm.\n";
@@ -420,14 +409,20 @@ RNNTrainResult train_seq2seq(Seq2Seq& model,
         metrics.elapsed_seconds = std::chrono::duration<double>(t1 - t0).count();
 
         const float monitored = metrics.val_loss.value_or(metrics.train_loss);
-        maybe_save_best(model,
-                        optimizer,
-                        options,
-                        metrics,
-                        monitored,
-                        result.best_loss,
-                        result.best_epoch,
-                        result.saved_checkpoint);
+        if (ai::models::maybe_save_best(
+                model,
+                optimizer,
+                nullptr,
+                options.save_checkpoint_path,
+                monitored,
+                result.best_loss,
+                result.saved_checkpoint,
+                [&](float best_loss) {
+                    return ai::models::build_epoch_checkpoint_metadata(
+                        options.checkpoint_metadata, metrics.epoch, best_loss, metrics.val_metric);
+                })) {
+            result.best_epoch = metrics.epoch;
+        }
         result.history.push_back(metrics);
         if (on_epoch) {
             on_epoch(metrics);

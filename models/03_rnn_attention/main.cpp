@@ -73,10 +73,7 @@ void maybe_resume(const ai::rnn::CLIConfig& config,
     }
     ai::io::Metadata loaded;
     ai::io::load_checkpoint(*config.resume_path, model, &optimizer, nullptr, &loaded);
-    for (const auto& [key, value] : expected_meta) {
-        (void)value;
-        ai::models::require_metadata_match(loaded, expected_meta, key);
-    }
+    ai::models::require_all_metadata_match(loaded, expected_meta);
     opts.start_epoch = ai::models::parse_metadata_epoch(loaded);
     opts.initial_best_loss = ai::models::parse_metadata_best_loss(loaded);
     if (config.lr_explicit) {

@@ -1,7 +1,6 @@
 #include "mlp_cli.hpp"
 #include "cli_utils.hpp"
 
-#include <cstdint>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -10,24 +9,6 @@
 namespace ai::mlp {
 
 namespace {
-
-float parse_positive_float(std::string_view text, std::string_view flag) {
-    const float value = ai::models::parse_float(text, flag);
-    if (value <= 0.0f) {
-        throw std::invalid_argument(
-            std::string(flag) + " must be > 0.0 (got '" + std::string(text) + "')");
-    }
-    return value;
-}
-
-float parse_unit_interval_open_right(std::string_view text, std::string_view flag) {
-    const float value = ai::models::parse_float(text, flag);
-    if (value < 0.0f || value >= 1.0f) {
-        throw std::invalid_argument(
-            std::string(flag) + " must be in [0.0, 1.0) (got '" + std::string(text) + "')");
-    }
-    return value;
-}
 
 std::vector<Eigen::Index> parse_hidden_dims(std::string_view text) {
     if (text.empty()) {
@@ -69,6 +50,9 @@ DatasetPaths resolve_dataset_paths(const CLIConfig& config) {
 }
 
 CLIConfig parse_args(int argc, char* argv[]) {
+    if (argc <= 0 || argv == nullptr) {
+        throw std::invalid_argument("argc must be > 0 and argv must be non-null");
+    }
     CLIConfig config;
     bool lr_explicit = false;
     bool momentum_explicit = false;
@@ -86,19 +70,20 @@ CLIConfig parse_args(int argc, char* argv[]) {
         if (arg == "-h" || arg == "--help") {
             config.show_help = true;
         } else if (arg == "--data-dir") {
-            config.data_dir = std::filesystem::path(ai::models::require_value(i, argc, argv, arg));
+            config.data_dir = ai::models::parse_non_empty_path(
+                ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--train-images") {
-            config.train_images_path =
-                std::filesystem::path(ai::models::require_value(i, argc, argv, arg));
+            config.train_images_path = ai::models::parse_non_empty_path(
+                ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--train-labels") {
-            config.train_labels_path =
-                std::filesystem::path(ai::models::require_value(i, argc, argv, arg));
+            config.train_labels_path = ai::models::parse_non_empty_path(
+                ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--test-images") {
-            config.test_images_path =
-                std::filesystem::path(ai::models::require_value(i, argc, argv, arg));
+            config.test_images_path = ai::models::parse_non_empty_path(
+                ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--test-labels") {
-            config.test_labels_path =
-                std::filesystem::path(ai::models::require_value(i, argc, argv, arg));
+            config.test_labels_path = ai::models::parse_non_empty_path(
+                ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--hidden") {
             config.mlp.hidden_dims =
                 parse_hidden_dims(ai::models::require_value(i, argc, argv, arg));
@@ -106,8 +91,8 @@ CLIConfig parse_args(int argc, char* argv[]) {
             config.mlp.activation =
                 ai::models::parse_activation(ai::models::require_value(i, argc, argv, arg));
         } else if (arg == "--dropout") {
-            config.mlp.dropout =
-                parse_unit_interval_open_right(ai::models::require_value(i, argc, argv, arg), arg);
+            config.mlp.dropout = ai::models::parse_unit_interval_open_right(
+                ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--optimizer") {
             config.optimizer.type =
                 ai::models::parse_optimizer(ai::models::require_value(i, argc, argv, arg));
@@ -126,30 +111,26 @@ CLIConfig parse_args(int argc, char* argv[]) {
             config.optimizer.weight_decay = ai::models::parse_non_negative_float(
                 ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--beta1") {
-            config.optimizer.beta1 =
-                parse_unit_interval_open_right(ai::models::require_value(i, argc, argv, arg), arg);
+            config.optimizer.beta1 = ai::models::parse_unit_interval_open_right(
+                ai::models::require_value(i, argc, argv, arg), arg);
             beta1_explicit = true;
         } else if (arg == "--beta2") {
-            config.optimizer.beta2 =
-                parse_unit_interval_open_right(ai::models::require_value(i, argc, argv, arg), arg);
+            config.optimizer.beta2 = ai::models::parse_unit_interval_open_right(
+                ai::models::require_value(i, argc, argv, arg), arg);
             beta2_explicit = true;
         } else if (arg == "--eps") {
-            config.optimizer.eps =
-                parse_positive_float(ai::models::require_value(i, argc, argv, arg), arg);
+            config.optimizer.eps = ai::models::parse_positive_float(
+                ai::models::require_value(i, argc, argv, arg), arg);
             eps_explicit = true;
         } else if (arg == "--batch-size") {
             config.train.batch_size = ai::models::parse_positive_index(
                 ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--epochs") {
-            const int epochs =
-                ai::models::parse_integer<int>(ai::models::require_value(i, argc, argv, arg), arg);
-            if (epochs <= 0) {
-                throw std::invalid_argument("--epochs must be > 0");
-            }
-            config.train.epochs = epochs;
+            config.train.epochs =
+                ai::models::parse_positive_int(ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--seed") {
-            const std::uint32_t seed = ai::models::parse_integer<std::uint32_t>(
-                ai::models::require_value(i, argc, argv, arg), arg);
+            const std::uint32_t seed =
+                ai::models::parse_u32_seed(ai::models::require_value(i, argc, argv, arg), arg);
             config.mlp.seed = seed;
             config.train.seed = seed;
         } else if (arg == "--max-train") {

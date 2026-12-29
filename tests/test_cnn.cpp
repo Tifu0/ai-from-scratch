@@ -604,7 +604,6 @@ void test_cnn_trainer_scheduler_and_checkpoints() {
         opts.train.batch_size = 8;
         opts.train.epochs = 4;
         opts.train.seed = 42U;
-        opts.scheduler = SchedulerType::Step;
         opts.save_checkpoint_path = ckpt_path;
         opts.checkpoint_metadata = {{"arch", "convnet"}};
 

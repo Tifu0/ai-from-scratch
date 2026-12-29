@@ -60,8 +60,7 @@ enum class SchedulerType {
  * @brief Options governing Stage 2 CNN training, scheduling, and best-model checkpointing.
  */
 struct CNNTrainOptions {
-    TrainConfig train;                             ///< Core ai::fit training hyperparameters.
-    SchedulerType scheduler{SchedulerType::None};  ///< Scheduler policy metadata label.
+    TrainConfig train;  ///< Core ai::fit training hyperparameters.
     std::optional<std::filesystem::path>
         save_checkpoint_path;              ///< Optional atomic AICP v1 output path.
     int start_epoch{0};                    ///< Completed epochs prior to this run (>= 0).

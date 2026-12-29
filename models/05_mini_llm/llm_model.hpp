@@ -11,6 +11,7 @@
 #include "ai/parameter.hpp"
 #include "ai/tensor.hpp"
 #include "ai/transformer.hpp"
+#include "trainer_utils.hpp"
 
 #include <Eigen/Core>
 #include <cstddef>
@@ -21,19 +22,7 @@
 
 namespace ai::llm {
 
-/**
- * @brief Returns a canonical lowercase string for an ai::NormType enumerator.
- * @param norm Normalization enumerator to format.
- * @return `"rmsnorm"`, `"layernorm"`, or `"unknown"`.
- */
-[[nodiscard]] std::string_view to_string(ai::NormType norm) noexcept;
-
-/**
- * @brief Returns a canonical lowercase string for an ai::FFNType enumerator.
- * @param ffn Feed-forward network enumerator to format.
- * @return `"swiglu"`, `"gelu"`, or `"unknown"`.
- */
-[[nodiscard]] std::string_view to_string(ai::FFNType ffn) noexcept;
+using ai::to_string;
 
 /**
  * @brief Computes the default FFN hidden width when `MiniLLMConfig::d_ff == 0`.
@@ -74,21 +63,7 @@ struct MiniLLMConfig {
  */
 void validate_config(const MiniLLMConfig& config);
 
-/**
- * @brief Splits module parameters into `decay` (2D+) and `no_decay` (1D/bias) AdamW groups.
- *
- * Places every parameter named `"bias"`, ending with `".bias"`, or having `data.rank() == 1` into
- * `no_decay` (`weight_decay = 0.0f`). All remaining 2D+ matrices (including the single tied
- * `"embedding.weight"` parameter) are placed into `decay` (`weight_decay = @p weight_decay`).
- * Preserves first-appearance order and omits empty groups.
- *
- * @param model Target Module whose unique named parameters are partitioned.
- * @param weight_decay Finite non-negative weight decay applied only to the `decay` group.
- * @return Ordered vector of non-empty `ai::ParamGroup` entries (`decay` then `no_decay`).
- * @throws std::invalid_argument If @p weight_decay is non-finite or negative.
- * @throws std::logic_error If `model.named_parameters()` reports null pointers or invalid names.
- */
-[[nodiscard]] std::vector<ai::ParamGroup> build_param_groups(ai::Module& model, float weight_decay);
+using ai::models::build_param_groups;
 
 /**
  * @brief Modern decoder-only Mini-LLM with RoPE, MHA/GQA, SwiGLU/GELU, and weight tying.

@@ -75,9 +75,9 @@ ai::io::Metadata build_expected_metadata(const ai::transformer::CLIConfig& confi
     return {
         {"arch", std::string(ai::transformer::to_string(config.arch))},
         {"task", std::string(ai::models::to_string(config.task))},
-        {"norm", std::string(ai::transformer::to_string(config.norm))},
+        {"norm", std::string(ai::to_string(config.norm))},
         {"pos", std::string(ai::transformer::to_string(config.pos))},
-        {"ffn", std::string(ai::transformer::to_string(config.ffn))},
+        {"ffn", std::string(ai::to_string(config.ffn))},
         {"layers", std::to_string(config.n_layers)},
         {"heads", std::to_string(config.n_heads)},
         {"kv_heads", std::to_string(kv_heads)},
@@ -123,10 +123,7 @@ void maybe_resume(const ai::transformer::CLIConfig& config,
     }
     ai::io::Metadata loaded;
     ai::io::load_checkpoint(*config.resume_path, model, &optimizer, &scheduler, &loaded);
-    for (const auto& [key, value] : expected_meta) {
-        (void)value;
-        ai::models::require_metadata_match(loaded, expected_meta, key);
-    }
+    ai::models::require_all_metadata_match(loaded, expected_meta);
     opts.start_epoch = ai::models::parse_metadata_epoch(loaded);
     opts.initial_best_loss = ai::models::parse_metadata_best_loss(loaded);
     if (config.lr_explicit) {
@@ -151,12 +148,11 @@ void print_model_header(ai::Module& model, const ai::transformer::TransformerCon
     const Eigen::Index kv_heads = (cfg.n_kv_heads == 0) ? cfg.n_heads : cfg.n_kv_heads;
     std::cout << "Model: " << ai::transformer::to_string(cfg.arch)
               << " | params=" << ai::transformer::count_parameters(model)
-              << " | norm=" << ai::transformer::to_string(cfg.norm_type)
+              << " | norm=" << ai::to_string(cfg.norm_type)
               << " | pos=" << ai::transformer::to_string(cfg.pos_type)
-              << " | ffn=" << ai::transformer::to_string(cfg.ffn_type)
-              << " | layers=" << cfg.n_layers << " | heads=" << cfg.n_heads
-              << " | kv_heads=" << kv_heads << " | d_model=" << cfg.d_model
-              << " | d_ff=" << cfg.d_ff << "\n";
+              << " | ffn=" << ai::to_string(cfg.ffn_type) << " | layers=" << cfg.n_layers
+              << " | heads=" << cfg.n_heads << " | kv_heads=" << kv_heads
+              << " | d_model=" << cfg.d_model << " | d_ff=" << cfg.d_ff << "\n";
 }
 
 void print_epoch_metrics(const ai::transformer::TransformerEpochMetrics& m) {
@@ -265,7 +261,7 @@ int main(int argc, char* argv[]) {
 
         if (config.arch == ai::transformer::TransformerArch::DecoderOnly) {
             ai::transformer::DecoderOnlyTransformer model(model_cfg);
-            auto groups = ai::transformer::build_param_groups(model, config.weight_decay);
+            auto groups = ai::models::build_param_groups(model, config.weight_decay);
             ai::AdamW optimizer(ai::ParamGroups::from_vector(std::move(groups)),
                                 config.lr,
                                 0.9f,
@@ -298,7 +294,7 @@ int main(int argc, char* argv[]) {
         }
 
         ai::transformer::EncoderDecoderTransformer model(model_cfg);
-        auto groups = ai::transformer::build_param_groups(model, config.weight_decay);
+        auto groups = ai::models::build_param_groups(model, config.weight_decay);
         ai::AdamW optimizer(ai::ParamGroups::from_vector(std::move(groups)),
                             config.lr,
                             0.9f,

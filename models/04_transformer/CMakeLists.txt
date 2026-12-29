@@ -28,7 +28,6 @@ add_executable(ai_transformer main.cpp)
 target_link_libraries(ai_transformer
     PRIVATE
         ai_transformer_lib
-        ai_models_common
 )
 
 if(MSVC)

@@ -113,12 +113,8 @@ CLIConfig parse_args(int argc, char* argv[]) {
             config.train.batch_size = ai::models::parse_positive_index(
                 ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--epochs") {
-            const int epochs =
-                ai::models::parse_integer<int>(ai::models::require_value(i, argc, argv, arg), arg);
-            if (epochs <= 0) {
-                throw std::invalid_argument("--epochs must be > 0");
-            }
-            config.train.epochs = epochs;
+            config.train.epochs =
+                ai::models::parse_positive_int(ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--augment") {
             config.augment = true;
         } else if (arg == "--save-checkpoint") {
@@ -128,8 +124,8 @@ CLIConfig parse_args(int argc, char* argv[]) {
             config.resume_path = ai::models::parse_non_empty_path(
                 ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--seed") {
-            const std::uint32_t seed = ai::models::parse_integer<std::uint32_t>(
-                ai::models::require_value(i, argc, argv, arg), arg);
+            const std::uint32_t seed =
+                ai::models::parse_u32_seed(ai::models::require_value(i, argc, argv, arg), arg);
             config.cnn.seed = seed;
             config.train.seed = seed;
         } else if (arg == "--max-train") {

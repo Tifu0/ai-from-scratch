@@ -35,7 +35,7 @@ Namespace: `ai::transformer`.
 
 - **`enum class TransformerArch`:** `EncoderDecoder`, `DecoderOnly`.
 - **`enum class PositionalType`:** `Sinusoidal`, `RoPE`.
-- **`to_string(TransformerArch)` / `to_string(PositionalType)` / `to_string(ai::NormType)` / `to_string(ai::FFNType)` (`noexcept`):** Return canonical lowercase strings (`"encoder_decoder"`, `"decoder_only"`, `"sinusoidal"`, `"rope"`, `"layernorm"`, `"rmsnorm"`, `"gelu"`, `"swiglu"`) or `"unknown"`.
+- **`to_string(TransformerArch)` / `to_string(PositionalType)` / `to_string(ai::NormType)` / `to_string(ai::FFNType)` (`noexcept`):** Return canonical lowercase strings (`"encoder_decoder"`, `"decoder_only"`, `"sinusoidal"`, `"rope"`, `"layernorm"`, `"rmsnorm"`, `"gelu"`, `"swiglu"`) or `"unknown"`; `ai::NormType` and `ai::FFNType` overloads are re-exported from `ai::to_string` (`core/include/ai/transformer.hpp`).
 - **`struct TransformerConfig`:**
   - `arch` (`TransformerArch`, default `EncoderDecoder`).
   - `src_vocab_size` (`Eigen::Index`, default `0`; must be `> 0`).
@@ -45,7 +45,7 @@ Namespace: `ai::transformer`.
   - `dropout` (`float`, default `0.0f`), `max_seq_len` (`Eigen::Index`, default `128`), `seed` (`std::uint32_t`, default `42U`).
 - **`validate_config(const TransformerConfig& config)`:**
   - Rejects invalid enum values, non-positive `src_vocab_size`, resolved `tgt_vocab_size`, `d_model`, `n_layers`, `n_heads`, `d_ff`, or `max_seq_len`, negative `n_kv_heads`, `tgt_vocab_size != src_vocab_size` in `DecoderOnly` mode, `d_model % n_heads != 0`, `n_heads % resolved_kv_heads != 0`, odd `head_dim` (`d_model / n_heads`) when `pos_type == PositionalType::RoPE`, and non-finite or out-of-range `dropout` outside `[0.0f, 1.0f)`. Throws `std::invalid_argument`.
-- **`build_param_groups(ai::Module& model, float weight_decay) -> std::vector<ai::ParamGroup>`:**
+- **`build_param_groups(ai::Module& model, float weight_decay) -> std::vector<ai::ParamGroup>`:** Re-exported from `ai::models::build_param_groups` (`models/common/trainer_utils.hpp`).
   - Validates finite `weight_decay >= 0.0f`.
   - Partitions `model.named_parameters()` into two ordered non-overlapping groups preserving first-appearance order:
     - `decay` group (`weight_decay = weight_decay`): all trainable parameters whose name is neither `"bias"` nor ends with `".bias"` and whose `data.rank() != 1` (i.e., 2D embedding, attention, FFN, and `lm_head` weight matrices).

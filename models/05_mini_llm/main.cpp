@@ -88,8 +88,8 @@ namespace {
         {"d_model", std::to_string(cfg.d_model)},
         {"d_ff", std::to_string(cfg.d_ff)},
         {"seq_len", std::to_string(cfg.max_seq_len)},
-        {"norm", std::string(ai::llm::to_string(cfg.norm_type))},
-        {"ffn", std::string(ai::llm::to_string(cfg.ffn_type))},
+        {"norm", std::string(ai::to_string(cfg.norm_type))},
+        {"ffn", std::string(ai::to_string(cfg.ffn_type))},
         {"dropout", ai::models::format_float_roundtrip(cfg.dropout)},
         {"rope_base", ai::models::format_float_roundtrip(cfg.rope_base)},
         {"tie_weights", "true"},
@@ -270,7 +270,7 @@ int run_train(const ai::llm::TrainConfig& cfg) {
     full_checkpoint_meta["batch_size"] = std::to_string(cfg.batch_size);
     full_checkpoint_meta["grad_accum_steps"] = std::to_string(cfg.grad_accum_steps);
 
-    auto groups = ai::llm::build_param_groups(model, cfg.weight_decay);
+    auto groups = ai::models::build_param_groups(model, cfg.weight_decay);
     ai::AdamW optimizer(ai::ParamGroups::from_vector(std::move(groups)),
                         cfg.lr,
                         0.9f,
@@ -304,14 +304,8 @@ int run_train(const ai::llm::TrainConfig& cfg) {
     if (cfg.resume_path.has_value()) {
         ai::io::Metadata loaded;
         ai::io::load_checkpoint(*cfg.resume_path, model, &optimizer, &scheduler, &loaded);
-        for (const auto& [key, value] : expected_meta) {
-            (void)value;
-            ai::models::require_metadata_match(loaded, expected_meta, key);
-        }
-        for (const auto& [key, value] : expected_dataset_meta) {
-            (void)value;
-            ai::models::require_metadata_match(loaded, expected_dataset_meta, key);
-        }
+        ai::models::require_all_metadata_match(loaded, expected_meta);
+        ai::models::require_all_metadata_match(loaded, expected_dataset_meta);
         if (cfg.steps != scheduler.total_steps()) {
             throw std::invalid_argument(
                 "--steps (" + std::to_string(cfg.steps) +
@@ -361,8 +355,8 @@ int run_train(const ai::llm::TrainConfig& cfg) {
               << " | heads=" << resolved.n_heads << " | kv_heads=" << resolved.n_kv_heads
               << " | d_model=" << resolved.d_model << " | d_ff=" << resolved.d_ff
               << " | seq_len=" << resolved.max_seq_len
-              << " | norm=" << ai::llm::to_string(resolved.norm_type)
-              << " | ffn=" << ai::llm::to_string(resolved.ffn_type)
+              << " | norm=" << ai::to_string(resolved.norm_type)
+              << " | ffn=" << ai::to_string(resolved.ffn_type)
               << " | train_tokens=" << train_ds->num_tokens()
               << " | val_tokens=" << (val_ds != nullptr ? val_ds->num_tokens() : 0U) << "\n";
 

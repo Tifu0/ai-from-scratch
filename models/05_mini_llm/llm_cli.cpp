@@ -11,7 +11,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <iomanip>
-#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -56,30 +55,6 @@ void fnv1a_update_u64(std::uint64_t& hash, std::uint64_t value) noexcept {
     }
 }
 
-[[nodiscard]] std::size_t parse_positive_size(std::string_view text, std::string_view flag) {
-    const std::int64_t val = ai::models::parse_integer<std::int64_t>(text, flag);
-    if (val <= 0) {
-        throw std::invalid_argument(std::string(flag) + " must be > 0");
-    }
-    return static_cast<std::size_t>(val);
-}
-
-[[nodiscard]] std::size_t parse_nonneg_size(std::string_view text, std::string_view flag) {
-    const std::int64_t val = ai::models::parse_integer<std::int64_t>(text, flag);
-    if (val < 0) {
-        throw std::invalid_argument(std::string(flag) + " must be >= 0");
-    }
-    return static_cast<std::size_t>(val);
-}
-
-[[nodiscard]] std::uint32_t parse_u32_seed(std::string_view text, std::string_view flag) {
-    const std::int64_t val = ai::models::parse_integer<std::int64_t>(text, flag);
-    if (val < 0 || val > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max())) {
-        throw std::invalid_argument(std::string(flag) + " must be in [0, UINT32_MAX]");
-    }
-    return static_cast<std::uint32_t>(val);
-}
-
 [[nodiscard]] ai::TokenDType parse_token_dtype(std::string_view text) {
     if (text == "uint16") {
         return ai::TokenDType::UInt16;
@@ -89,27 +64,6 @@ void fnv1a_update_u64(std::uint64_t& hash, std::uint64_t value) noexcept {
     }
     throw std::invalid_argument("Invalid --dtype '" + std::string(text) +
                                 "' (expected uint16|uint32)");
-}
-
-[[nodiscard]] ai::NormType parse_norm(std::string_view text) {
-    if (text == "rmsnorm") {
-        return ai::NormType::RMSNorm;
-    }
-    if (text == "layernorm") {
-        return ai::NormType::LayerNorm;
-    }
-    throw std::invalid_argument("Invalid --norm '" + std::string(text) +
-                                "' (expected rmsnorm|layernorm)");
-}
-
-[[nodiscard]] ai::FFNType parse_ffn(std::string_view text) {
-    if (text == "swiglu") {
-        return ai::FFNType::SwiGLU;
-    }
-    if (text == "gelu") {
-        return ai::FFNType::GELU;
-    }
-    throw std::invalid_argument("Invalid --ffn '" + std::string(text) + "' (expected swiglu|gelu)");
 }
 
 void parse_tokenize(int argc, char* argv[], CLIConfig& out) {
@@ -132,9 +86,10 @@ void parse_tokenize(int argc, char* argv[], CLIConfig& out) {
             has_input = true;
         } else if (arg == "--vocab-size") {
             cfg.vocab_size =
-                parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
+                ai::models::parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--min-freq") {
-            cfg.min_freq = parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
+            cfg.min_freq =
+                ai::models::parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--dtype") {
             cfg.dtype = parse_token_dtype(ai::models::require_value(i, argc, argv, arg));
         } else if (arg == "--out-tokenizer") {
@@ -181,15 +136,12 @@ void parse_train(int argc, char* argv[], CLIConfig& out) {
             cfg.val_tokens_path = ai::models::parse_non_empty_path(
                 ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--val-split") {
-            const float v =
-                ai::models::parse_float(ai::models::require_value(i, argc, argv, arg), arg);
-            if (!std::isfinite(v) || v < 0.0f || v >= 1.0f) {
-                throw std::invalid_argument("--val-split must be finite and in [0.0, 1.0)");
-            }
-            cfg.val_split = v;
+            cfg.val_split = ai::models::parse_unit_interval_open_right(
+                ai::models::require_value(i, argc, argv, arg), arg);
             cfg.val_split_explicit = true;
         } else if (arg == "--layers") {
-            cfg.n_layers = parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
+            cfg.n_layers =
+                ai::models::parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--heads") {
             cfg.n_heads = ai::models::parse_positive_index(
                 ai::models::require_value(i, argc, argv, arg), arg);
@@ -214,27 +166,24 @@ void parse_train(int argc, char* argv[], CLIConfig& out) {
             cfg.seq_len = ai::models::parse_positive_index(
                 ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--norm") {
-            cfg.norm_type = parse_norm(ai::models::require_value(i, argc, argv, arg));
+            cfg.norm_type = ai::models::parse_norm(ai::models::require_value(i, argc, argv, arg));
         } else if (arg == "--ffn") {
-            cfg.ffn_type = parse_ffn(ai::models::require_value(i, argc, argv, arg));
+            cfg.ffn_type = ai::models::parse_ffn(ai::models::require_value(i, argc, argv, arg));
         } else if (arg == "--dropout") {
-            const float p =
-                ai::models::parse_float(ai::models::require_value(i, argc, argv, arg), arg);
-            if (!std::isfinite(p) || p < 0.0f || p >= 1.0f) {
-                throw std::invalid_argument("--dropout must be finite and in [0.0, 1.0)");
-            }
-            cfg.dropout = p;
+            cfg.dropout = ai::models::parse_unit_interval_open_right(
+                ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--batch-size") {
             cfg.batch_size =
-                parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
+                ai::models::parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--grad-accum") {
             cfg.grad_accum_steps =
-                parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
+                ai::models::parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--steps") {
-            cfg.steps = parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
+            cfg.steps =
+                ai::models::parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--stop-at-step") {
             cfg.stop_at_step =
-                parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
+                ai::models::parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--lr") {
             cfg.lr = ai::models::parse_non_negative_float(
                 ai::models::require_value(i, argc, argv, arg), arg);
@@ -249,25 +198,22 @@ void parse_train(int argc, char* argv[], CLIConfig& out) {
             cfg.weight_decay_explicit = true;
         } else if (arg == "--warmup-steps") {
             cfg.warmup_steps =
-                parse_nonneg_size(ai::models::require_value(i, argc, argv, arg), arg);
+                ai::models::parse_nonneg_size(ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--clip-norm") {
-            const float c =
-                ai::models::parse_float(ai::models::require_value(i, argc, argv, arg), arg);
-            if (!std::isfinite(c) || c <= 0.0f) {
-                throw std::invalid_argument("--clip-norm must be finite and > 0.0");
-            }
-            cfg.clip_norm = c;
+            cfg.clip_norm = ai::models::parse_positive_float(
+                ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--log-every") {
-            cfg.log_every = parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
+            cfg.log_every =
+                ai::models::parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--eval-every") {
             cfg.eval_every =
-                parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
+                ai::models::parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--eval-batches") {
             cfg.eval_batches =
-                parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
+                ai::models::parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--save-every") {
             cfg.save_every =
-                parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
+                ai::models::parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--save-dir") {
             cfg.save_dir = ai::models::parse_non_empty_path(
                 ai::models::require_value(i, argc, argv, arg), arg);
@@ -275,7 +221,8 @@ void parse_train(int argc, char* argv[], CLIConfig& out) {
             cfg.resume_path = ai::models::parse_non_empty_path(
                 ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--seed") {
-            cfg.seed = parse_u32_seed(ai::models::require_value(i, argc, argv, arg), arg);
+            cfg.seed =
+                ai::models::parse_u32_seed(ai::models::require_value(i, argc, argv, arg), arg);
         } else {
             throw std::invalid_argument("Unknown or unexpected train argument: " +
                                         std::string(arg));
@@ -343,13 +290,13 @@ void parse_generate(int argc, char* argv[], CLIConfig& out) {
             has_prompt = true;
         } else if (arg == "--max-new-tokens") {
             cfg.max_new_tokens =
-                parse_nonneg_size(ai::models::require_value(i, argc, argv, arg), arg);
+                ai::models::parse_nonneg_size(ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--temperature") {
             cfg.sampling.temperature = ai::models::parse_non_negative_float(
                 ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--top-k") {
             cfg.sampling.top_k =
-                parse_nonneg_size(ai::models::require_value(i, argc, argv, arg), arg);
+                ai::models::parse_nonneg_size(ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--top-p") {
             const float p =
                 ai::models::parse_float(ai::models::require_value(i, argc, argv, arg), arg);
@@ -358,14 +305,11 @@ void parse_generate(int argc, char* argv[], CLIConfig& out) {
             }
             cfg.sampling.top_p = p;
         } else if (arg == "--rep-penalty") {
-            const float rp =
-                ai::models::parse_float(ai::models::require_value(i, argc, argv, arg), arg);
-            if (!std::isfinite(rp) || rp <= 0.0f) {
-                throw std::invalid_argument("--rep-penalty must be finite and > 0.0");
-            }
-            cfg.sampling.repetition_penalty = rp;
+            cfg.sampling.repetition_penalty = ai::models::parse_positive_float(
+                ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--seed") {
-            cfg.seed = parse_u32_seed(ai::models::require_value(i, argc, argv, arg), arg);
+            cfg.seed =
+                ai::models::parse_u32_seed(ai::models::require_value(i, argc, argv, arg), arg);
         } else {
             throw std::invalid_argument("Unknown or unexpected generate argument: " +
                                         std::string(arg));

@@ -24,7 +24,7 @@ namespace ai::models {
 enum class TaskType {
     Reverse,  ///< String reversal (seq2seq) or palindrome detection (classify).
     Sort,     ///< Ascending digit sorting (seq2seq) or non-decreasing check (classify).
-    Add,      ///< Integer addition "a+b" -> "a+b" (seq2seq) or sum parity (classify).
+    Add,      ///< Integer addition "a+b" -> "c" (seq2seq) or sum parity (classify).
     File      ///< External tab-separated `.tsv` / `.txt` dataset loaded from disk.
 };
 
