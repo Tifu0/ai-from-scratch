@@ -8,7 +8,7 @@ Progressive implementation of neural network architectures from scratch in **C++
 2. **CNN** (`models/02_cnn/`) — **Completed** (`ai_cnn_lib`, `ai_cnn`)
 3. **RNN + Attention** (`models/03_rnn_attention/`) — **Completed** (`ai_rnn_lib`, `ai_rnn`)
 4. **Transformer** (`models/04_transformer/`) — **Completed** (`ai_transformer_lib`, `ai_transformer`)
-5. **Mini-LLM** (`models/05_mini_llm/`) — Planned
+5. **Mini-LLM** (`models/05_mini_llm/`) — **Completed** (`ai_llm_lib`, `ai_llm`)
 
 ## What Is Implemented (Phase 1)
 
@@ -71,6 +71,19 @@ Phase 4 adds modern Transformer primitives to `ai_core` (Phase 4A) and delivers 
 - **Configurable Architectures (`transformer_model.hpp`):** `EncoderDecoderTransformer` (Pre-Norm encoder + causal/cross-attention decoder) and `DecoderOnlyTransformer` (pure causal LM bridge to Stage 5) supporting `--norm layernorm|rmsnorm`, `--pos sinusoidal|rope`, `--ffn gelu|swiglu`, `--layers`, `--heads`, `--kv-heads` (GQA), `--d-model`, `--d-ff`, and `--dropout`.
 - **Training & CLI (`transformer_trainer.hpp`, `transformer_cli.hpp`, `ai_transformer`):** `AdamW` with two `ParamGroup`s strictly excluding biases and 1D norm weights from `weight_decay`, per-step `WarmupCosineLR`, `clip_grad_norm`, throughput reporting (`tok/s` and `s/epoch`), full `AICP` v1 checkpointing (model, optimizer, scheduler, metadata + `vocab_bytes_hex`), and deterministic greedy decoding.
 
+## What Is Implemented (Phase 5)
+
+Phase 5 completes the roadmap by adding reusable LLM primitives to `ai_core` (Phase 5A), a minimal `ai::io::read_checkpoint_metadata` inspection hook in `serialization.hpp`/`.cpp`, and the standalone Stage 5 Mini-LLM library and CLI (`ai_llm_lib`, `ai_llm`) in `models/05_mini_llm/` (Phase 5B).
+
+### Core LLM Primitives (`ai_core`)
+- **Tokenization & Data (`bpe.hpp`, `token_dataset.hpp`):** Deterministic byte-level `BPETokenizer` (`AIBP` v1 binary I/O with IEEE CRC32, `O(N log N)` rank-ordered encoding, zero `<unk>` tokens) and compact `TokenDataset` (`AITD` v1 little-endian reader/writer, sliding-window `(B, T)` causal pairs with exact `+1` shift and zero `float` expansion).
+- **Incremental Decoding & Sampling (`kv_cache.hpp`, `mha.hpp`, `transformer.hpp`, `metrics.hpp`, `sampling.hpp`):** Preallocated per-layer `KVCache` with zero-copy prefix views and reallocation-free `reset()`/`append()`, `NoGradGuard`-enforced `forward_cached()`, overflow-safe `perplexity(double)`, and seeded `Sampler` (Greedy, Temperature, Top-K, Top-P nucleus, CTRL repetition penalty).
+- **Checkpoint Metadata Hook (`serialization.hpp`):** `ai::io::read_checkpoint_metadata(path)` validates `AICP` v1 framing, exact `payload_size`, and CRC32 and returns only the `Metadata` section so inference CLIs can reconstruct model architecture without duplicating binary parsing.
+
+### Stage 5 Mini-LLM (`models/05_mini_llm/`)
+- **Weight-Tied Architecture (`llm_model.hpp`):** Decoder-only `MiniLLM` (`TokenEmbedding -> [Dropout] -> N x TransformerDecoderBlock (Pre-Norm RMSNorm/LayerNorm, RoPE, MHA/GQA, SwiGLU/GELU) -> FinalNorm -> Tied LMHead`) sharing a single `(V, D)` `Parameter*` (`padding_idx = std::nullopt`, single `"embedding.weight"` entry) with additive lookup+head gradients and dual `forward_tokens()` / `forward_cached()` interfaces.
+- **Training & Streaming Generation (`llm_trainer.hpp`, `llm_generate.hpp`, `llm_cli.hpp`, `ai_llm`):** Decoupled `AdamW` with automatic 2D+ weight-decay `ParamGroup`s, per-step `WarmupCosineLR`, `clip_grad_norm`, `grad_accum_steps`, contiguous `--val-split`, step-seeded deterministic batch sampling, `best.ckpt` / `latest.ckpt` atomic checkpoints with exact `--resume`, strict `--steps` schedule consistency validation, RAII eval-mode `evaluate_llm()` / `generate_stream()`, and streaming `KVCache` decoding across `tokenize`, `train`, and `generate`.
+
 ## Repository Structure
 
 ```text
@@ -82,7 +95,7 @@ ai-from-scratch/
 ├── CMakeLists.txt          # Root configuration (C++20, Eigen3, CTest, SIMD/OpenMP options)
 ├── Doxyfile                # Strict public-header Doxygen check (WARN_AS_ERROR = YES)
 ├── README.md
-├── docs/specs/             # Spec-First architectural contracts (25 implemented specs)
+├── docs/specs/             # Spec-First architectural contracts (27 implemented specs)
 ├── benchmarks/             # Optional ai_bench micro-benchmark executable (AI_BUILD_BENCHMARKS)
 │   ├── CMakeLists.txt
 │   └── main.cpp
@@ -97,11 +110,11 @@ ai-from-scratch/
 │   ├── 02_cnn/             # Stage 2 configurable CNN library and CLI (ai_cnn_lib, ai_cnn)
 │   ├── 03_rnn_attention/   # Stage 3 RNN + Attention library and CLI (ai_rnn_lib, ai_rnn)
 │   ├── 04_transformer/     # Stage 4 Transformer library and CLI (ai_transformer_lib, ai_transformer)
-│   └── 05_mini_llm/
+│   └── 05_mini_llm/        # Stage 5 Mini-LLM library and CLI (ai_llm_lib, ai_llm)
 ├── tests/                  # CTest unit, finite-difference gradient, and E2E suites
 │   ├── CMakeLists.txt
 │   ├── test_utils.hpp      # Shared minimal test assertion macros (AI_CHECK / AI_CHECK_MSG)
-│   └── test_*.cpp          # 40 test suites (32 core + 2 MLP + 2 CNN + 2 RNN + 2 Transformer)
+│   └── test_*.cpp          # 46 test suites (36 core + 2 MLP + 2 CNN + 2 RNN + 2 Transformer + 2 Mini-LLM)
 └── data/                   # Local datasets (gitignored except data/.gitkeep)
 ```
 
@@ -458,6 +471,49 @@ Exact underlying CLI templates invoked by `scripts/bench_stage3_vs_stage4.py` (s
 - **Timing note:** `s/ep` reports the median full-epoch wall-clock duration (including validation) across all epochs; `tok/s` reports the median train-only active tokens/s printed by each binary.
 - **Takeaway:** With matched ~43k–51k parameters, `ai_transformer` decisively outperforms `ai_rnn` on `sort` (**`99.22%`** vs `91.41%` test exact match) and stays competitive on `reverse`, while `ai_rnn` runs faster per epoch on these very short sequences (`T <= 6`) because greedy validation in Stage 4 recomputes causal prefixes without a `KVCache` (planned for Stage 5). Both models overfit `add` at `512` default samples (`10^6` possible operand pairs).
 
+## Stage 5 Mini-LLM User Guide (`ai_llm`)
+
+### 1. Subcommands & Workflow
+
+```bash
+# 1. Train byte-level BPE tokenizer and emit compact AITD v1 binary tokens
+./build/models/05_mini_llm/ai_llm tokenize \
+  --input corpus.txt --vocab-size 512 \
+  --out-tokenizer bpe.bin --out-tokens data.bin
+
+# 2. Train a weight-tied RoPE + GQA + SwiGLU Mini-LLM (save best.ckpt and latest.ckpt)
+./build/models/05_mini_llm/ai_llm train \
+  --tokens data.bin --tokenizer bpe.bin \
+  --layers 4 --heads 4 --kv-heads 2 --d-model 128 --seq-len 128 \
+  --batch-size 16 --grad-accum 2 --steps 500 \
+  --lr 3e-4 --warmup-steps 50 --clip-norm 1.0 \
+  --save-dir ckpts/
+
+# 3. Resume training with exact model, AdamW, WarmupCosineLR, and step-seeded continuity
+./build/models/05_mini_llm/ai_llm train \
+  --tokens data.bin --tokenizer bpe.bin \
+  --layers 4 --heads 4 --kv-heads 2 --d-model 128 --seq-len 128 \
+  --batch-size 16 --grad-accum 2 --steps 500 \
+  --lr 3e-4 --warmup-steps 50 --clip-norm 1.0 \
+  --save-dir ckpts/ --resume ckpts/latest.ckpt
+
+# 4. Stream autoregressive generation using KVCache (architecture read from checkpoint metadata)
+./build/models/05_mini_llm/ai_llm generate \
+  --checkpoint ckpts/best.ckpt --tokenizer bpe.bin \
+  --prompt "Once upon" --max-new-tokens 64 \
+  --temperature 0.8 --top-k 40 --top-p 0.9 --rep-penalty 1.1 --seed 42
+```
+
+*(On Windows PowerShell/CMD, invoke `.\build\models\05_mini_llm\ai_llm.exe`.)*
+
+### 2. Reference Stage 5 CPU Metrics (`ai_llm`)
+Measured locally on **AMD Ryzen 5 7535HS** (Windows, MinGW-W64 GNU 14.2.0, `Release` with `-DAI_ENABLE_NATIVE_ARCH=ON -DAI_ENABLE_OPENMP=OFF`) on a `93,434`-byte synthetic English corpus tokenized into `8,565` tokens (`vocab_size=512`, `10.91 bytes/token`, contiguous `7,709 / 856` train/val split), with `MiniLLM` (`4L, H=4, H_kv=2 GQA, d_model=128, d_ff=344, seq_len=128, RMSNorm + RoPE + SwiGLU + weight tying`, **`791,680` params**):
+
+| Phase | Configuration | Loss / Perplexity | Throughput (CPU) |
+| :--- | :--- | :---: | :---: |
+| **Train** (`40` steps) | `batch_size=8, grad_accum=2` (`2,048 tok/step`), `lr=1e-3`, `warmup=5`, `clip=1.0` | `loss`: `6.7093 -> 1.7348`, `val_loss`: `2.5033 -> 1.7863`, `ppl`: `819.99 -> 5.97` | `6,027–11,529 tok/s` (median `9,719 tok/s`) |
+| **Generate** (`KVCache`) | `prompt="Once upon"` (`2` tokens), `max_new_tokens=100`, `T=0.8, top_k=40, top_p=0.9, rep=1.1` (3 runs) | — | Decode: `13,083.9 tok/s` median (`5,585.2–13,419.9 tok/s`); Prefill: `2,479.2 tok/s` median |
+
 ## Core Micro-Benchmark Baseline (`ai_bench`)
 
 Traceable baseline measured locally on **AMD Ryzen 5 7535HS** (6 cores / 12 logical threads, Windows Balanced power plan, AC power), **MinGW-W64 GNU 14.2.0**, local **Eigen 5.0.0**, `Release` with `-DAI_ENABLE_NATIVE_ARCH=ON`, **3 independent invocations per configuration** (each `ai_bench` invocation internally takes the median of 3 timed runs via `std::chrono::steady_clock`; the table reports the median and min–max range of those 3 invocation medians). Phase 4 backward timings exclude `zero_grad`.
@@ -544,10 +600,10 @@ OMP_NUM_THREADS=12 ./build/bench_native_omp/benchmarks/ai_bench
 ## Testing & Quality Tooling
 
 ```bash
-# Run all 40 unit, gradient-check, and E2E tests (MLP, CNN, RNN, Transformer)
+# Run all 46 unit, gradient-check, and E2E tests (MLP, CNN, RNN, Transformer, Mini-LLM)
 ctest --test-dir build --output-on-failure
 
-# Verify core-only build without model executables (32 core test suites)
+# Verify core-only build without model executables (36 core test suites)
 cmake -B build-core -DCMAKE_BUILD_TYPE=Release -DAI_BUILD_MODELS=OFF
 cmake --build build-core --parallel
 ctest --test-dir build-core --output-on-failure
