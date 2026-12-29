@@ -590,6 +590,81 @@ int main(int argc, char* argv[]) {
                          warn_seed.stderr_text.find("Warning:") != std::string::npos &&
                          warn_seed.stderr_text.find("seed") != std::string::npos,
                      "--resume with changed --seed must warn explicitly on stderr");
+
+        const auto warn_overrides = run_process(exe,
+                                                {"train",
+                                                 "--tokens",
+                                                 tokens_path.string(),
+                                                 "--tokenizer",
+                                                 bpe_path.string(),
+                                                 "--layers",
+                                                 "2",
+                                                 "--heads",
+                                                 "2",
+                                                 "--kv-heads",
+                                                 "1",
+                                                 "--d-model",
+                                                 "32",
+                                                 "--d-ff",
+                                                 "64",
+                                                 "--seq-len",
+                                                 "16",
+                                                 "--batch-size",
+                                                 "4",
+                                                 "--grad-accum",
+                                                 "2",
+                                                 "--lr",
+                                                 "1e-3",
+                                                 "--min-lr",
+                                                 "1e-4",
+                                                 "--weight-decay",
+                                                 "0.05",
+                                                 "--warmup-steps",
+                                                 "2",
+                                                 "--steps",
+                                                 "30",
+                                                 "--save-dir",
+                                                 save_dir.string(),
+                                                 "--resume",
+                                                 (save_dir / "latest.ckpt").string()},
+                                                temp.path());
+        AI_CHECK_MSG(warn_overrides.exit_code == 0 &&
+                         warn_overrides.stderr_text.find("--batch-size") != std::string::npos &&
+                         warn_overrides.stderr_text.find("--grad-accum") != std::string::npos &&
+                         warn_overrides.stderr_text.find("--lr") != std::string::npos &&
+                         warn_overrides.stderr_text.find("--min-lr") != std::string::npos &&
+                         warn_overrides.stderr_text.find("--weight-decay") != std::string::npos &&
+                         warn_overrides.stderr_text.find("--warmup-steps") != std::string::npos,
+                     "--resume with changed training hyperparameters must warn for each flag");
+
+        const auto bad_min_lr = run_process(exe,
+                                            {"train",
+                                             "--tokens",
+                                             tokens_path.string(),
+                                             "--tokenizer",
+                                             bpe_path.string(),
+                                             "--layers",
+                                             "2",
+                                             "--heads",
+                                             "2",
+                                             "--kv-heads",
+                                             "1",
+                                             "--d-model",
+                                             "32",
+                                             "--d-ff",
+                                             "64",
+                                             "--seq-len",
+                                             "16",
+                                             "--batch-size",
+                                             "8",
+                                             "--lr",
+                                             "1e-3",
+                                             "--min-lr",
+                                             "2e-3",
+                                             "--steps",
+                                             "5"},
+                                            temp.path());
+        AI_CHECK_MSG(bad_min_lr.exit_code == 1, "--min-lr > --lr must exit 1");
     }
 
     // 6c. Exact 10+10 --resume vs 20 uninterrupted CLI parity
