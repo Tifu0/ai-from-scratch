@@ -21,7 +21,7 @@ namespace ai::models {
 /**
  * @brief Supported sequence dataset task families shared across Stage 3 and Stage 4.
  */
-enum class TaskType {
+enum class TaskType : std::uint8_t {
     Reverse,  ///< String reversal (seq2seq) or palindrome detection (classify).
     Sort,     ///< Ascending digit sorting (seq2seq) or non-decreasing check (classify).
     Add,      ///< Integer addition "a+b" -> "c" (seq2seq) or sum parity (classify).
@@ -31,7 +31,7 @@ enum class TaskType {
 /**
  * @brief Supported dataset label formatting modes.
  */
-enum class ModelMode {
+enum class ModelMode : std::uint8_t {
     Seq2Seq,  ///< Encoder-decoder or causal sequence-to-sequence generation.
     Classify  ///< Sequence classification predicting discrete class logits.
 };

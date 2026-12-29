@@ -433,6 +433,7 @@ void test_move_semantics() {
     AI_CHECK_MSG(span_equals(moved_ctor.tokens(), tokens), "move-constructed tokens() mismatch");
 
     // Moved-from source must remain in a valid empty state without underflow.
+    // NOLINTNEXTLINE(bugprone-use-after-move): intentionally verifying moved-from empty invariant.
     AI_CHECK_MSG(source.num_tokens() == 0U, "moved-from num_tokens must be 0");
     AI_CHECK_MSG(source.num_windows() == 0U, "moved-from num_windows must be 0");
     AI_CHECK_MSG(source.tokens().empty(), "moved-from tokens() must be empty");
@@ -450,6 +451,7 @@ void test_move_semantics() {
     AI_CHECK_MSG(span_equals(moved_assign.tokens(), tokens), "move-assigned tokens() mismatch");
     verify_batch_matches_indices(moved_assign.get_batch(indices), tokens, indices, kSeqLen);
 
+    // NOLINTNEXTLINE(bugprone-use-after-move): intentionally verifying moved-from empty invariant.
     AI_CHECK_MSG(moved_ctor.num_tokens() == 0U, "move-assigned source num_tokens must be 0");
     AI_CHECK_MSG(moved_ctor.num_windows() == 0U, "move-assigned source num_windows must be 0");
     AI_CHECK_MSG(moved_ctor.tokens().empty(), "move-assigned source tokens() must be empty");

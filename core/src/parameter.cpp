@@ -13,7 +13,7 @@ Parameter::Parameter(const TensorShape& param_shape) {
     grad = Tensor(param_shape);
 }
 
-Parameter::Parameter(Tensor initial_data) {
+Parameter::Parameter(const Tensor& initial_data) {
     if (initial_data.empty()) {
         throw std::invalid_argument("Initial Parameter tensor must be non-empty");
     }

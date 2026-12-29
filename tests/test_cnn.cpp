@@ -15,6 +15,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -112,9 +113,8 @@ ai::TensorDataset make_structured_image_dataset(std::size_t count,
                     const float noise =
                         (static_cast<float>(state >> 8U) * (1.0f / 16777216.0f) - 0.5f) * 0.1f;
                     float val = 0.1f + noise;
-                    if (cls == 0 && h < height / 2U && w < width / 2U) {
-                        val = 0.9f + noise;
-                    } else if (cls == 1 && h >= height / 2U && w >= width / 2U) {
+                    if ((cls == 0 && h < height / 2U && w < width / 2U) ||
+                        (cls == 1 && h >= height / 2U && w >= width / 2U)) {
                         val = 0.9f + noise;
                     }
                     inputs.at({n, c, h, w}) = val;
@@ -277,12 +277,14 @@ void test_cli_defaults_and_parsing() {
         AI_CHECK(cfg.train.batch_size == 32);
         AI_CHECK(cfg.train.epochs == 7);
         AI_CHECK(cfg.augment);
-        AI_CHECK(cfg.save_checkpoint_path.value() == std::filesystem::path("out.aicp"));
-        AI_CHECK(cfg.resume_path.value() == std::filesystem::path("in.aicp"));
+        AI_CHECK(cfg.save_checkpoint_path.has_value() &&
+                 cfg.save_checkpoint_path == std::filesystem::path("out.aicp"));
+        AI_CHECK(cfg.resume_path.has_value() &&
+                 cfg.resume_path == std::filesystem::path("in.aicp"));
         AI_CHECK(cfg.cnn.seed == 123U);
         AI_CHECK(cfg.train.seed == 123U);
-        AI_CHECK(cfg.max_train_samples.value() == 500);
-        AI_CHECK(cfg.max_test_samples.value() == 100);
+        AI_CHECK(cfg.max_train_samples.has_value() && cfg.max_train_samples == Eigen::Index{500});
+        AI_CHECK(cfg.max_test_samples.has_value() && cfg.max_test_samples == Eigen::Index{100});
     }
 
     // Explicit --lr before or after --optimizer sgd must override the 0.05f smart default.
@@ -719,10 +721,18 @@ void test_cnn_trainer_scheduler_and_checkpoints() {
 }  // namespace
 
 int main() {
-    test_enum_to_string();
-    test_cli_defaults_and_parsing();
-    test_cnn_model_topologies_and_gradients();
-    test_cnn_trainer_scheduler_and_checkpoints();
-    std::cout << "CNN unit tests passed.\n";
-    return 0;
+    try {
+        test_enum_to_string();
+        test_cli_defaults_and_parsing();
+        test_cnn_model_topologies_and_gradients();
+        test_cnn_trainer_scheduler_and_checkpoints();
+        std::cout << "CNN unit tests passed.\n";
+        return 0;
+    } catch (const std::exception& err) {
+        std::cerr << "Unhandled exception in test_cnn: " << err.what() << '\n';
+        return 1;
+    } catch (...) {
+        std::cerr << "Unknown unhandled exception in test_cnn\n";
+        return 1;
+    }
 }

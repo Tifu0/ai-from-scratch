@@ -406,11 +406,11 @@ void assert_snapshot_unchanged(const StateSnapshot& snap,
         AI_CHECK_MSG(float_bitwise_equal(opt->lr(), snap.opt_lr), context);
         AI_CHECK_MSG(opt->param_groups().size() == snap.group_lrs.size(), context);
         for (std::size_t i = 0; i < snap.group_lrs.size(); ++i) {
-            AI_CHECK_MSG(float_bitwise_equal(*opt->param_groups()[i].lr, snap.group_lrs[i]),
-                         context);
-            AI_CHECK_MSG(
-                float_bitwise_equal(*opt->param_groups()[i].weight_decay, snap.group_wds[i]),
-                context);
+            const auto& group_lr = opt->param_groups()[i].lr;
+            const auto& group_wd = opt->param_groups()[i].weight_decay;
+            AI_CHECK_MSG(group_lr.has_value() && group_wd.has_value(), context);
+            AI_CHECK_MSG(float_bitwise_equal(group_lr.value_or(-1.0f), snap.group_lrs[i]), context);
+            AI_CHECK_MSG(float_bitwise_equal(group_wd.value_or(-1.0f), snap.group_wds[i]), context);
         }
     }
     if (sched != nullptr) {

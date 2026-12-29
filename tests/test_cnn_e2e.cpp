@@ -2,6 +2,7 @@
 #include "test_utils.hpp"
 
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -242,9 +243,7 @@ double extract_last_train_loss(const std::string& stdout_text) {
     return std::stod(stdout_text.substr(start));
 }
 
-}  // namespace
-
-int main(int argc, char* argv[]) {
+int run_tests(int argc, char* argv[]) {
     AI_CHECK_MSG(argc >= 2 && argv[1] != nullptr,
                  "test_cnn_e2e requires path to ai_cnn executable as argv[1]");
     const std::filesystem::path exe_path(argv[1]);
@@ -508,4 +507,18 @@ int main(int argc, char* argv[]) {
 
     std::cout << "CNN E2E tests passed.\n";
     return 0;
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    try {
+        return run_tests(argc, argv);
+    } catch (const std::exception& err) {
+        std::cerr << "Unhandled exception in test_cnn_e2e: " << err.what() << '\n';
+        return 1;
+    } catch (...) {
+        std::cerr << "Unknown unhandled exception in test_cnn_e2e\n";
+        return 1;
+    }
 }

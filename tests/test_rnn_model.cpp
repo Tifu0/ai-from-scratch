@@ -628,7 +628,7 @@ void test_seq2seq_shapes_and_grad_flow() {
                         // Padded source position (row 1, col 2) must receive zero attention weight
                         const float* aw = out.attn_weights->data();
                         for (std::size_t t = 0; t < 3U; ++t) {
-                            AI_CHECK(aw[(1U * 3U + t) * 3U + 2U] == 0.0f);
+                            AI_CHECK(aw[(std::size_t{1} * 3U + t) * 3U + 2U] == 0.0f);
                         }
                     }
 
@@ -867,8 +867,11 @@ void test_seq2seq_convergence_and_checkpoint() {
     cls_opts.clip_norm = 5.0;
     const auto cls_res = ai::rnn::train_classifier(
         cls_model, cls_opt, cls_splits.train, cls_opts, &cls_splits.val, &cls_splits.test);
-    AI_CHECK(cls_res.history.back().val_metric.has_value());
-    AI_CHECK(*cls_res.history.back().val_metric > 0.75f);
+    const auto val_metric = cls_res.history.back().val_metric;
+    AI_CHECK(val_metric.has_value());
+    if (val_metric.has_value()) {
+        AI_CHECK(*val_metric > 0.75f);
+    }
     AI_CHECK(cls_res.history.back().tokens_per_sec > 0.0);
     AI_CHECK(result.history.back().tokens_per_sec > 0.0);
 }

@@ -2,6 +2,7 @@
 #include "test_utils.hpp"
 
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -200,9 +201,7 @@ void populate_synthetic_dataset(const std::filesystem::path& dir,
     write_idx_labels(dir / "t10k-labels-idx1-ubyte", test_labels);
 }
 
-}  // namespace
-
-int main(int argc, char* argv[]) {
+int run_tests(int argc, char* argv[]) {
     AI_CHECK_MSG(argc >= 2 && argv[1] != nullptr,
                  "test_mlp_e2e requires path to ai_mlp executable as argv[1]");
     const std::filesystem::path exe_path(argv[1]);
@@ -305,4 +304,18 @@ int main(int argc, char* argv[]) {
 
     std::cout << "MLP E2E tests passed.\n";
     return 0;
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    try {
+        return run_tests(argc, argv);
+    } catch (const std::exception& err) {
+        std::cerr << "Unhandled exception in test_mlp_e2e: " << err.what() << '\n';
+        return 1;
+    } catch (...) {
+        std::cerr << "Unknown unhandled exception in test_mlp_e2e\n";
+        return 1;
+    }
 }

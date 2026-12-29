@@ -436,9 +436,9 @@ void test_batched_matmul_and_gradients() {
     {
         std::mt19937 rng(77U);
         std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
-        std::vector<float> a_vals(2 * 3 * 4);
-        std::vector<float> b_vals(2 * 5 * 4);
-        std::vector<float> u_vals(2 * 3 * 5);
+        std::vector<float> a_vals(std::size_t{2} * 3U * 4U);
+        std::vector<float> b_vals(std::size_t{2} * 5U * 4U);
+        std::vector<float> u_vals(std::size_t{2} * 3U * 5U);
         for (float& v : a_vals) v = dist(rng);
         for (float& v : b_vals) v = dist(rng);
         for (float& v : u_vals) v = dist(rng);
@@ -478,9 +478,9 @@ void test_batched_matmul_and_gradients() {
     {
         std::mt19937 rng(99U);
         std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-        std::vector<float> a_vals(2 * 2 * 3 * 4);
-        std::vector<float> b_vals(2 * 2 * 4 * 3);
-        std::vector<float> u_vals(2 * 2 * 3 * 3);
+        std::vector<float> a_vals(std::size_t{2} * 2U * 3U * 4U);
+        std::vector<float> b_vals(std::size_t{2} * 2U * 4U * 3U);
+        std::vector<float> u_vals(std::size_t{2} * 2U * 3U * 3U);
         for (float& v : a_vals) v = dist(rng);
         for (float& v : b_vals) v = dist(rng);
         for (float& v : u_vals) v = dist(rng);
@@ -515,9 +515,9 @@ void test_batched_matmul_and_gradients() {
     {
         std::mt19937 rng(2026U);
         std::uniform_real_distribution<float> dist(-0.75f, 0.75f);
-        std::vector<float> a_vals(2 * 4 * 8 * 8);
-        std::vector<float> b_vals(2 * 4 * 8 * 6);
-        std::vector<float> u_vals(2 * 4 * 8 * 6);
+        std::vector<float> a_vals(std::size_t{2} * 4U * 8U * 8U);
+        std::vector<float> b_vals(std::size_t{2} * 4U * 8U * 6U);
+        std::vector<float> u_vals(std::size_t{2} * 4U * 8U * 6U);
         for (float& v : a_vals) v = dist(rng);
         for (float& v : b_vals) v = dist(rng);
         for (float& v : u_vals) v = dist(rng);

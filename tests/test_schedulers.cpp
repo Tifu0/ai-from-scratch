@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <exception>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -41,6 +42,12 @@ static_assert(check_scheduler_traits<ai::LinearWarmup>());
 static_assert(check_scheduler_traits<ai::CosineAnnealingLR>());
 static_assert(check_scheduler_traits<ai::WarmupCosineLR>());
 
+float group_lr(const ai::Optimizer& opt, std::size_t idx) {
+    const auto& lr = opt.param_groups().at(idx).lr;
+    AI_CHECK_MSG(lr.has_value(), "param group lr must be populated");
+    return lr.value_or(-1.0f);
+}
+
 void test_step_lr_exact_and_multi_group() {
     ai::Parameter p0(ai::TensorShape({1, 1}));
     ai::Parameter p1(ai::TensorShape({1, 1}));
@@ -54,18 +61,19 @@ void test_step_lr_exact_and_multi_group() {
     AI_CHECK_MSG(sched.step_count() == 0, "initial step_count must be 0");
     AI_CHECK_MSG(sched.step_size() == 3, "step_size accessor mismatch");
     AI_CHECK_MSG(ai::test::approx_equal(sched.gamma(), 0.5f, 1e-6f, 1e-5f), "gamma accessor mismatch");
-    AI_CHECK_MSG(ai::test::approx_equal(opt.param_groups()[0].lr.value(), 0.1f, 1e-6f, 1e-5f), "step 0 group 0 lr");
-    AI_CHECK_MSG(ai::test::approx_equal(opt.param_groups()[1].lr.value(), 0.01f, 1e-6f, 1e-5f), "step 0 group 1 lr");
+    AI_CHECK_MSG(ai::test::approx_equal(group_lr(opt, 0), 0.1f, 1e-6f, 1e-5f), "step 0 group 0 lr");
+    AI_CHECK_MSG(ai::test::approx_equal(group_lr(opt, 1), 0.01f, 1e-6f, 1e-5f),
+                 "step 0 group 1 lr");
 
     const std::vector<float> expected_scale{1.0f, 1.0f, 0.5f, 0.5f, 0.5f, 0.25f, 0.25f};
     for (std::size_t s = 1; s <= expected_scale.size(); ++s) {
         sched.step();
         AI_CHECK_MSG(sched.step_count() == s, "step_count mismatch");
         const float scale = expected_scale[s - 1];
-        AI_CHECK_MSG(ai::test::approx_equal(opt.param_groups()[0].lr.value(), 0.1f * scale, 1e-6f, 1e-5f),
-              "StepLR group 0 mismatch");
-        AI_CHECK_MSG(ai::test::approx_equal(opt.param_groups()[1].lr.value(), 0.01f * scale, 1e-6f, 1e-5f),
-              "StepLR group 1 mismatch");
+        AI_CHECK_MSG(ai::test::approx_equal(group_lr(opt, 0), 0.1f * scale, 1e-6f, 1e-5f),
+                     "StepLR group 0 mismatch");
+        AI_CHECK_MSG(ai::test::approx_equal(group_lr(opt, 1), 0.01f * scale, 1e-6f, 1e-5f),
+                     "StepLR group 1 mismatch");
     }
 }
 
@@ -82,16 +90,20 @@ void test_linear_warmup_boundaries() {
     AI_CHECK_MSG(sched.warmup_steps() == 4, "warmup_steps accessor mismatch");
     AI_CHECK_MSG(ai::test::approx_equal(sched.start_factor(), 0.2f, 1e-6f, 1e-5f), "start_factor accessor mismatch");
     // At step = 0: start_factor * base_lr
-    AI_CHECK_MSG(ai::test::approx_equal(opt.param_groups()[0].lr.value(), 0.02f, 1e-6f, 1e-5f), "step 0 warmup group 0");
-    AI_CHECK_MSG(ai::test::approx_equal(opt.param_groups()[1].lr.value(), 0.004f, 1e-6f, 1e-5f), "step 0 warmup group 1");
+    AI_CHECK_MSG(ai::test::approx_equal(group_lr(opt, 0), 0.02f, 1e-6f, 1e-5f),
+                 "step 0 warmup group 0");
+    AI_CHECK_MSG(ai::test::approx_equal(group_lr(opt, 1), 0.004f, 1e-6f, 1e-5f),
+                 "step 0 warmup group 1");
 
     for (std::size_t s = 1; s <= 6; ++s) {
         sched.step();
         const double factor = (s >= 4) ? 1.0 : (0.2 + 0.8 * static_cast<double>(s) / 4.0);
-        AI_CHECK_MSG(ai::test::approx_equal(opt.param_groups()[0].lr.value(), static_cast<float>(0.1 * factor), 1e-6f, 1e-5f),
-              "LinearWarmup group 0 mismatch");
-        AI_CHECK_MSG(ai::test::approx_equal(opt.param_groups()[1].lr.value(), static_cast<float>(0.02 * factor), 1e-6f, 1e-5f),
-              "LinearWarmup group 1 mismatch");
+        AI_CHECK_MSG(ai::test::approx_equal(
+                         group_lr(opt, 0), static_cast<float>(0.1 * factor), 1e-6f, 1e-5f),
+                     "LinearWarmup group 0 mismatch");
+        AI_CHECK_MSG(ai::test::approx_equal(
+                         group_lr(opt, 1), static_cast<float>(0.02 * factor), 1e-6f, 1e-5f),
+                     "LinearWarmup group 1 mismatch");
     }
 
     // warmup_steps = 0 starts immediately at base_lr.
@@ -116,8 +128,9 @@ void test_cosine_annealing_boundaries_and_frozen_group() {
     ai::CosineAnnealingLR sched(opt, kTotalSteps, kMinLr);
     AI_CHECK_MSG(sched.total_steps() == kTotalSteps, "total_steps accessor mismatch");
     AI_CHECK_MSG(ai::test::approx_equal(sched.min_lr(), kMinLr, 1e-6f, 1e-5f), "min_lr accessor mismatch");
-    AI_CHECK_MSG(ai::test::approx_equal(opt.param_groups()[0].lr.value(), 0.1f, 1e-6f, 1e-5f), "cosine step 0 must equal base_lr");
-    AI_CHECK_MSG(opt.param_groups()[1].lr.value() == 0.0f, "frozen group must remain 0.0f");
+    AI_CHECK_MSG(ai::test::approx_equal(group_lr(opt, 0), 0.1f, 1e-6f, 1e-5f),
+                 "cosine step 0 must equal base_lr");
+    AI_CHECK_MSG(group_lr(opt, 1) == 0.0f, "frozen group must remain 0.0f");
 
     constexpr double kPi = 3.14159265358979323846;
     for (std::size_t s = 1; s <= 6; ++s) {
@@ -126,13 +139,13 @@ void test_cosine_annealing_boundaries_and_frozen_group() {
         const double expected =
             static_cast<double>(kMinLr) +
             (0.1 - static_cast<double>(kMinLr)) * 0.5 * (1.0 + std::cos(kPi * p));
-        AI_CHECK_MSG(ai::test::approx_equal(opt.param_groups()[0].lr.value(), static_cast<float>(expected), 1e-6f, 1e-5f),
-              "CosineAnnealingLR step mismatch (including step >= total_steps)");
-        AI_CHECK_MSG(opt.param_groups()[1].lr.value() == 0.0f,
-              "frozen group must stay 0.0f even with min_lr > 0");
+        AI_CHECK_MSG(
+            ai::test::approx_equal(group_lr(opt, 0), static_cast<float>(expected), 1e-6f, 1e-5f),
+            "CosineAnnealingLR step mismatch (including step >= total_steps)");
+        AI_CHECK_MSG(group_lr(opt, 1) == 0.0f, "frozen group must stay 0.0f even with min_lr > 0");
     }
-    AI_CHECK_MSG(ai::test::approx_equal(opt.param_groups()[0].lr.value(), kMinLr, 1e-6f, 1e-5f),
-          "CosineAnnealingLR must clamp at min_lr for step >= total_steps");
+    AI_CHECK_MSG(ai::test::approx_equal(group_lr(opt, 0), kMinLr, 1e-6f, 1e-5f),
+                 "CosineAnnealingLR must clamp at min_lr for step >= total_steps");
 }
 
 void test_warmup_cosine_boundaries() {
@@ -150,8 +163,8 @@ void test_warmup_cosine_boundaries() {
     constexpr float kStartFactor = 0.0f;
     ai::WarmupCosineLR sched(opt, kWarmup, kTotal, kMinLr, kStartFactor);
 
-    AI_CHECK_MSG(opt.param_groups()[0].lr.value() == 0.0f, "step=0 with start_factor=0 must be 0");
-    AI_CHECK_MSG(opt.param_groups()[1].lr.value() == 0.0f, "group 1 step=0 must be 0");
+    AI_CHECK_MSG(group_lr(opt, 0) == 0.0f, "step=0 with start_factor=0 must be 0");
+    AI_CHECK_MSG(group_lr(opt, 1) == 0.0f, "group 1 step=0 must be 0");
 
     constexpr double kPi = 3.14159265358979323846;
     for (std::size_t s = 1; s <= 8; ++s) {
@@ -167,17 +180,17 @@ void test_warmup_cosine_boundaries() {
             const double p = static_cast<double>(s - kWarmup) / static_cast<double>(kTotal - kWarmup);
             return static_cast<float>(eta_min + (base - eta_min) * 0.5 * (1.0 + std::cos(kPi * p)));
         };
-        AI_CHECK_MSG(ai::test::approx_equal(opt.param_groups()[0].lr.value(), expected_for(0.1), 1e-6f, 1e-5f),
-              "WarmupCosineLR group 0 mismatch");
-        AI_CHECK_MSG(ai::test::approx_equal(opt.param_groups()[1].lr.value(), expected_for(0.005), 1e-6f, 1e-5f),
-              "WarmupCosineLR group 1 (base < min_lr clamped) mismatch");
+        AI_CHECK_MSG(ai::test::approx_equal(group_lr(opt, 0), expected_for(0.1), 1e-6f, 1e-5f),
+                     "WarmupCosineLR group 0 mismatch");
+        AI_CHECK_MSG(ai::test::approx_equal(group_lr(opt, 1), expected_for(0.005), 1e-6f, 1e-5f),
+                     "WarmupCosineLR group 1 (base < min_lr clamped) mismatch");
         if (s == kWarmup) {
-            AI_CHECK_MSG(ai::test::approx_equal(opt.param_groups()[0].lr.value(), 0.1f, 1e-6f, 1e-5f),
-                  "end of warmup must reach exact base_lr");
+            AI_CHECK_MSG(ai::test::approx_equal(group_lr(opt, 0), 0.1f, 1e-6f, 1e-5f),
+                         "end of warmup must reach exact base_lr");
         }
         if (s >= kTotal) {
-            AI_CHECK_MSG(ai::test::approx_equal(opt.param_groups()[0].lr.value(), kMinLr, 1e-6f, 1e-5f),
-                  "step >= total_steps must saturate at min_lr");
+            AI_CHECK_MSG(ai::test::approx_equal(group_lr(opt, 0), kMinLr, 1e-6f, 1e-5f),
+                         "step >= total_steps must saturate at min_lr");
         }
     }
 }
@@ -226,12 +239,20 @@ void test_scheduler_validation_errors_and_empty_groups() {
 }  // namespace
 
 int main() {
-    test_step_lr_exact_and_multi_group();
-    test_linear_warmup_boundaries();
-    test_cosine_annealing_boundaries_and_frozen_group();
-    test_warmup_cosine_boundaries();
-    test_scheduler_validation_errors_and_empty_groups();
+    try {
+        test_step_lr_exact_and_multi_group();
+        test_linear_warmup_boundaries();
+        test_cosine_annealing_boundaries_and_frozen_group();
+        test_warmup_cosine_boundaries();
+        test_scheduler_validation_errors_and_empty_groups();
 
-    std::cout << "Scheduler tests passed.\n";
-    return 0;
+        std::cout << "Scheduler tests passed.\n";
+        return 0;
+    } catch (const std::exception& err) {
+        std::cerr << "Unhandled exception in test_schedulers: " << err.what() << '\n';
+        return 1;
+    } catch (...) {
+        std::cerr << "Unknown unhandled exception in test_schedulers\n";
+        return 1;
+    }
 }

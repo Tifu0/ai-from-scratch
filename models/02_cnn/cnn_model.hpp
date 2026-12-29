@@ -39,7 +39,7 @@ using ai::to_string;
 /**
  * @brief Supported Stage 2 convolutional neural network architectures.
  */
-enum class CNNArch {
+enum class CNNArch : std::uint8_t {
     LeNet,      ///< Compact LeNet-5 style network with Conv2D, AvgPool2D, Flatten, and Linear head.
     ConvNet,    ///< Three Conv-BN-Act stages with MaxPool2D, AdaptiveAvgPool2D, and Linear head.
     MiniResNet  ///< Conv-BN-Act stem, three ResidualBlock stages, AdaptiveAvgPool2D, and Linear head.

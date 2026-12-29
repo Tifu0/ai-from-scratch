@@ -189,7 +189,7 @@ GenerateResult generate_stream(MiniLLM& model,
     const auto decode_t0 = std::chrono::steady_clock::now();
     for (std::size_t step = 0U; step < max_new_tokens; ++step) {
         const std::int32_t next_id = sampler.sample(logits, sampling_config, seen_tokens);
-        if (eos_id.has_value() && next_id == *eos_id) {
+        if (eos_id == next_id) {
             result.stopped_on_eos = true;
             break;
         }

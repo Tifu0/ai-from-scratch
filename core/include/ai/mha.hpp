@@ -428,7 +428,7 @@ public:
     [[nodiscard]] float attn_dropout() const noexcept;
 
 private:
-    enum class CachedMode { None, Self, Cross };
+    enum class CachedMode : std::uint8_t { None, Self, Cross };
 
     Eigen::Index embed_dim_;
     Eigen::Index n_heads_;

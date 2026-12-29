@@ -8,12 +8,14 @@
 #include "ai/module.hpp"
 #include "ai/tensor.hpp"
 
+#include <cstdint>
+
 namespace ai {
 
 /**
  * @brief Approximation mode selector for the GELU activation module.
  */
-enum class GeluApproximation {
+enum class GeluApproximation : std::uint8_t {
     Exact,  ///< Exact Gaussian error function formulation: 0.5 * x * (1 + erf(x / sqrt(2))).
     Tanh    ///< Hendrycks & Gimpel tanh approximation using sqrt(2 / pi) * (x + 0.044715 * x^3).
 };

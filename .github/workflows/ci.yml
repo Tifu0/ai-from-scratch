@@ -28,20 +28,20 @@ jobs:
         include:
           - label: Debug + Strict Warnings
             build_type: Debug
-            cmake_args: -DAI_ENABLE_NATIVE_ARCH=ON
+            cmake_args: -DAI_ENABLE_NATIVE_ARCH=ON -DAI_BUILD_BENCHMARKS=ON
           - label: Release + Native Arch
             build_type: Release
-            cmake_args: -DAI_ENABLE_NATIVE_ARCH=ON
+            cmake_args: -DAI_ENABLE_NATIVE_ARCH=ON -DAI_BUILD_BENCHMARKS=ON
           - label: Release + OpenMP
             build_type: Release
-            cmake_args: -DAI_ENABLE_OPENMP=ON
+            cmake_args: -DAI_ENABLE_OPENMP=ON -DAI_BUILD_BENCHMARKS=ON
           - label: Core Only (AI_BUILD_MODELS=OFF)
             build_type: Release
             cmake_args: -DAI_BUILD_MODELS=OFF
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install build dependencies
         run: |
@@ -66,7 +66,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Ninja
         run: |
@@ -79,6 +79,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_DISABLE_FIND_PACKAGE_Eigen3=ON \
             -DAI_ENABLE_NATIVE_ARCH=ON \
+            -DAI_BUILD_BENCHMARKS=ON \
             -DCMAKE_CXX_FLAGS="${STRICT_WARNINGS}"
 
       - name: Build Debug
@@ -93,6 +94,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_DISABLE_FIND_PACKAGE_Eigen3=ON \
             -DAI_ENABLE_NATIVE_ARCH=ON \
+            -DAI_BUILD_BENCHMARKS=ON \
             -DCMAKE_CXX_FLAGS="${STRICT_WARNINGS}"
 
       - name: Build Release
@@ -106,7 +108,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install build dependencies
         run: |
@@ -117,6 +119,7 @@ jobs:
         run: |
           cmake -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Debug \
+            -DAI_BUILD_BENCHMARKS=ON \
             -DCMAKE_CXX_FLAGS="-Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
 
@@ -134,7 +137,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Doxygen
         run: |
@@ -149,7 +152,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
@@ -204,7 +207,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install clang, clang-tidy, and Ninja
         run: |
@@ -218,27 +221,28 @@ jobs:
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_DISABLE_FIND_PACKAGE_Eigen3=ON \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-            -DAI_BUILD_TESTS=OFF \
-            -DAI_BUILD_MODELS=ON
+            -DAI_BUILD_TESTS=ON \
+            -DAI_BUILD_MODELS=ON \
+            -DAI_BUILD_BENCHMARKS=ON
 
-      - name: Run clang-tidy on core/src and models
+      - name: Run clang-tidy on core/src, models, tests, and benchmarks
         run: |
-          mapfile -t FILES < <(find core/src models -name '*.cpp' | sort)
+          mapfile -t FILES < <(find core/src models tests benchmarks -name '*.cpp' | sort)
           echo "Running clang-tidy on ${#FILES[@]} translation units..."
-          clang-tidy -p build --quiet "${FILES[@]}"
+          clang-tidy -p build --quiet --warnings-as-errors='*' "${FILES[@]}"
 
   windows-msvc:
     name: Windows MSVC (Debug & Release AVX2)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Configure MSVC
         env:
           CXXFLAGS: /WX
         run: |
-          cmake -B build -DAI_ENABLE_NATIVE_ARCH=ON
+          cmake -B build -DAI_ENABLE_NATIVE_ARCH=ON -DAI_BUILD_BENCHMARKS=ON
 
       - name: Build & Test Debug
         run: |

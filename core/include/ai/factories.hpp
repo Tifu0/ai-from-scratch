@@ -9,6 +9,7 @@
 #include "ai/module.hpp"
 #include "ai/optimizers.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <string_view>
 #include <vector>
@@ -18,7 +19,7 @@ namespace ai {
 /**
  * @brief Supported element-wise hidden-layer activation functions.
  */
-enum class ActivationType {
+enum class ActivationType : std::uint8_t {
     ReLU,       ///< Rectified Linear Unit: max(0, x).
     LeakyReLU,  ///< Leaky ReLU with default negative slope 0.01.
     ELU,        ///< Exponential Linear Unit with default alpha 1.0.
@@ -31,10 +32,10 @@ enum class ActivationType {
 /**
  * @brief Supported decoupled parameter optimizer families.
  */
-enum class OptimizerType {
-    SGD,    ///< Stochastic Gradient Descent with optional momentum, Nesterov, and L2 decay.
-    Adam,   ///< Adaptive Moment Estimation with coupled L2 weight decay.
-    AdamW   ///< Adaptive Moment Estimation with decoupled weight decay.
+enum class OptimizerType : std::uint8_t {
+    SGD,   ///< Stochastic Gradient Descent with optional momentum, Nesterov, and L2 decay.
+    Adam,  ///< Adaptive Moment Estimation with coupled L2 weight decay.
+    AdamW  ///< Adaptive Moment Estimation with decoupled weight decay.
 };
 
 /**

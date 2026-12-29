@@ -9,6 +9,7 @@
 #include "cnn_trainer.hpp"
 
 #include <Eigen/Core>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -19,7 +20,7 @@ namespace ai::cnn {
 /**
  * @brief Supported Stage 2 image classification dataset formats.
  */
-enum class DatasetType {
+enum class DatasetType : std::uint8_t {
     MNIST,         ///< Grayscale 1-channel IDX binary dataset (default dir: data/mnist).
     FashionMNIST,  ///< Grayscale 1-channel IDX binary dataset (default dir: data/fashion_mnist).
     CIFAR10        ///< RGB 3-channel 32x32 binary batch dataset (default dir: data/cifar10).

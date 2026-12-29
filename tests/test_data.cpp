@@ -305,6 +305,7 @@ void test_tensor_dataset_and_batch_extraction() {
     ai::TensorDataset moved_ds = std::move(ds);
     AI_CHECK_MSG(moved_ds.size() == 4 && moved_ds.feature_dim() == 3,
                  "move-constructed TensorDataset size mismatch");
+    // NOLINTNEXTLINE(bugprone-use-after-move): intentionally verifying moved-from empty invariant.
     AI_CHECK_MSG(ds.size() == 0 && ds.feature_dim() == 0,
                  "moved-from TensorDataset must be empty");
 
@@ -502,6 +503,7 @@ void test_dataloader_shuffling_determinism_and_errors() {
     AI_CHECK_MSG(loader_a.num_batches() == 3, "shuffled num_batches mismatch");
 
     std::vector<std::int32_t> expected_all;
+    expected_all.reserve(static_cast<std::size_t>(kSamples));
     for (std::int32_t i = 0; i < kSamples; ++i) {
         expected_all.push_back(i);
     }
@@ -565,6 +567,7 @@ void test_dataloader_shuffling_determinism_and_errors() {
     ai::TensorDataset moved_source = make_sequential_id_dataset(2, 2);
     ai::TensorDataset moved_dest = std::move(moved_source);
     ai::test::expect_throws<std::invalid_argument>(
+        // NOLINTNEXTLINE(bugprone-use-after-move): intentionally verifying moved-from empty invariant.
         [&]() { ai::DataLoader bad(moved_source, 1, false, 1U); },
         "DataLoader on empty/moved-from Dataset must throw std::invalid_argument");
 }
@@ -579,7 +582,7 @@ void test_mnist_loader_valid_formats_and_options() {
         constexpr std::uint32_t kCols = 28;
         constexpr std::uint32_t kDim = kRows * kCols;
 
-        std::vector<std::uint8_t> img_bytes(kCount * kDim);
+        std::vector<std::uint8_t> img_bytes(static_cast<std::size_t>(kCount) * kDim);
         for (std::uint32_t n = 0; n < kCount; ++n) {
             for (std::uint32_t r = 0; r < kRows; ++r) {
                 for (std::uint32_t c = 0; c < kCols; ++c) {
@@ -677,7 +680,7 @@ void test_mnist_loader_valid_formats_and_options() {
         constexpr std::uint32_t kCols = 5;
         constexpr std::uint32_t kDim = kRows * kCols;
 
-        std::vector<std::uint8_t> img_bytes(kCount * kDim);
+        std::vector<std::uint8_t> img_bytes(static_cast<std::size_t>(kCount) * kDim);
         for (std::size_t i = 0; i < img_bytes.size(); ++i) {
             img_bytes[i] = static_cast<std::uint8_t>((i * 11u) % 256u);
         }
@@ -937,7 +940,8 @@ void test_end_to_end_dataloader_training_integration() {
 
     for (std::size_t i = 0; i < kSamples; ++i) {
         const std::size_t cls = i % 3;
-        const float offset = 0.08f * (static_cast<float>(i / 3) - 2.0f);
+        const std::size_t group = i / 3U;
+        const float offset = 0.08f * (static_cast<float>(group) - 2.0f);
         for (std::size_t j = 0; j < kFeatures; ++j) {
             x.data()[i * kFeatures + j] = centers[cls][j] + offset;
         }

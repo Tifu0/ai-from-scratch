@@ -8,8 +8,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <optional>
 #include <random>
@@ -179,8 +181,15 @@ void assert_round_trip(const ai::BPETokenizer& tok,
     if (has_bos_and_eos) {
         const auto ids_wrapped = tok.encode(text, true, true);
         AI_CHECK_MSG(ids_wrapped.size() == ids_plain.size() + 2U, label);
-        AI_CHECK_MSG(ids_wrapped.front() == tok.bos_id().value(), label);
-        AI_CHECK_MSG(ids_wrapped.back() == tok.eos_id().value(), label);
+        const auto bos_id = tok.bos_id();
+        const auto eos_id = tok.eos_id();
+        AI_CHECK_MSG(bos_id.has_value() && eos_id.has_value(), label);
+        if (bos_id.has_value()) {
+            AI_CHECK_MSG(ids_wrapped.front() == *bos_id, label);
+        }
+        if (eos_id.has_value()) {
+            AI_CHECK_MSG(ids_wrapped.back() == *eos_id, label);
+        }
         AI_CHECK_MSG(tok.decode(ids_wrapped, true) == text, label);
         std::string expected_full;
         expected_full.append(ai::kBosToken);
@@ -608,17 +617,21 @@ void test_round_trip_properties() {
         all_bytes_desc.push_back(
             static_cast<char>(static_cast<std::uint8_t>(kByteAlphabetSize - 1U - i)));
     }
-    const std::vector<std::string> explicit_vectors{
-        "",
-        "Hello, World! 0123456789 ~`!@#$%^&*()_+-=[]{}|;':\",./<>?",
+    const std::string spanish_utf8 =
         "El ping\xC3\xBCino ni\xC3\xB1o comi\xC3\xB3 jalape\xC3\xB1os en Espa\xC3\xB1"
         "a \xE2\x80\x94"
         " \xC2\xBF"
         "c\xC3\xB3mo est\xC3\xA1s? \xC2\xA1"
-        "A\xC3\xB1o 2026!",
+        "A\xC3\xB1o 2026!";
+    const std::string emoji_utf8 =
         "UTF-8 emojis: \xF0\x9F\x8C\x8D\xF0\x9F\x9A\x80\xF0\x9F\x91\xA8\xE2\x80\x8D"
         "\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x91\xA7\xE2\x80\x8D\xF0\x9F\x91\xA6"
-        "\xF0\x9F\x8E\x89\xE2\x9C\xA8",
+        "\xF0\x9F\x8E\x89\xE2\x9C\xA8";
+    const std::vector<std::string> explicit_vectors{
+        "",
+        "Hello, World! 0123456789 ~`!@#$%^&*()_+-=[]{}|;':\",./<>?",
+        spanish_utf8,
+        emoji_utf8,
         "line1\nline2\r\nline3\tindent\v\f\r",
         nul_seq,
         all_bytes_asc,
@@ -935,10 +948,18 @@ void test_serialization_round_trip_and_corruption() {
 }  // namespace
 
 int main() {
-    test_special_token_layout_and_getters();
-    test_training_merges_tie_breaking_and_retraining();
-    test_encode_decode_contracts_and_rank_order();
-    test_round_trip_properties();
-    test_serialization_round_trip_and_corruption();
-    return 0;
+    try {
+        test_special_token_layout_and_getters();
+        test_training_merges_tie_breaking_and_retraining();
+        test_encode_decode_contracts_and_rank_order();
+        test_round_trip_properties();
+        test_serialization_round_trip_and_corruption();
+        return 0;
+    } catch (const std::exception& err) {
+        std::cerr << "Unhandled exception in test_bpe: " << err.what() << '\n';
+        return 1;
+    } catch (...) {
+        std::cerr << "Unknown unhandled exception in test_bpe\n";
+        return 1;
+    }
 }

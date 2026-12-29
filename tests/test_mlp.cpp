@@ -695,23 +695,31 @@ void test_trainer_convergence_and_determinism() {
         AI_CHECK_MSG(std::isfinite(s1.history.back().train_loss), "Final train_loss must be finite");
         AI_CHECK_MSG(s1.history.back().train_loss < s1.history.front().train_loss * 0.3f,
                      "AdamW train_loss must drop substantially on concentric rings");
-        AI_CHECK_MSG(s1.history.back().val_metrics.has_value() &&
-                         s1.history.back().val_metrics->accuracy > 0.90f,
-                     "AdamW validation accuracy must exceed 0.90");
-        AI_CHECK_MSG(s1.test_metrics.has_value() && s1.test_metrics->accuracy > 0.90f,
-                     "AdamW test accuracy must exceed 0.90");
-        AI_CHECK_MSG(s1.test_metrics->total_samples == test_ds.size(),
-                     "test_metrics total_samples mismatch");
+        const auto& final_val = s1.history.back().val_metrics;
+        AI_CHECK_MSG(final_val.has_value(), "AdamW validation metrics must be present");
+        if (final_val.has_value()) {
+            AI_CHECK_MSG(final_val->accuracy > 0.90f, "AdamW validation accuracy must exceed 0.90");
+        }
+        AI_CHECK_MSG(s1.test_metrics.has_value(), "AdamW test metrics must be present");
+        if (s1.test_metrics.has_value()) {
+            AI_CHECK_MSG(s1.test_metrics->accuracy > 0.90f, "AdamW test accuracy must exceed 0.90");
+            AI_CHECK_MSG(s1.test_metrics->total_samples == test_ds.size(),
+                         "test_metrics total_samples mismatch");
+        }
 
         auto m2 = ai::mlp::build_mlp(mlp_cfg);
         auto o2 = ai::mlp::build_optimizer(opt_cfg, m2->parameters());
         const ai::mlp::TrainSummary s2 =
             ai::mlp::train_mlp(*m2, *o2, train_ds, train_cfg, &val_ds, &test_ds);
 
-        AI_CHECK_MSG(s1.history.back().train_loss == s2.history.back().train_loss &&
-                         s1.test_metrics->loss == s2.test_metrics->loss &&
-                         s1.test_metrics->correct_samples == s2.test_metrics->correct_samples,
-                     "Training with identical seeds must be bitwise deterministic");
+        AI_CHECK_MSG(s1.test_metrics.has_value() && s2.test_metrics.has_value(),
+                     "Test metrics must be present for determinism check");
+        if (s1.test_metrics.has_value() && s2.test_metrics.has_value()) {
+            AI_CHECK_MSG(s1.history.back().train_loss == s2.history.back().train_loss &&
+                             s1.test_metrics->loss == s2.test_metrics->loss &&
+                             s1.test_metrics->correct_samples == s2.test_metrics->correct_samples,
+                         "Training with identical seeds must be bitwise deterministic");
+        }
     }
 
     // 2. SGD + Momentum + Nesterov + Dropout convergence

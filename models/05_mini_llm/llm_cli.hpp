@@ -24,7 +24,7 @@ namespace ai::llm {
 /**
  * @brief Supported top-level subcommands of `ai_llm`.
  */
-enum class Subcommand {
+enum class Subcommand : std::uint8_t {
     Help,      ///< Print CLI usage text and exit 0.
     Tokenize,  ///< Train byte-level BPE tokenizer and emit `AITD` v1 binary tokens.
     Train,     ///< Train or resume a weight-tied `MiniLLM` checkpoint.

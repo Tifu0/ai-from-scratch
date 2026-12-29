@@ -35,7 +35,12 @@ void append_prefixed_entries(std::vector<std::pair<std::string, Ptr*>>& dst,
             throw std::logic_error(std::string("Child module returned an empty ") + kind_label +
                                    " name");
         }
-        dst.emplace_back(prefix + "." + name, ptr);
+        std::string full_name;
+        full_name.reserve(prefix.size() + 1U + name.size());
+        full_name.append(prefix);
+        full_name.push_back('.');
+        full_name.append(name);
+        dst.emplace_back(std::move(full_name), ptr);
     }
 }
 

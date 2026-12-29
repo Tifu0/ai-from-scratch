@@ -1037,8 +1037,10 @@ void test_eval_dropout_and_generate_edge_cases() {
     // 4. Empty prompt uses <bos> when configured
     const auto g_empty =
         ai::llm::generate_stream(model, tok, "", 2U, ai::SamplingConfig::greedy(), 42U);
-    AI_CHECK_MSG(g_empty.prompt_ids.size() == 1U && g_empty.prompt_ids[0] == *tok.bos_id(),
-                 "empty prompt must start with <bos> when configured");
+    const auto bos_id = tok.bos_id();
+    AI_CHECK_MSG(
+        g_empty.prompt_ids.size() == 1U && bos_id.has_value() && g_empty.prompt_ids[0] == bos_id,
+        "empty prompt must start with <bos> when configured");
 
     // 5. Empty prompt throws explicitly when <bos> is NOT configured
     {

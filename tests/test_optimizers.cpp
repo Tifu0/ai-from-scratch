@@ -1139,8 +1139,7 @@ void test_param_groups_sgd_adam_and_adamw() {
         AI_CHECK_MSG(opt.num_param_groups() == 2, "expected 2 param groups");
         AI_CHECK_MSG(ai::test::approx_equal(opt.lr(), 0.1f, 1e-7f, 1e-6f),
                      "lr() must match group 0");
-        AI_CHECK_MSG(ai::test::approx_equal(opt.param_groups()[1].lr.value(), 0.2f, 1e-7f, 1e-6f),
-                     "group 1 lr mismatch");
+        AI_CHECK_MSG(opt.param_groups()[1].lr == 0.2f, "group 1 lr mismatch");
 
         opt.step();
         AI_CHECK_MSG(ai::test::tensors_approx_equal(
@@ -1152,16 +1151,24 @@ void test_param_groups_sgd_adam_and_adamw() {
                      "AdamW group with weight_decay>0 must decay with group lr");
 
         opt.set_group_lr(0, 0.05f);
-        AI_CHECK_MSG(ai::test::approx_equal(opt.param_groups()[0].lr.value(), 0.05f, 1e-7f, 1e-6f),
-                     "set_group_lr(0) mismatch");
-        AI_CHECK_MSG(ai::test::approx_equal(opt.param_groups()[1].lr.value(), 0.2f, 1e-7f, 1e-6f),
-                     "set_group_lr(0) must not alter group 1");
+        AI_CHECK_MSG(opt.param_groups()[0].lr.has_value() && opt.param_groups()[1].lr.has_value(),
+                     "group lrs must remain populated after set_group_lr");
+        AI_CHECK_MSG(
+            ai::test::approx_equal(opt.param_groups()[0].lr.value_or(-1.0f), 0.05f, 1e-7f, 1e-6f),
+            "set_group_lr(0) mismatch");
+        AI_CHECK_MSG(
+            ai::test::approx_equal(opt.param_groups()[1].lr.value_or(-1.0f), 0.2f, 1e-7f, 1e-6f),
+            "set_group_lr(0) must not alter group 1");
 
         opt.set_lr(0.01f);
-        AI_CHECK_MSG(ai::test::approx_equal(opt.param_groups()[0].lr.value(), 0.01f, 1e-7f, 1e-6f),
-                     "set_lr must update group 0");
-        AI_CHECK_MSG(ai::test::approx_equal(opt.param_groups()[1].lr.value(), 0.01f, 1e-7f, 1e-6f),
-                     "set_lr must update group 1");
+        AI_CHECK_MSG(opt.param_groups()[0].lr.has_value() && opt.param_groups()[1].lr.has_value(),
+                     "group lrs must remain populated after set_lr");
+        AI_CHECK_MSG(
+            ai::test::approx_equal(opt.param_groups()[0].lr.value_or(-1.0f), 0.01f, 1e-7f, 1e-6f),
+            "set_lr must update group 0");
+        AI_CHECK_MSG(
+            ai::test::approx_equal(opt.param_groups()[1].lr.value_or(-1.0f), 0.01f, 1e-7f, 1e-6f),
+            "set_lr must update group 1");
     }
 
     // SGD multi-group

@@ -16,7 +16,7 @@ namespace ai {
 /**
  * @brief Reduction strategy applied across active classification entries or tensor elements.
  */
-enum class Reduction {
+enum class Reduction : std::uint8_t {
     Mean,  ///< Average loss over active samples (classification) or numel() elements (MSE).
     Sum    ///< Sum loss over all active samples/elements without normalization.
 };

@@ -19,6 +19,7 @@ namespace ai {
 /**
  * @brief On-disk element encoding for the portable little-endian AITD v1 binary token format.
  */
+// NOLINTNEXTLINE(performance-enum-size): matches 32-bit AITD v1 binary format field contract.
 enum class TokenDType : std::uint32_t {
     UInt16 = 1,  ///< Unsigned 16-bit little-endian token IDs supporting values in [0, 65535].
     UInt32 = 2,  ///< Unsigned 32-bit little-endian token IDs supporting values in [0, INT32_MAX].

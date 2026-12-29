@@ -26,7 +26,7 @@ namespace ai::transformer {
 /**
  * @brief Supported Stage 4 Transformer macro-architectures.
  */
-enum class TransformerArch {
+enum class TransformerArch : std::uint8_t {
     EncoderDecoder,  ///< Pre-Norm Encoder + causal/cross-attention Pre-Norm Decoder.
     DecoderOnly      ///< Pure causal Pre-Norm Decoder sequence model (bridge to Stage 5).
 };
@@ -34,7 +34,7 @@ enum class TransformerArch {
 /**
  * @brief Supported positional encoding strategies.
  */
-enum class PositionalType {
+enum class PositionalType : std::uint8_t {
     Sinusoidal,  ///< Additive fixed sinusoidal encoding with sqrt(d_model) embedding scaling.
     RoPE         ///< Rotary Positional Embedding applied inside self-attention.
 };

@@ -27,7 +27,7 @@ class KVCache;
 /**
  * @brief Normalization layer selector for Pre-Norm Transformer blocks.
  */
-enum class NormType {
+enum class NormType : std::uint8_t {
     LayerNorm,  ///< Standard mean-centered LayerNorm with gamma and beta.
     RMSNorm     ///< Root Mean Square Layer Normalization with gamma only.
 };
@@ -35,7 +35,7 @@ enum class NormType {
 /**
  * @brief Feed-forward sublayer selector for Pre-Norm Transformer blocks.
  */
-enum class FFNType {
+enum class FFNType : std::uint8_t {
     GELU,   ///< Two-layer FeedForward block with GELU activation.
     SwiGLU  ///< Three-layer gated SwiGLU block reusing ai::SiLU.
 };
@@ -596,7 +596,7 @@ public:
     [[nodiscard]] bool has_rope() const noexcept;
 
 private:
-    enum class CachedMode { None, DecoderOnly, Cross };
+    enum class CachedMode : std::uint8_t { None, DecoderOnly, Cross };
 
     Eigen::Index d_model_;
     Eigen::Index d_ff_;

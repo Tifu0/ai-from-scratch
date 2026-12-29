@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -228,9 +229,7 @@ std::vector<LoggedStep> parse_logged_steps(const std::string& stdout_text) {
     return steps;
 }
 
-}  // namespace
-
-int main(int argc, char* argv[]) {
+int run_tests(int argc, char* argv[]) {
     AI_CHECK_MSG(argc == 2 && argv[1] != nullptr, "Expected path to ai_llm executable");
     const std::filesystem::path exe(argv[1]);
     ai::test::TempDirGuard temp("llm_e2e");
@@ -969,4 +968,18 @@ int main(int argc, char* argv[]) {
 
     std::cout << "MiniLLM E2E tests passed.\n";
     return 0;
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    try {
+        return run_tests(argc, argv);
+    } catch (const std::exception& err) {
+        std::cerr << "Unhandled exception in test_llm_e2e: " << err.what() << '\n';
+        return 1;
+    } catch (...) {
+        std::cerr << "Unknown unhandled exception in test_llm_e2e\n";
+        return 1;
+    }
 }

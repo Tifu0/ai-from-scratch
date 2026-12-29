@@ -155,6 +155,10 @@ struct AdamEngine {
 
         std::size_t flat_idx = 0;
         for (const ParamGroup& group : groups) {
+            if (!group.lr.has_value() || !group.weight_decay.has_value()) {
+                throw std::logic_error(
+                    "Optimizer param group is missing resolved lr or weight_decay");
+            }
             const float group_lr = *group.lr;
             const float group_wd = *group.weight_decay;
             const float step_size =
@@ -259,7 +263,7 @@ void Optimizer::zero_grad() {
 }
 
 float Optimizer::lr() const noexcept {
-    return param_groups_.empty() ? lr_ : *param_groups_.front().lr;
+    return param_groups_.empty() ? lr_ : param_groups_.front().lr.value_or(lr_);
 }
 
 void Optimizer::set_lr(float lr) {
@@ -369,6 +373,9 @@ void SGD::step() {
 
     std::size_t flat_idx = 0;
     for (const ParamGroup& group : param_groups()) {
+        if (!group.lr.has_value() || !group.weight_decay.has_value()) {
+            throw std::logic_error("Optimizer param group is missing resolved lr or weight_decay");
+        }
         const float group_lr = *group.lr;
         const float group_wd = *group.weight_decay;
         for (Parameter* param : group.parameters) {
@@ -390,7 +397,9 @@ float SGD::momentum() const noexcept {
 }
 
 float SGD::weight_decay() const noexcept {
-    return param_groups().empty() ? default_weight_decay() : *param_groups().front().weight_decay;
+    return param_groups().empty()
+               ? default_weight_decay()
+               : param_groups().front().weight_decay.value_or(default_weight_decay());
 }
 
 bool SGD::nesterov() const noexcept {
@@ -440,7 +449,9 @@ float Adam::eps() const noexcept {
 }
 
 float Adam::weight_decay() const noexcept {
-    return param_groups().empty() ? default_weight_decay() : *param_groups().front().weight_decay;
+    return param_groups().empty()
+               ? default_weight_decay()
+               : param_groups().front().weight_decay.value_or(default_weight_decay());
 }
 
 std::size_t Adam::step_count() const noexcept {
@@ -490,7 +501,9 @@ float AdamW::eps() const noexcept {
 }
 
 float AdamW::weight_decay() const noexcept {
-    return param_groups().empty() ? default_weight_decay() : *param_groups().front().weight_decay;
+    return param_groups().empty()
+               ? default_weight_decay()
+               : param_groups().front().weight_decay.value_or(default_weight_decay());
 }
 
 std::size_t AdamW::step_count() const noexcept {

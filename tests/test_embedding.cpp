@@ -60,7 +60,11 @@ void test_construction_determinism_and_padding_init() {
 
     AI_CHECK(e1.num_embeddings() == 10);
     AI_CHECK(e1.embedding_dim() == 4);
-    AI_CHECK(e1.padding_idx().has_value() && *e1.padding_idx() == 0);
+    const auto pad_idx = e1.padding_idx();
+    AI_CHECK(pad_idx.has_value());
+    if (pad_idx.has_value()) {
+        AI_CHECK(*pad_idx == 0);
+    }
     AI_CHECK(e1.weight().shape() == ai::TensorShape({10, 4}));
     AI_CHECK(e1.parameters().size() == 1);
     AI_CHECK(e1.parameters()[0] == &e1.weight());

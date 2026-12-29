@@ -1,6 +1,7 @@
 #include "test_io_helpers.hpp"
 #include "test_utils.hpp"
 
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -153,9 +154,7 @@ ProcessResult run_process(const std::filesystem::path& exe_path,
 #endif
 }
 
-}  // namespace
-
-int main(int argc, char* argv[]) {
+int run_tests(int argc, char* argv[]) {
     AI_CHECK_MSG(argc >= 2 && argv[1] != nullptr, "test_rnn_e2e expects path to ai_rnn");
     const std::filesystem::path exe_path(argv[1]);
     ai::test::TempDirGuard tmp("rnn_e2e");
@@ -331,4 +330,18 @@ int main(int argc, char* argv[]) {
 
     std::cout << "test_rnn_e2e: PASS\n";
     return 0;
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    try {
+        return run_tests(argc, argv);
+    } catch (const std::exception& err) {
+        std::cerr << "Unhandled exception in test_rnn_e2e: " << err.what() << '\n';
+        return 1;
+    } catch (...) {
+        std::cerr << "Unknown unhandled exception in test_rnn_e2e\n";
+        return 1;
+    }
 }
