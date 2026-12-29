@@ -11,6 +11,7 @@
 #include "ai/parameter.hpp"
 #include "ai/tensor.hpp"
 #include "ai/transformer.hpp"
+#include "trainer_utils.hpp"
 
 #include <Eigen/Core>
 #include <cstddef>
@@ -21,19 +22,7 @@
 
 namespace ai::llm {
 
-/**
- * @brief Returns a canonical lowercase string for an ai::NormType enumerator.
- * @param norm Normalization enumerator to format.
- * @return `"rmsnorm"`, `"layernorm"`, or `"unknown"`.
- */
-[[nodiscard]] std::string_view to_string(ai::NormType norm) noexcept;
-
-/**
- * @brief Returns a canonical lowercase string for an ai::FFNType enumerator.
- * @param ffn Feed-forward network enumerator to format.
- * @return `"swiglu"`, `"gelu"`, or `"unknown"`.
- */
-[[nodiscard]] std::string_view to_string(ai::FFNType ffn) noexcept;
+using ai::to_string;
 
 /**
  * @brief Computes the default FFN hidden width when `MiniLLMConfig::d_ff == 0`.
@@ -52,7 +41,7 @@ namespace ai::llm {
  * @brief Hyperparameters defining a weight-tied RoPE decoder-only `MiniLLM` model.
  */
 struct MiniLLMConfig {
-    Eigen::Index vocab_size{0};     ///< Vocabulary size V (must be > 0).
+    Eigen::Index vocab_size{0};     ///< Vocabulary size V (must be in `[1, INT32_MAX]`).
     Eigen::Index d_model{128};      ///< Model width D (must be > 0, divisible by n_heads).
     std::size_t n_layers{4};        ///< Number of causal decoder blocks (must be > 0).
     Eigen::Index n_heads{4};        ///< Query attention head count H (must be > 0).
@@ -74,21 +63,7 @@ struct MiniLLMConfig {
  */
 void validate_config(const MiniLLMConfig& config);
 
-/**
- * @brief Splits module parameters into `decay` (2D+) and `no_decay` (1D/bias) AdamW groups.
- *
- * Places every parameter named `"bias"`, ending with `".bias"`, or having `data.rank() == 1` into
- * `no_decay` (`weight_decay = 0.0f`). All remaining 2D+ matrices (including the single tied
- * `"embedding.weight"` parameter) are placed into `decay` (`weight_decay = @p weight_decay`).
- * Preserves first-appearance order and omits empty groups.
- *
- * @param model Target Module whose unique named parameters are partitioned.
- * @param weight_decay Finite non-negative weight decay applied only to the `decay` group.
- * @return Ordered vector of non-empty `ai::ParamGroup` entries (`decay` then `no_decay`).
- * @throws std::invalid_argument If @p weight_decay is non-finite or negative.
- * @throws std::logic_error If `model.named_parameters()` reports null pointers or invalid names.
- */
-[[nodiscard]] std::vector<ai::ParamGroup> build_param_groups(ai::Module& model, float weight_decay);
+using ai::models::build_param_groups;
 
 /**
  * @brief Modern decoder-only Mini-LLM with RoPE, MHA/GQA, SwiGLU/GELU, and weight tying.
@@ -150,7 +125,7 @@ public:
 
     /**
      * @brief Runs incremental causal forward pass using a preallocated `KVCache` under
-     *        `NoGradGuard`.
+     *        `NoGradGuard` and evaluation mode.
      *
      * Validates all preconditions atomically before mutating @p kv_cache and leaves all backward
      * activation caches untouched.
@@ -160,8 +135,8 @@ public:
      * @param kv_cache Preallocated `KVCache` matching `(n_layers, B, n_kv_heads, head_dim)` with
      *        uniform sequence length cursor across all layers.
      * @return Contiguous Row-Major raw logit Tensor of shape `(B, T, vocab_size)`.
-     * @throws std::logic_error If called outside `NoGradGuard` or if the tied weight invariant is
-     *         violated.
+     * @throws std::logic_error If called outside `NoGradGuard`, while `is_training()` is true, or
+     *         if the tied weight invariant is violated.
      * @throws std::invalid_argument If @p input_ids is invalid, @p kv_cache dimensions mismatch,
      *         layer cursors are non-uniform, or `pos_offset + T > kv_cache.max_seq_len()`.
      * @throws std::out_of_range If `pos_offset + T > config().max_seq_len`.

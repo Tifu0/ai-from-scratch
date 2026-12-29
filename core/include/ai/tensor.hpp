@@ -519,11 +519,11 @@ private:
 
     std::size_t flat_offset(std::span<const std::size_t> indices) const;
 
-    TensorShape shape_{};
+    TensorShape shape_;
     std::array<std::size_t, kMaxTensorRank> strides_{};
     std::size_t offset_{0};
     bool contiguous_{true};
-    std::shared_ptr<StorageVector> storage_{};
+    std::shared_ptr<StorageVector> storage_;
 };
 
 extern template class BasicTensor<float>;

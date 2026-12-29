@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 namespace ai {
@@ -26,7 +27,7 @@ class KVCache;
 /**
  * @brief Normalization layer selector for Pre-Norm Transformer blocks.
  */
-enum class NormType {
+enum class NormType : std::uint8_t {
     LayerNorm,  ///< Standard mean-centered LayerNorm with gamma and beta.
     RMSNorm     ///< Root Mean Square Layer Normalization with gamma only.
 };
@@ -34,10 +35,26 @@ enum class NormType {
 /**
  * @brief Feed-forward sublayer selector for Pre-Norm Transformer blocks.
  */
-enum class FFNType {
+enum class FFNType : std::uint8_t {
     GELU,   ///< Two-layer FeedForward block with GELU activation.
     SwiGLU  ///< Three-layer gated SwiGLU block reusing ai::SiLU.
 };
+
+/**
+ * @brief Returns a canonical lowercase name for a NormType enumerator.
+ * @param norm Normalization layer enumerator to format.
+ * @return String view naming the normalization layer ("layernorm" or "rmsnorm"), or "unknown"
+ *         if invalid.
+ */
+[[nodiscard]] std::string_view to_string(NormType norm) noexcept;
+
+/**
+ * @brief Returns a canonical lowercase name for an FFNType enumerator.
+ * @param ffn Feed-forward sublayer enumerator to format.
+ * @return String view naming the feed-forward block ("gelu" or "swiglu"), or "unknown" if
+ *         invalid.
+ */
+[[nodiscard]] std::string_view to_string(FFNType ffn) noexcept;
 
 /**
  * @brief Configuration for constructing TransformerEncoderBlock or TransformerDecoderBlock.
@@ -115,10 +132,11 @@ public:
     Tensor backward(const Tensor& grad_output) override;
 
     /**
-     * @brief Explicitly releases cached forward/backward activations without modifying parameters.
+     * @brief Resets cached forward shape state without modifying parameters or training mode.
      *
-     * Leaves trainable parameters and training mode untouched. Calling `backward()` after
-     * `clear_cache()` without a new grad-enabled `forward()` throws `std::logic_error`.
+     * Calling `backward()` after `clear_cache()` without a new grad-enabled `forward()` throws
+     * `std::logic_error`. Child layers (`Linear`, `GELU`, `Dropout`) do not yet expose
+     * `clear_cache()`, so their internal buffers remain until overwritten or destroyed.
      */
     void clear_cache() noexcept;
 
@@ -578,7 +596,7 @@ public:
     [[nodiscard]] bool has_rope() const noexcept;
 
 private:
-    enum class CachedMode { None, DecoderOnly, Cross };
+    enum class CachedMode : std::uint8_t { None, DecoderOnly, Cross };
 
     Eigen::Index d_model_;
     Eigen::Index d_ff_;

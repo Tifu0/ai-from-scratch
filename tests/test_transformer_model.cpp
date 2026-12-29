@@ -967,6 +967,7 @@ void test_transformer_convergence_and_checkpoint() {
 
         const auto causal_val = ai::transformer::build_causal_samples(splits.val);
         std::vector<std::vector<std::int32_t>> prompts;
+        prompts.reserve(8U);
         for (std::size_t i = 0; i < 8U; ++i) {
             prompts.push_back(causal_val[i].prompt);
         }

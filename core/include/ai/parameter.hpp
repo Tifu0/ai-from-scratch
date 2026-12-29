@@ -39,7 +39,7 @@ struct Parameter {
      * @param initial_data Initial parameter tensor (must be non-empty).
      * @throws std::invalid_argument If initial_data is empty.
      */
-    explicit Parameter(Tensor initial_data);
+    explicit Parameter(const Tensor& initial_data);
 
     /**
      * @brief Returns the logical shape descriptor of data.

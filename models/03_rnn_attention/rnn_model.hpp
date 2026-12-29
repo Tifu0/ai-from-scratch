@@ -24,7 +24,7 @@ namespace ai::rnn {
 /**
  * @brief Supported recurrent cell/layer families for Stage 3 models.
  */
-enum class CellType {
+enum class CellType : std::uint8_t {
     RNN,  ///< Elman tanh recurrent unit.
     GRU,  ///< Gated Recurrent Unit.
     LSTM  ///< Long Short-Term Memory unit.
@@ -33,7 +33,7 @@ enum class CellType {
 /**
  * @brief Supported attention alignment mechanisms for Seq2Seq decoding.
  */
-enum class AttentionType {
+enum class AttentionType : std::uint8_t {
     None,      ///< No attention (decoder conditions only on final encoder state).
     Bahdanau,  ///< Additive Bahdanau attention over encoder outputs.
     Luong      ///< Multiplicative Luong attention using LuongScore::General for uni/bidir support.

@@ -6,6 +6,7 @@
 #pragma once
 
 #include "ai/module.hpp"
+#include "ai/optimizers.hpp"
 #include "ai/tensor.hpp"
 
 #include <cstddef>
@@ -64,5 +65,23 @@ namespace ai::models {
  * @return Sum of `param->data.numel()` across all non-null unique parameters.
  */
 [[nodiscard]] std::size_t count_parameters(ai::Module& model);
+
+/**
+ * @brief Splits module parameters into `decay` (2D+) and `no_decay` (1D/bias) AdamW groups.
+ *
+ * Places every parameter whose name equals `"bias"` or ends with `".bias"`, or whose
+ * `data.rank() == 1` (such as LayerNorm `gamma`/`beta` and RMSNorm `gamma`), into `no_decay`
+ * with `weight_decay = 0.0f`. All remaining 2D+ weight matrices (including deduplicated
+ * weight-tied parameters) go into `decay` with `weight_decay = @p weight_decay`. Preserves
+ * first-appearance order and omits empty groups.
+ *
+ * @param model Target Module whose unique named parameters are partitioned.
+ * @param weight_decay Finite non-negative weight decay applied only to the `decay` group.
+ * @return Ordered vector of non-empty `ai::ParamGroup` definitions (`decay` then `no_decay`).
+ * @throws std::invalid_argument If @p weight_decay is non-finite or negative.
+ * @throws std::logic_error If `model.named_parameters()` reports null pointers or empty/colliding
+ *         names.
+ */
+[[nodiscard]] std::vector<ai::ParamGroup> build_param_groups(ai::Module& model, float weight_decay);
 
 }  // namespace ai::models

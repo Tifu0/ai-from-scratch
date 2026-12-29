@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -228,9 +229,7 @@ std::vector<LoggedStep> parse_logged_steps(const std::string& stdout_text) {
     return steps;
 }
 
-}  // namespace
-
-int main(int argc, char* argv[]) {
+int run_tests(int argc, char* argv[]) {
     AI_CHECK_MSG(argc == 2 && argv[1] != nullptr, "Expected path to ai_llm executable");
     const std::filesystem::path exe(argv[1]);
     ai::test::TempDirGuard temp("llm_e2e");
@@ -474,6 +473,337 @@ int main(int argc, char* argv[]) {
                                        (save_dir / "latest.ckpt").string()},
                                       temp.path());
         AI_CHECK_MSG(noop.exit_code == 0, "resuming completed checkpoint must exit 0 cleanly");
+        AI_CHECK_MSG(noop.stderr_text.find("Warning:") != std::string::npos,
+                     "resuming with mismatched default batch_size must warn on stderr");
+    }
+
+    // 6b. --resume rejects changed --val-split and changed dataset, warns on changed --seed
+    {
+        const auto bad_split = run_process(exe,
+                                           {"train",
+                                            "--tokens",
+                                            tokens_path.string(),
+                                            "--tokenizer",
+                                            bpe_path.string(),
+                                            "--layers",
+                                            "2",
+                                            "--heads",
+                                            "2",
+                                            "--kv-heads",
+                                            "1",
+                                            "--d-model",
+                                            "32",
+                                            "--d-ff",
+                                            "64",
+                                            "--seq-len",
+                                            "16",
+                                            "--batch-size",
+                                            "8",
+                                            "--steps",
+                                            "30",
+                                            "--val-split",
+                                            "0.2",
+                                            "--save-dir",
+                                            save_dir.string(),
+                                            "--resume",
+                                            (save_dir / "latest.ckpt").string()},
+                                           temp.path());
+        AI_CHECK_MSG(bad_split.exit_code == 1, "--resume with changed --val-split must exit 1");
+
+        const std::filesystem::path alt_tokens = temp.file("alt_data.bin");
+        const std::filesystem::path alt_bpe = temp.file("alt_bpe.bin");
+        const std::filesystem::path alt_corpus = temp.file("alt_corpus.txt");
+        write_text_file(alt_corpus, text + "extra trailing tokens for dataset hash change. ");
+        AI_CHECK_MSG(run_process(exe,
+                                 {"tokenize",
+                                  "--input",
+                                  alt_corpus.string(),
+                                  "--vocab-size",
+                                  "320",
+                                  "--out-tokenizer",
+                                  alt_bpe.string(),
+                                  "--out-tokens",
+                                  alt_tokens.string()},
+                                 temp.path())
+                             .exit_code == 0,
+                     "tokenize modified corpus failed");
+        const auto bad_data = run_process(exe,
+                                          {"train",
+                                           "--tokens",
+                                           alt_tokens.string(),
+                                           "--tokenizer",
+                                           bpe_path.string(),
+                                           "--layers",
+                                           "2",
+                                           "--heads",
+                                           "2",
+                                           "--kv-heads",
+                                           "1",
+                                           "--d-model",
+                                           "32",
+                                           "--d-ff",
+                                           "64",
+                                           "--seq-len",
+                                           "16",
+                                           "--batch-size",
+                                           "8",
+                                           "--steps",
+                                           "30",
+                                           "--save-dir",
+                                           save_dir.string(),
+                                           "--resume",
+                                           (save_dir / "latest.ckpt").string()},
+                                          temp.path());
+        AI_CHECK_MSG(bad_data.exit_code == 1, "--resume with changed dataset must exit 1");
+
+        const auto warn_seed = run_process(exe,
+                                           {"train",
+                                            "--tokens",
+                                            tokens_path.string(),
+                                            "--tokenizer",
+                                            bpe_path.string(),
+                                            "--layers",
+                                            "2",
+                                            "--heads",
+                                            "2",
+                                            "--kv-heads",
+                                            "1",
+                                            "--d-model",
+                                            "32",
+                                            "--d-ff",
+                                            "64",
+                                            "--seq-len",
+                                            "16",
+                                            "--batch-size",
+                                            "8",
+                                            "--steps",
+                                            "30",
+                                            "--seed",
+                                            "99",
+                                            "--save-dir",
+                                            save_dir.string(),
+                                            "--resume",
+                                            (save_dir / "latest.ckpt").string()},
+                                           temp.path());
+        AI_CHECK_MSG(warn_seed.exit_code == 0 &&
+                         warn_seed.stderr_text.find("Warning:") != std::string::npos &&
+                         warn_seed.stderr_text.find("seed") != std::string::npos,
+                     "--resume with changed --seed must warn explicitly on stderr");
+
+        const auto warn_overrides = run_process(exe,
+                                                {"train",
+                                                 "--tokens",
+                                                 tokens_path.string(),
+                                                 "--tokenizer",
+                                                 bpe_path.string(),
+                                                 "--layers",
+                                                 "2",
+                                                 "--heads",
+                                                 "2",
+                                                 "--kv-heads",
+                                                 "1",
+                                                 "--d-model",
+                                                 "32",
+                                                 "--d-ff",
+                                                 "64",
+                                                 "--seq-len",
+                                                 "16",
+                                                 "--batch-size",
+                                                 "4",
+                                                 "--grad-accum",
+                                                 "2",
+                                                 "--lr",
+                                                 "1e-3",
+                                                 "--min-lr",
+                                                 "1e-4",
+                                                 "--weight-decay",
+                                                 "0.05",
+                                                 "--warmup-steps",
+                                                 "2",
+                                                 "--steps",
+                                                 "30",
+                                                 "--save-dir",
+                                                 save_dir.string(),
+                                                 "--resume",
+                                                 (save_dir / "latest.ckpt").string()},
+                                                temp.path());
+        AI_CHECK_MSG(warn_overrides.exit_code == 0 &&
+                         warn_overrides.stderr_text.find("--batch-size") != std::string::npos &&
+                         warn_overrides.stderr_text.find("--grad-accum") != std::string::npos &&
+                         warn_overrides.stderr_text.find("--lr") != std::string::npos &&
+                         warn_overrides.stderr_text.find("--min-lr") != std::string::npos &&
+                         warn_overrides.stderr_text.find("--weight-decay") != std::string::npos &&
+                         warn_overrides.stderr_text.find("--warmup-steps") != std::string::npos,
+                     "--resume with changed training hyperparameters must warn for each flag");
+
+        const auto bad_min_lr = run_process(exe,
+                                            {"train",
+                                             "--tokens",
+                                             tokens_path.string(),
+                                             "--tokenizer",
+                                             bpe_path.string(),
+                                             "--layers",
+                                             "2",
+                                             "--heads",
+                                             "2",
+                                             "--kv-heads",
+                                             "1",
+                                             "--d-model",
+                                             "32",
+                                             "--d-ff",
+                                             "64",
+                                             "--seq-len",
+                                             "16",
+                                             "--batch-size",
+                                             "8",
+                                             "--lr",
+                                             "1e-3",
+                                             "--min-lr",
+                                             "2e-3",
+                                             "--steps",
+                                             "5"},
+                                            temp.path());
+        AI_CHECK_MSG(bad_min_lr.exit_code == 1, "--min-lr > --lr must exit 1");
+    }
+
+    // 6c. Exact 10+10 --resume vs 20 uninterrupted CLI parity
+    {
+        const std::filesystem::path full20_dir = temp.file("ckpts_full20");
+        const std::filesystem::path split10_dir = temp.file("ckpts_split10");
+        const auto run20 = run_process(exe,
+                                       {"train",
+                                        "--tokens",
+                                        tokens_path.string(),
+                                        "--tokenizer",
+                                        bpe_path.string(),
+                                        "--layers",
+                                        "2",
+                                        "--heads",
+                                        "2",
+                                        "--kv-heads",
+                                        "1",
+                                        "--d-model",
+                                        "32",
+                                        "--d-ff",
+                                        "64",
+                                        "--seq-len",
+                                        "16",
+                                        "--batch-size",
+                                        "8",
+                                        "--grad-accum",
+                                        "1",
+                                        "--steps",
+                                        "20",
+                                        "--lr",
+                                        "8e-3",
+                                        "--warmup-steps",
+                                        "4",
+                                        "--clip-norm",
+                                        "1.0",
+                                        "--log-every",
+                                        "1",
+                                        "--eval-every",
+                                        "10",
+                                        "--save-every",
+                                        "10",
+                                        "--save-dir",
+                                        full20_dir.string(),
+                                        "--seed",
+                                        "42"},
+                                       temp.path());
+        const auto run10a = run_process(exe,
+                                        {"train",
+                                         "--tokens",
+                                         tokens_path.string(),
+                                         "--tokenizer",
+                                         bpe_path.string(),
+                                         "--layers",
+                                         "2",
+                                         "--heads",
+                                         "2",
+                                         "--kv-heads",
+                                         "1",
+                                         "--d-model",
+                                         "32",
+                                         "--d-ff",
+                                         "64",
+                                         "--seq-len",
+                                         "16",
+                                         "--batch-size",
+                                         "8",
+                                         "--grad-accum",
+                                         "1",
+                                         "--steps",
+                                         "20",
+                                         "--stop-at-step",
+                                         "10",
+                                         "--lr",
+                                         "8e-3",
+                                         "--warmup-steps",
+                                         "4",
+                                         "--clip-norm",
+                                         "1.0",
+                                         "--log-every",
+                                         "1",
+                                         "--eval-every",
+                                         "10",
+                                         "--save-every",
+                                         "10",
+                                         "--save-dir",
+                                         split10_dir.string(),
+                                         "--seed",
+                                         "42"},
+                                        temp.path());
+        const auto run10b = run_process(exe,
+                                        {"train",
+                                         "--tokens",
+                                         tokens_path.string(),
+                                         "--tokenizer",
+                                         bpe_path.string(),
+                                         "--layers",
+                                         "2",
+                                         "--heads",
+                                         "2",
+                                         "--kv-heads",
+                                         "1",
+                                         "--d-model",
+                                         "32",
+                                         "--d-ff",
+                                         "64",
+                                         "--seq-len",
+                                         "16",
+                                         "--batch-size",
+                                         "8",
+                                         "--grad-accum",
+                                         "1",
+                                         "--steps",
+                                         "20",
+                                         "--clip-norm",
+                                         "1.0",
+                                         "--log-every",
+                                         "1",
+                                         "--eval-every",
+                                         "10",
+                                         "--save-every",
+                                         "10",
+                                         "--save-dir",
+                                         split10_dir.string(),
+                                         "--resume",
+                                         (split10_dir / "latest.ckpt").string(),
+                                         "--seed",
+                                         "42"},
+                                        temp.path());
+        AI_CHECK_MSG(run20.exit_code == 0 && run10a.exit_code == 0 && run10b.exit_code == 0,
+                     "10+10 resume parity runs failed");
+        AI_CHECK_MSG(run10b.stderr_text.find("Warning:") == std::string::npos,
+                     "clean matching --resume must not emit warnings");
+        const auto full_steps = parse_logged_steps(run20.stdout_text);
+        const auto res_steps = parse_logged_steps(run10b.stdout_text);
+        AI_CHECK_MSG(full_steps.size() == 20U && res_steps.size() == 10U &&
+                         full_steps.back().loss == res_steps.back().loss &&
+                         full_steps.back().ppl == res_steps.back().ppl &&
+                         full_steps.back().lr == res_steps.back().lr,
+                     "10+10 --resume must match 20 uninterrupted steps identically");
     }
 
     // 7. generate without architecture flags: deterministic for same seed, divergent across seeds
@@ -588,6 +918,68 @@ int main(int argc, char* argv[]) {
         AI_CHECK_MSG(mismatch.exit_code == 1, "mismatched tokenizer must exit 1");
     }
 
+    // 9. generate edge cases: oversized prompt leaves stdout clean; max-new-tokens=0 and prompt=""
+    {
+        const std::string long_prompt(64U, 'A');
+        const auto too_long = run_process(exe,
+                                          {"generate",
+                                           "--checkpoint",
+                                           (save_dir / "best.ckpt").string(),
+                                           "--tokenizer",
+                                           bpe_path.string(),
+                                           "--prompt",
+                                           long_prompt,
+                                           "--max-new-tokens",
+                                           "4"},
+                                          temp.path());
+        AI_CHECK_MSG(too_long.exit_code == 1 && too_long.stdout_text.empty(),
+                     "oversized prompt must exit 1 without printing to stdout");
+
+        const auto zero_tok = run_process(exe,
+                                          {"generate",
+                                           "--checkpoint",
+                                           (save_dir / "best.ckpt").string(),
+                                           "--tokenizer",
+                                           bpe_path.string(),
+                                           "--prompt",
+                                           "Once upon",
+                                           "--max-new-tokens",
+                                           "0"},
+                                          temp.path());
+        AI_CHECK_MSG(zero_tok.exit_code == 0 && (zero_tok.stdout_text == "Once upon\n" ||
+                                                 zero_tok.stdout_text == "Once upon\r\n"),
+                     "generate with --max-new-tokens 0 must print prompt + newline");
+
+        const auto empty_prompt = run_process(exe,
+                                              {"generate",
+                                               "--checkpoint",
+                                               (save_dir / "best.ckpt").string(),
+                                               "--tokenizer",
+                                               bpe_path.string(),
+                                               "--prompt",
+                                               "",
+                                               "--max-new-tokens",
+                                               "0"},
+                                              temp.path());
+        AI_CHECK_MSG(empty_prompt.exit_code == 0 &&
+                         (empty_prompt.stdout_text == "\n" || empty_prompt.stdout_text == "\r\n"),
+                     "generate with empty prompt and --max-new-tokens 0 must exit 0 cleanly");
+    }
+
     std::cout << "MiniLLM E2E tests passed.\n";
     return 0;
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    try {
+        return run_tests(argc, argv);
+    } catch (const std::exception& err) {
+        std::cerr << "Unhandled exception in test_llm_e2e: " << err.what() << '\n';
+        return 1;
+    } catch (...) {
+        std::cerr << "Unknown unhandled exception in test_llm_e2e\n";
+        return 1;
+    }
 }

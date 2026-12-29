@@ -371,8 +371,14 @@ StateSnapshot capture_snapshot(ai::Module& model,
     if (opt != nullptr) {
         snap.opt_lr = opt->lr();
         for (const ai::ParamGroup& g : opt->param_groups()) {
-            snap.group_lrs.push_back(*g.lr);
-            snap.group_wds.push_back(*g.weight_decay);
+            AI_CHECK(g.lr.has_value());
+            AI_CHECK(g.weight_decay.has_value());
+            if (g.lr.has_value()) {
+                snap.group_lrs.push_back(*g.lr);
+            }
+            if (g.weight_decay.has_value()) {
+                snap.group_wds.push_back(*g.weight_decay);
+            }
         }
     }
     if (sched != nullptr) {
@@ -406,11 +412,11 @@ void assert_snapshot_unchanged(const StateSnapshot& snap,
         AI_CHECK_MSG(float_bitwise_equal(opt->lr(), snap.opt_lr), context);
         AI_CHECK_MSG(opt->param_groups().size() == snap.group_lrs.size(), context);
         for (std::size_t i = 0; i < snap.group_lrs.size(); ++i) {
-            AI_CHECK_MSG(float_bitwise_equal(*opt->param_groups()[i].lr, snap.group_lrs[i]),
-                         context);
-            AI_CHECK_MSG(
-                float_bitwise_equal(*opt->param_groups()[i].weight_decay, snap.group_wds[i]),
-                context);
+            const auto& group_lr = opt->param_groups()[i].lr;
+            const auto& group_wd = opt->param_groups()[i].weight_decay;
+            AI_CHECK_MSG(group_lr.has_value() && group_wd.has_value(), context);
+            AI_CHECK_MSG(float_bitwise_equal(group_lr.value_or(-1.0f), snap.group_lrs[i]), context);
+            AI_CHECK_MSG(float_bitwise_equal(group_wd.value_or(-1.0f), snap.group_wds[i]), context);
         }
     }
     if (sched != nullptr) {
@@ -858,6 +864,52 @@ void test_truncation_bitflips_and_trailing_garbage(const fs::path& dir) {
                                                 "NaN optimizer lr must throw even with valid CRC");
         AI_CHECK_MSG(float_bitwise_equal(sgd.lr(), 0.1f),
                      "NaN optimizer lr must leave optimizer unchanged");
+
+        // Same corrupt optimizer hyperparameter must also be rejected when optimizer == nullptr
+        const ai::Tensor orig_w = lin.weight().data.clone();
+        ai::test::expect_throws<std::runtime_error>(
+            [&]() { ai::io::load_checkpoint(p, lin, nullptr, nullptr); },
+            "NaN optimizer lr must throw even when optimizer pointer is nullptr");
+        AI_CHECK_MSG(tensors_bitwise_equal(lin.weight().data, orig_w),
+                     "NaN optimizer lr with nullptr optimizer must leave model unchanged");
+    }
+
+    // Corrupt scheduler hyperparameter (negative min_lr) rejected even when scheduler == nullptr
+    {
+        ai::Linear lin(2, 2, ai::InitStrategy::Xavier, 5U, false);
+        ai::SGD sgd(lin.parameters(), 0.1f);
+        ai::CosineAnnealingLR sched(sgd, 8U, 0.02f);
+        const fs::path p = dir / "neg_min_lr.aicp";
+        ai::io::save_checkpoint(p, lin, &sgd, &sched);
+        auto bytes = read_file_bytes(p);
+        // Locate 0.02f (min_lr) in the scheduler section near the end of payload and make it
+        // negative
+        const std::uint32_t target_bits = std::bit_cast<std::uint32_t>(0.02f);
+        const std::uint32_t neg_bits = std::bit_cast<std::uint32_t>(-0.02f);
+        bool patched = false;
+        for (std::size_t i = bytes.size() - 4U; i >= 28U; --i) {
+            const std::size_t off = i - 4U;
+            const std::uint32_t w = static_cast<std::uint32_t>(bytes[off]) |
+                                    (static_cast<std::uint32_t>(bytes[off + 1]) << 8U) |
+                                    (static_cast<std::uint32_t>(bytes[off + 2]) << 16U) |
+                                    (static_cast<std::uint32_t>(bytes[off + 3]) << 24U);
+            if (w == target_bits) {
+                write_u32_le(bytes, off, neg_bits);
+                patched = true;
+                break;
+            }
+        }
+        AI_CHECK_MSG(patched, "failed to locate min_lr float in test checkpoint");
+        const std::uint32_t new_crc = compute_crc32(bytes, bytes.size() - 4U);
+        write_u32_le(bytes, bytes.size() - 4U, new_crc);
+        write_file_bytes(p, bytes);
+
+        const ai::Tensor orig_w = lin.weight().data.clone();
+        ai::test::expect_throws<std::runtime_error>(
+            [&]() { ai::io::load_checkpoint(p, lin, nullptr, nullptr); },
+            "negative scheduler min_lr must throw even when scheduler pointer is nullptr");
+        AI_CHECK_MSG(tensors_bitwise_equal(lin.weight().data, orig_w),
+                     "negative scheduler min_lr with nullptr scheduler must leave model unchanged");
     }
 
     // Missing buffer key against StatefulNet
@@ -1089,6 +1141,94 @@ void test_read_checkpoint_metadata(const fs::path& dir) {
         ai::test::expect_throws<std::runtime_error>(
             [&]() { static_cast<void>(ai::io::read_checkpoint_metadata(dir)); },
             "read_checkpoint_metadata must reject directory path");
+    }
+
+    // 4. Valid-CRC32 semantic metadata rejections, flags == 0 (accepted per AICP v1), and
+    // unknown flags rejection.
+    {
+        const auto expect_meta_err = [&](const std::vector<std::uint8_t>& frame,
+                                         const char* name,
+                                         const char* expected_substr,
+                                         const char* msg) {
+            const fs::path p = dir / name;
+            write_file_bytes(p, frame);
+            bool matched = false;
+            try {
+                static_cast<void>(ai::io::read_checkpoint_metadata(p));
+            } catch (const std::runtime_error& err) {
+                matched = (std::string(err.what()).find(expected_substr) != std::string::npos);
+            }
+            AI_CHECK_MSG(matched, msg);
+        };
+
+        // Valid CRC32 with duplicate metadata keys.
+        std::vector<std::uint8_t> dup_payload;
+        append_u32_le(dup_payload, 2U);
+        append_str(dup_payload, "dup");
+        append_str(dup_payload, "a");
+        append_str(dup_payload, "dup");
+        append_str(dup_payload, "b");
+        append_u32_le(dup_payload, 0U);
+        expect_meta_err(build_aicp_frame(1, kFlagHasCrc32, kSecMetadata | kSecParams, dup_payload),
+                        "meta_dup.aicp",
+                        "duplicate metadata key",
+                        "read_checkpoint_metadata must reject duplicate metadata keys");
+
+        // Valid CRC32 with overflowed meta_count (0xFFFFFFFF).
+        std::vector<std::uint8_t> overflow_payload;
+        append_u32_le(overflow_payload, 0xFFFFFFFFU);
+        expect_meta_err(
+            build_aicp_frame(1, kFlagHasCrc32, kSecMetadata | kSecParams, overflow_payload),
+            "meta_count_overflow.aicp",
+            "exceeds remaining payload",
+            "read_checkpoint_metadata must reject overflowed meta_count");
+
+        // Valid CRC32 with meta_count exceeding remaining payload bytes.
+        std::vector<std::uint8_t> short_payload;
+        append_u32_le(short_payload, 3U);
+        append_str(short_payload, "k");
+        append_str(short_payload, "v");
+        append_u32_le(short_payload, 0U);
+        expect_meta_err(
+            build_aicp_frame(1, kFlagHasCrc32, kSecMetadata | kSecParams, short_payload),
+            "meta_count_too_large.aicp",
+            "exceeds remaining payload",
+            "read_checkpoint_metadata must reject meta_count inconsistent with payload size");
+
+        // Valid CRC32 where meta_count passes remaining / 8 check but payload truncates entry 2.
+        std::vector<std::uint8_t> trunc_entry_payload;
+        append_u32_le(trunc_entry_payload, 2U);
+        append_str(trunc_entry_payload, "only");
+        append_str(trunc_entry_payload, "one!");
+        expect_meta_err(
+            build_aicp_frame(1, kFlagHasCrc32, kSecMetadata | kSecParams, trunc_entry_payload),
+            "meta_trunc_entry.aicp",
+            "Unexpected end of checkpoint",
+            "read_checkpoint_metadata must reject truncated metadata entry");
+
+        // Per AICP v1 spec and core/src/serialization.cpp, flags == 0 (no CRC32 trailer) is valid
+        // on read, while any bit outside kFlagHasCrc32 is rejected.
+        std::vector<std::uint8_t> ok_payload;
+        append_u32_le(ok_payload, 1U);
+        append_str(ok_payload, "arch");
+        append_str(ok_payload, "gpt");
+        append_u32_le(ok_payload, 0U);
+        const fs::path no_crc_path = dir / "meta_flags_zero.aicp";
+        write_file_bytes(no_crc_path,
+                         build_aicp_frame(1, 0U, kSecMetadata | kSecParams, ok_payload));
+        const ai::io::Metadata no_crc_meta = ai::io::read_checkpoint_metadata(no_crc_path);
+        AI_CHECK_MSG(no_crc_meta == (ai::io::Metadata{{"arch", "gpt"}}),
+                     "flags == 0 metadata checkpoint without CRC32 must load cleanly per AICP v1");
+
+        expect_meta_err(build_aicp_frame(1, 1U, kSecMetadata | kSecParams, ok_payload),
+                        "meta_bad_flag_bit0.aicp",
+                        "unsupported flags",
+                        "read_checkpoint_metadata must reject unsupported flags bit 0");
+        expect_meta_err(
+            build_aicp_frame(1, kFlagHasCrc32 | (1U << 2U), kSecMetadata | kSecParams, ok_payload),
+            "meta_bad_flag_bit2.aicp",
+            "unsupported flags",
+            "read_checkpoint_metadata must reject unsupported flags bit 2");
     }
 }
 

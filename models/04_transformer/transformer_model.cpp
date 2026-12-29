@@ -53,11 +53,6 @@ constexpr float kDefaultRopeBase = 10000.0f;
     return ffn == ai::FFNType::GELU || ffn == ai::FFNType::SwiGLU;
 }
 
-[[nodiscard]] bool ends_with(const std::string& text, const std::string& suffix) noexcept {
-    return text.size() >= suffix.size() &&
-           text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
-}
-
 [[nodiscard]] TransformerConfig resolve_config(const TransformerConfig& raw) {
     validate_config(raw);
     TransformerConfig resolved = raw;
@@ -230,26 +225,6 @@ std::string_view to_string(PositionalType pos) noexcept {
     return "unknown";
 }
 
-std::string_view to_string(ai::NormType norm) noexcept {
-    switch (norm) {
-        case ai::NormType::LayerNorm:
-            return "layernorm";
-        case ai::NormType::RMSNorm:
-            return "rmsnorm";
-    }
-    return "unknown";
-}
-
-std::string_view to_string(ai::FFNType ffn) noexcept {
-    switch (ffn) {
-        case ai::FFNType::GELU:
-            return "gelu";
-        case ai::FFNType::SwiGLU:
-            return "swiglu";
-    }
-    return "unknown";
-}
-
 void validate_config(const TransformerConfig& config) {
     if (!is_valid_arch(config.arch)) {
         throw std::invalid_argument("Invalid TransformerArch enumerator");
@@ -307,38 +282,6 @@ void validate_config(const TransformerConfig& config) {
     if (!std::isfinite(config.dropout) || config.dropout < 0.0f || config.dropout >= 1.0f) {
         throw std::invalid_argument("TransformerConfig::dropout must be finite and in [0.0, 1.0)");
     }
-}
-
-std::vector<ai::ParamGroup> build_param_groups(ai::Module& model, float weight_decay) {
-    if (!std::isfinite(weight_decay) || weight_decay < 0.0f) {
-        throw std::invalid_argument("build_param_groups weight_decay must be finite and >= 0.0");
-    }
-    const std::vector<ai::NamedParameter> named =
-        ai::collect_unique_named_parameters(model.named_parameters());
-
-    std::vector<ai::Parameter*> decay_params;
-    std::vector<ai::Parameter*> no_decay_params;
-    decay_params.reserve(named.size());
-    no_decay_params.reserve(named.size());
-
-    for (const auto& [name, ptr] : named) {
-        const bool is_bias = (name == "bias") || ends_with(name, ".bias");
-        const bool is_1d = (ptr->data.rank() == 1);
-        if (is_bias || is_1d) {
-            no_decay_params.push_back(ptr);
-        } else {
-            decay_params.push_back(ptr);
-        }
-    }
-
-    std::vector<ai::ParamGroup> groups;
-    if (!decay_params.empty()) {
-        groups.push_back(ai::ParamGroup{std::move(decay_params), std::nullopt, weight_decay});
-    }
-    if (!no_decay_params.empty()) {
-        groups.push_back(ai::ParamGroup{std::move(no_decay_params), std::nullopt, 0.0f});
-    }
-    return groups;
 }
 
 std::size_t count_parameters(ai::Module& model) {

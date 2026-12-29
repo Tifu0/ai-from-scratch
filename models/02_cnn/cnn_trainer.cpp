@@ -81,19 +81,22 @@ CNNTrainResult train_cnn(ai::Sequential& model,
             metrics.val_metrics.has_value() ? metrics.val_metrics->loss : metrics.train_loss;
         const int cumulative_epoch = options.start_epoch + metrics.epoch;
 
-        if (std::isfinite(monitored_loss) && monitored_loss < result.best_loss) {
-            result.best_loss = monitored_loss;
+        if (ai::models::maybe_save_best(model,
+                                        optimizer,
+                                        scheduler,
+                                        options.save_checkpoint_path,
+                                        monitored_loss,
+                                        result.best_loss,
+                                        result.saved_checkpoint,
+                                        [&](float best_loss) {
+                                            ai::io::Metadata meta = options.checkpoint_metadata;
+                                            meta["epoch"] = std::to_string(cumulative_epoch);
+                                            meta["best_loss"] =
+                                                ai::models::format_float_roundtrip(best_loss);
+                                            meta["best_metric"] = best_metric_name;
+                                            return meta;
+                                        })) {
             result.best_epoch = cumulative_epoch;
-
-            if (options.save_checkpoint_path.has_value()) {
-                ai::io::Metadata meta = options.checkpoint_metadata;
-                meta["epoch"] = std::to_string(cumulative_epoch);
-                meta["best_loss"] = ai::models::format_float_roundtrip(result.best_loss);
-                meta["best_metric"] = best_metric_name;
-                ai::io::save_checkpoint(
-                    *options.save_checkpoint_path, model, &optimizer, scheduler, meta);
-                result.saved_checkpoint = true;
-            }
         }
 
         if (on_epoch) {

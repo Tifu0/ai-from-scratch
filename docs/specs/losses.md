@@ -15,7 +15,7 @@
   - Mean Squared Error loss (`ai::MSELoss`) over continuous prediction and target matrices.
   - Dynamic batch/feature shape adaptation across consecutive `forward()` calls and exception-safe state preservation on invalid inputs.
 - **Out of scope:**
-  - Inheriting from `ai::Module` (losses follow a `(prediction, target) -> float` contract rather than `MatrixXf -> MatrixXf`).
+  - Inheriting from `ai::Module` (losses follow a `(prediction, target) -> float` contract rather than `Tensor -> Tensor`).
   - Per-class weights or `Reduction::None` (per-sample vector losses).
   - Optimizer coupling or parameter updates.
 

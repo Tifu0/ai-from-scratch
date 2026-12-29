@@ -60,6 +60,7 @@ struct SchedulerSnapshot {
 
 struct CheckpointAccess {
     [[nodiscard]] static OptimizerSnapshot snapshot_optimizer(const Optimizer& optimizer);
+    static void validate_optimizer_snapshot_domain(const OptimizerSnapshot& snapshot);
     static void validate_optimizer_snapshot(const Optimizer& target,
                                             const OptimizerSnapshot& snapshot);
     static void commit_optimizer_snapshot(Optimizer& target, OptimizerSnapshot&& snapshot) noexcept;
@@ -67,6 +68,7 @@ struct CheckpointAccess {
     [[nodiscard]] static const Optimizer& scheduler_optimizer(
         const LRScheduler& scheduler) noexcept;
     [[nodiscard]] static SchedulerSnapshot snapshot_scheduler(const LRScheduler& scheduler);
+    static void validate_scheduler_snapshot_domain(const SchedulerSnapshot& snapshot);
     static void validate_scheduler_snapshot(const LRScheduler& target,
                                             const SchedulerSnapshot& snapshot,
                                             const Optimizer* effective_optimizer);

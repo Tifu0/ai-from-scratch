@@ -2,6 +2,7 @@
 
 #include "binary_io.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -31,7 +32,8 @@ constexpr std::size_t kByteAlphabetSize = 256U;
 constexpr std::size_t kMaxVocabSize =
     static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
 // Bounds reconstructed merge token bytes on load to defeat exponential merge bombs.
-constexpr std::size_t kMaxLoadedVocabBytes = 256U * 1024U * 1024U;
+constexpr std::size_t kMaxLoadedVocabBytes =
+    std::size_t{256} * std::size_t{1024} * std::size_t{1024};
 constexpr std::size_t kNoneIndex = std::numeric_limits<std::size_t>::max();
 
 [[nodiscard]] constexpr std::uint64_t pack_pair(std::int32_t left, std::int32_t right) noexcept {
@@ -144,14 +146,30 @@ void BPETokenizer::train(std::string_view text, std::size_t vocab_size, std::siz
     }
 
     const std::size_t max_merges = vocab_size - base_size;
-    std::vector<std::string> new_vocab;
-    populate_base_vocab(special_tokens_, new_vocab, vocab_size);
-    std::vector<MergePair> new_merges;
-    new_merges.reserve(max_merges);
-    std::unordered_map<std::uint64_t, std::int32_t> new_pair_to_rank;
-    new_pair_to_rank.reserve(max_merges);
+    // Every merge requires at least one pair reaching min_frequency, so (text.size() - 1) must
+    // be >= min_frequency and each merge shrinks the sequence by at least ceil(min_frequency / 2).
+    const bool can_merge =
+        max_merges > 0U && text.size() >= 2U && (text.size() - 1U) >= min_frequency;
+    if (!can_merge) {
+        std::vector<std::string> new_vocab;
+        populate_base_vocab(special_tokens_, new_vocab, base_size);
+        vocab_ = std::move(new_vocab);
+        merges_.clear();
+        pair_to_rank_.clear();
+        return;
+    }
 
-    if (max_merges > 0U && text.size() >= 2U) {
+    const std::size_t min_len_drop = (min_frequency / 2U) + (min_frequency & 1U);
+    const std::size_t merge_upper_bound =
+        std::min(max_merges, 1U + (text.size() - 1U - min_frequency) / min_len_drop);
+    std::vector<std::string> new_vocab;
+    populate_base_vocab(special_tokens_, new_vocab, base_size + merge_upper_bound);
+    std::vector<MergePair> new_merges;
+    new_merges.reserve(merge_upper_bound);
+    std::unordered_map<std::uint64_t, std::int32_t> new_pair_to_rank;
+    new_pair_to_rank.reserve(merge_upper_bound);
+
+    {
         const std::size_t special_count = special_tokens_.size();
         std::vector<std::int32_t> tokens;
         tokens.reserve(text.size());

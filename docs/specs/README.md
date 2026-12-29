@@ -53,7 +53,7 @@ Concise summary of the feature goal, `core/` vs `models/` boundaries, and non-go
 Exact C++20 namespaces, classes, structs, and method responsibilities (`Parameter`, `Module`, `Optimizer`, loaders, etc.) described concisely without code snippets.
 
 ## 3. Tensor / Matrix Shapes & Memory Layout
-Input, output, parameter, and gradient dimensions for batched execution (for example, `(B, D_in)` -> `(B, D_out)` using `Eigen::MatrixXf`), plus ownership/view lifetimes.
+Input, output, parameter, and gradient dimensions for batched execution (for example, `(B, D_in)` -> `(B, D_out)` using `ai::Tensor`), plus ownership/view lifetimes.
 
 ## 4. Mathematical Formulation & Numerical Invariants
 - **Forward pass:** Exact equations.

@@ -193,6 +193,26 @@ void eval_swiglu_backward_in_place(const Tensor& g, const Tensor& u, Tensor& d_h
 
 }  // namespace
 
+std::string_view to_string(NormType norm) noexcept {
+    switch (norm) {
+        case NormType::LayerNorm:
+            return "layernorm";
+        case NormType::RMSNorm:
+            return "rmsnorm";
+    }
+    return "unknown";
+}
+
+std::string_view to_string(FFNType ffn) noexcept {
+    switch (ffn) {
+        case FFNType::GELU:
+            return "gelu";
+        case FFNType::SwiGLU:
+            return "swiglu";
+    }
+    return "unknown";
+}
+
 FeedForward::FeedForward(Eigen::Index d_model,
                          Eigen::Index d_ff,
                          std::uint32_t seed,
@@ -237,6 +257,10 @@ Tensor FeedForward::backward(const Tensor& grad_output) {
         d_h = dropout_.backward(d_h);
     }
     return fc1_.backward(act_.backward(d_h));
+}
+
+void FeedForward::clear_cache() noexcept {
+    cached_shape_ = TensorShape{};
 }
 
 std::vector<Parameter*> FeedForward::parameters() {

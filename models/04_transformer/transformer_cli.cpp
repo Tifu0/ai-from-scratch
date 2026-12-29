@@ -6,9 +6,6 @@
 #include "transformer_cli.hpp"
 #include "cli_utils.hpp"
 
-#include <cmath>
-#include <cstdint>
-#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -16,23 +13,6 @@
 
 namespace ai::transformer {
 namespace {
-
-ai::models::TaskType parse_task(std::string_view text) {
-    if (text == "reverse") {
-        return ai::models::TaskType::Reverse;
-    }
-    if (text == "sort") {
-        return ai::models::TaskType::Sort;
-    }
-    if (text == "add") {
-        return ai::models::TaskType::Add;
-    }
-    if (text == "file") {
-        return ai::models::TaskType::File;
-    }
-    throw std::invalid_argument("Invalid --task '" + std::string(text) +
-                                "' (expected reverse|sort|add|file)");
-}
 
 TransformerArch parse_arch(std::string_view text) {
     if (text == "encoder_decoder") {
@@ -45,17 +25,6 @@ TransformerArch parse_arch(std::string_view text) {
                                 "' (expected encoder_decoder|decoder_only)");
 }
 
-ai::NormType parse_norm(std::string_view text) {
-    if (text == "layernorm") {
-        return ai::NormType::LayerNorm;
-    }
-    if (text == "rmsnorm") {
-        return ai::NormType::RMSNorm;
-    }
-    throw std::invalid_argument("Invalid --norm '" + std::string(text) +
-                                "' (expected layernorm|rmsnorm)");
-}
-
 PositionalType parse_pos(std::string_view text) {
     if (text == "sinusoidal") {
         return PositionalType::Sinusoidal;
@@ -65,16 +34,6 @@ PositionalType parse_pos(std::string_view text) {
     }
     throw std::invalid_argument("Invalid --pos '" + std::string(text) +
                                 "' (expected sinusoidal|rope)");
-}
-
-ai::FFNType parse_ffn(std::string_view text) {
-    if (text == "gelu") {
-        return ai::FFNType::GELU;
-    }
-    if (text == "swiglu") {
-        return ai::FFNType::SwiGLU;
-    }
-    throw std::invalid_argument("Invalid --ffn '" + std::string(text) + "' (expected gelu|swiglu)");
 }
 
 }  // namespace
@@ -94,25 +53,21 @@ CLIConfig parse_args(int argc, char* argv[]) {
         if (arg == "-h" || arg == "--help") {
             config.show_help = true;
         } else if (arg == "--task") {
-            config.task = parse_task(ai::models::require_value(i, argc, argv, arg));
+            config.task = ai::models::parse_task(ai::models::require_value(i, argc, argv, arg));
         } else if (arg == "--data-file") {
             config.data_file = ai::models::parse_non_empty_path(
                 ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--arch") {
             config.arch = parse_arch(ai::models::require_value(i, argc, argv, arg));
         } else if (arg == "--norm") {
-            config.norm = parse_norm(ai::models::require_value(i, argc, argv, arg));
+            config.norm = ai::models::parse_norm(ai::models::require_value(i, argc, argv, arg));
         } else if (arg == "--pos") {
             config.pos = parse_pos(ai::models::require_value(i, argc, argv, arg));
         } else if (arg == "--ffn") {
-            config.ffn = parse_ffn(ai::models::require_value(i, argc, argv, arg));
+            config.ffn = ai::models::parse_ffn(ai::models::require_value(i, argc, argv, arg));
         } else if (arg == "--layers") {
-            const std::int64_t layers = ai::models::parse_integer<std::int64_t>(
-                ai::models::require_value(i, argc, argv, arg), arg);
-            if (layers <= 0) {
-                throw std::invalid_argument("--layers must be > 0");
-            }
-            config.n_layers = static_cast<std::size_t>(layers);
+            config.n_layers =
+                ai::models::parse_positive_size(ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--heads") {
             config.n_heads = ai::models::parse_positive_index(
                 ai::models::require_value(i, argc, argv, arg), arg);
@@ -130,19 +85,11 @@ CLIConfig parse_args(int argc, char* argv[]) {
             config.d_ff = ai::models::parse_positive_index(
                 ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--dropout") {
-            const float p =
-                ai::models::parse_float(ai::models::require_value(i, argc, argv, arg), arg);
-            if (!std::isfinite(p) || p < 0.0f || p >= 1.0f) {
-                throw std::invalid_argument("--dropout must be finite and in [0.0, 1.0)");
-            }
-            config.dropout = p;
+            config.dropout = ai::models::parse_unit_interval_open_right(
+                ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--epochs") {
-            const int epochs =
-                ai::models::parse_integer<int>(ai::models::require_value(i, argc, argv, arg), arg);
-            if (epochs <= 0) {
-                throw std::invalid_argument("--epochs must be > 0");
-            }
-            config.epochs = epochs;
+            config.epochs =
+                ai::models::parse_positive_int(ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--batch-size") {
             config.batch_size = ai::models::parse_positive_index(
                 ai::models::require_value(i, argc, argv, arg), arg);
@@ -155,19 +102,11 @@ CLIConfig parse_args(int argc, char* argv[]) {
                 ai::models::require_value(i, argc, argv, arg), arg);
             config.weight_decay_explicit = true;
         } else if (arg == "--warmup-steps") {
-            const std::int64_t steps = ai::models::parse_integer<std::int64_t>(
-                ai::models::require_value(i, argc, argv, arg), arg);
-            if (steps < 0) {
-                throw std::invalid_argument("--warmup-steps must be >= 0");
-            }
-            config.warmup_steps = static_cast<std::size_t>(steps);
+            config.warmup_steps =
+                ai::models::parse_nonneg_size(ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--clip-norm") {
-            const float value =
-                ai::models::parse_float(ai::models::require_value(i, argc, argv, arg), arg);
-            if (!std::isfinite(value) || value <= 0.0f) {
-                throw std::invalid_argument("--clip-norm must be finite and > 0.0");
-            }
-            config.clip_norm = value;
+            config.clip_norm = ai::models::parse_positive_float(
+                ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--save-checkpoint") {
             config.save_checkpoint_path = ai::models::parse_non_empty_path(
                 ai::models::require_value(i, argc, argv, arg), arg);
@@ -175,13 +114,8 @@ CLIConfig parse_args(int argc, char* argv[]) {
             config.resume_path = ai::models::parse_non_empty_path(
                 ai::models::require_value(i, argc, argv, arg), arg);
         } else if (arg == "--seed") {
-            const std::int64_t seed = ai::models::parse_integer<std::int64_t>(
-                ai::models::require_value(i, argc, argv, arg), arg);
-            if (seed < 0 ||
-                seed > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max())) {
-                throw std::invalid_argument("--seed must be in [0, UINT32_MAX]");
-            }
-            config.seed = static_cast<std::uint32_t>(seed);
+            config.seed =
+                ai::models::parse_u32_seed(ai::models::require_value(i, argc, argv, arg), arg);
         } else {
             throw std::invalid_argument("Unknown or unexpected argument: " + std::string(arg));
         }

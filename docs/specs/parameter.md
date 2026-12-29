@@ -18,7 +18,7 @@ Namespace: `ai` | Type: `struct Parameter`
 - **Construction decisions:**
   - Default constructor: creates an empty rank-0 parameter (`empty() == true`, `numel() == 0`).
   - Sized constructor `explicit Parameter(const TensorShape& shape)`: allocates zero-initialized contiguous Row-Major `data` and `grad` of shape `shape` (must satisfy `!shape.empty()`).
-  - Initial-data constructor `explicit Parameter(Tensor initial_data)`: validates `!initial_data.empty()` and clones/materializes `initial_data` into an exclusive contiguous Row-Major `data` tensor (preventing unintended aliasing with external views), allocating a matching zero-initialized contiguous `grad`.
+  - Initial-data constructor `explicit Parameter(const Tensor& initial_data)`: validates `!initial_data.empty()` and clones/materializes `initial_data` into an exclusive contiguous Row-Major `data` tensor (preventing unintended aliasing with external views), allocating a matching zero-initialized contiguous `grad`.
 - **Queries (`const noexcept`):** `shape()`, `rank()`, `numel()`, `empty()`, and `shapes_match()` (`data.shape() == grad.shape()`).
 - **Gradient operations:**
   - `zero_grad()`: resets `grad` to `0.0f` in place when `shapes_match()` holds and `grad` is contiguous and exclusively owned; if `grad` dimensions or contiguity were altered externally, reallocates `grad` as zero-initialized contiguous storage matching `data.shape()`.

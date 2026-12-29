@@ -43,7 +43,7 @@ using EpochCallback = ai::EpochCallback;
 /**
  * @brief Supported per-epoch learning-rate scheduler policies for Stage 2 CNN training.
  */
-enum class SchedulerType {
+enum class SchedulerType : std::uint8_t {
     None,    ///< Constant learning rate (no scheduler attached).
     Cosine,  ///< Half-cosine decay via ai::CosineAnnealingLR down to 0.0f over total epochs.
     Step  ///< Multiplicative step decay via ai::StepLR (gamma = 0.1f, step_size = max(1, epochs / 3)).
@@ -60,8 +60,7 @@ enum class SchedulerType {
  * @brief Options governing Stage 2 CNN training, scheduling, and best-model checkpointing.
  */
 struct CNNTrainOptions {
-    TrainConfig train;                             ///< Core ai::fit training hyperparameters.
-    SchedulerType scheduler{SchedulerType::None};  ///< Scheduler policy metadata label.
+    TrainConfig train;  ///< Core ai::fit training hyperparameters.
     std::optional<std::filesystem::path>
         save_checkpoint_path;              ///< Optional atomic AICP v1 output path.
     int start_epoch{0};                    ///< Completed epochs prior to this run (>= 0).

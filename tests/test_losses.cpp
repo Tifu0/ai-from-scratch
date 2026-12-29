@@ -586,7 +586,7 @@ void test_error_handling() {
     check_classification_error_handling<ai::NLLLoss>();
     check_classification_error_handling<ai::CrossEntropyLoss>();
 
-    const auto bad_reduction = static_cast<ai::Reduction>(-1);
+    const auto bad_reduction = static_cast<ai::Reduction>(255);
     ai::test::expect_throws<std::invalid_argument>(
         [&]() { ai::MSELoss bad(bad_reduction); },
         "MSELoss with invalid Reduction enum must throw std::invalid_argument");

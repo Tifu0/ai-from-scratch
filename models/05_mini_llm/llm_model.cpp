@@ -37,11 +37,6 @@ constexpr float kRMSNormEps = 1e-6f;
     return ffn == ai::FFNType::GELU || ffn == ai::FFNType::SwiGLU;
 }
 
-[[nodiscard]] bool ends_with(const std::string& text, const std::string& suffix) noexcept {
-    return text.size() >= suffix.size() &&
-           text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
-}
-
 [[nodiscard]] float norm_eps_for(ai::NormType norm_type) noexcept {
     return (norm_type == ai::NormType::LayerNorm) ? kLayerNormEps : kRMSNormEps;
 }
@@ -145,26 +140,6 @@ void append_ptrs(std::vector<ai::Parameter*>& out, const std::vector<ai::Paramet
 
 }  // namespace
 
-std::string_view to_string(ai::NormType norm) noexcept {
-    switch (norm) {
-        case ai::NormType::LayerNorm:
-            return "layernorm";
-        case ai::NormType::RMSNorm:
-            return "rmsnorm";
-    }
-    return "unknown";
-}
-
-std::string_view to_string(ai::FFNType ffn) noexcept {
-    switch (ffn) {
-        case ai::FFNType::GELU:
-            return "gelu";
-        case ai::FFNType::SwiGLU:
-            return "swiglu";
-    }
-    return "unknown";
-}
-
 Eigen::Index default_d_ff(Eigen::Index d_model, ai::FFNType ffn_type) {
     if (d_model <= 0) {
         throw std::invalid_argument("default_d_ff requires d_model > 0");
@@ -194,8 +169,9 @@ void validate_config(const MiniLLMConfig& config) {
     if (!is_valid_ffn(config.ffn_type)) {
         throw std::invalid_argument("Invalid FFNType enumerator");
     }
-    if (config.vocab_size <= 0) {
-        throw std::invalid_argument("MiniLLMConfig::vocab_size must be > 0");
+    if (config.vocab_size <= 0 ||
+        config.vocab_size > static_cast<Eigen::Index>(std::numeric_limits<std::int32_t>::max())) {
+        throw std::invalid_argument("MiniLLMConfig::vocab_size must be in [1, INT32_MAX]");
     }
     if (config.d_model <= 0) {
         throw std::invalid_argument("MiniLLMConfig::d_model must be > 0");
@@ -235,38 +211,6 @@ void validate_config(const MiniLLMConfig& config) {
     if (!std::isfinite(config.rope_base) || config.rope_base <= 1.0f) {
         throw std::invalid_argument("MiniLLMConfig::rope_base must be finite and > 1.0");
     }
-}
-
-std::vector<ai::ParamGroup> build_param_groups(ai::Module& model, float weight_decay) {
-    if (!std::isfinite(weight_decay) || weight_decay < 0.0f) {
-        throw std::invalid_argument("build_param_groups weight_decay must be finite and >= 0.0");
-    }
-    const std::vector<ai::NamedParameter> named =
-        ai::collect_unique_named_parameters(model.named_parameters());
-
-    std::vector<ai::Parameter*> decay_params;
-    std::vector<ai::Parameter*> no_decay_params;
-    decay_params.reserve(named.size());
-    no_decay_params.reserve(named.size());
-
-    for (const auto& [name, ptr] : named) {
-        const bool is_bias = (name == "bias") || ends_with(name, ".bias");
-        const bool is_1d = (ptr->data.rank() == 1);
-        if (is_bias || is_1d) {
-            no_decay_params.push_back(ptr);
-        } else {
-            decay_params.push_back(ptr);
-        }
-    }
-
-    std::vector<ai::ParamGroup> groups;
-    if (!decay_params.empty()) {
-        groups.push_back(ai::ParamGroup{std::move(decay_params), std::nullopt, weight_decay});
-    }
-    if (!no_decay_params.empty()) {
-        groups.push_back(ai::ParamGroup{std::move(no_decay_params), std::nullopt, 0.0f});
-    }
-    return groups;
 }
 
 struct MiniLLM::Impl {
@@ -386,6 +330,10 @@ void MiniLLM::backward_tokens(const ai::Tensor& grad_logits) {
 ai::Tensor MiniLLM::forward_cached(const ai::IntTensor& input_ids, ai::KVCache& kv_cache) {
     if (ai::is_grad_enabled()) {
         throw std::logic_error("MiniLLM::forward_cached requires an active NoGradGuard");
+    }
+    if (is_training()) {
+        throw std::logic_error(
+            "MiniLLM::forward_cached requires evaluation mode (set_training(false))");
     }
     validate_tied_weight(
         impl_->tied_weight, impl_->cfg.vocab_size, impl_->cfg.d_model, "MiniLLM::forward_cached");

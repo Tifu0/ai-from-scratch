@@ -91,33 +91,6 @@ CausalBatchTensors collate_causal_batch(const std::vector<CausalDatasetPair>& pa
     };
 }
 
-void maybe_save_best(ai::Module& model,
-                     const ai::Optimizer& optimizer,
-                     const ai::LRScheduler* scheduler,
-                     const TransformerTrainOptions& options,
-                     const TransformerEpochMetrics& metrics,
-                     float monitored_loss,
-                     float& best_loss,
-                     int& best_epoch,
-                     bool& saved_checkpoint) {
-    if (!std::isfinite(monitored_loss) || !(monitored_loss < best_loss)) {
-        return;
-    }
-    best_loss = monitored_loss;
-    best_epoch = metrics.epoch;
-    if (!options.save_checkpoint_path.has_value()) {
-        return;
-    }
-    ai::io::Metadata meta = options.checkpoint_metadata;
-    meta["epoch"] = std::to_string(metrics.epoch);
-    meta["best_loss"] = ai::models::format_float_roundtrip(best_loss);
-    if (metrics.val_exact_match.has_value()) {
-        meta["best_metric"] = ai::models::format_float_roundtrip(*metrics.val_exact_match);
-    }
-    ai::io::save_checkpoint(*options.save_checkpoint_path, model, &optimizer, scheduler, meta);
-    saved_checkpoint = true;
-}
-
 }  // namespace
 
 std::vector<CausalDatasetPair> build_causal_samples(const ai::SequenceDataset& dataset) {
@@ -364,15 +337,22 @@ TransformerTrainResult train_encoder_decoder(EncoderDecoderTransformer& model,
         metrics.elapsed_seconds = std::chrono::duration<double>(epoch_t1 - epoch_t0).count();
 
         const float monitored = metrics.val_loss.value_or(metrics.train_loss);
-        maybe_save_best(model,
-                        optimizer,
-                        scheduler,
-                        options,
-                        metrics,
-                        monitored,
-                        result.best_loss,
-                        result.best_epoch,
-                        result.saved_checkpoint);
+        if (ai::models::maybe_save_best(model,
+                                        optimizer,
+                                        scheduler,
+                                        options.save_checkpoint_path,
+                                        monitored,
+                                        result.best_loss,
+                                        result.saved_checkpoint,
+                                        [&](float best_loss) {
+                                            return ai::models::build_epoch_checkpoint_metadata(
+                                                options.checkpoint_metadata,
+                                                metrics.epoch,
+                                                best_loss,
+                                                metrics.val_exact_match);
+                                        })) {
+            result.best_epoch = metrics.epoch;
+        }
         result.history.push_back(metrics);
         if (on_epoch) {
             on_epoch(metrics);
@@ -489,15 +469,22 @@ TransformerTrainResult train_decoder_only(DecoderOnlyTransformer& model,
         metrics.elapsed_seconds = std::chrono::duration<double>(epoch_t1 - epoch_t0).count();
 
         const float monitored = metrics.val_loss.value_or(metrics.train_loss);
-        maybe_save_best(model,
-                        optimizer,
-                        scheduler,
-                        options,
-                        metrics,
-                        monitored,
-                        result.best_loss,
-                        result.best_epoch,
-                        result.saved_checkpoint);
+        if (ai::models::maybe_save_best(model,
+                                        optimizer,
+                                        scheduler,
+                                        options.save_checkpoint_path,
+                                        monitored,
+                                        result.best_loss,
+                                        result.saved_checkpoint,
+                                        [&](float best_loss) {
+                                            return ai::models::build_epoch_checkpoint_metadata(
+                                                options.checkpoint_metadata,
+                                                metrics.epoch,
+                                                best_loss,
+                                                metrics.val_exact_match);
+                                        })) {
+            result.best_epoch = metrics.epoch;
+        }
         result.history.push_back(metrics);
         if (on_epoch) {
             on_epoch(metrics);

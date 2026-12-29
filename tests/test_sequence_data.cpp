@@ -129,6 +129,7 @@ void test_sequence_dataset_and_errors() {
 
     ai::SequenceDataset moved(std::move(ds));
     AI_CHECK(moved.size() == 3);
+    // NOLINTNEXTLINE(bugprone-use-after-move): intentionally verifying moved-from empty invariant.
     AI_CHECK(ds.empty());
 
     ai::test::expect_throws<std::out_of_range>([&] { static_cast<void>(moved.at(3)); },

@@ -231,10 +231,10 @@ private:
  * @brief Multi-Head and Grouped-Query Attention (MHA/GQA) over rank-3 `(B, T, D)` tensors.
  *
  * Uses a single fused `Linear(D, (H + 2 * H_kv) * d_k)` projection for self-attention and
- * separate `q_proj`, `k_proj`, and `v_proj` linear layers for cross-attention. In Phase 4
- * (without a KVCache), self-attention applies @p position_offset to RoPE for both `Q` and `K`
- * and passes `0` as `query_position_offset` to ScaledDotProductAttention, keeping the exact
- * seam ready for Stage 5 KVCache integration.
+ * separate `q_proj`, `k_proj`, and `v_proj` linear layers for cross-attention. Self-attention
+ * supports both full-sequence `forward()` (applying @p position_offset to RoPE for both `Q` and
+ * `K` with relative query offset `0`) and incremental `forward_cached()` backed by `KVCache`
+ * (requiring `NoGradGuard`, evaluation mode, and causal masking).
  *
  * Standalone non-copyable, non-movable class exposing `parameters()`, `named_parameters()`,
  * `zero_grad()`, `set_training()`, and `is_training()`.
@@ -307,7 +307,8 @@ public:
      * @param key_padding_mask Optional IntTensor `(B, pos_offset + T)` with values strictly in
      *        `{0, 1}` (`1` = `<pad>`, `0` = valid).
      * @return Contiguous Row-Major output Tensor of shape `(B, T, embed_dim())`.
-     * @throws std::logic_error If called outside NoGradGuard or when `is_cross_attention()` is true.
+     * @throws std::logic_error If called outside NoGradGuard, while `is_training()` is true, when
+     *         `is_cross_attention()` is true, or when `is_causal()` is false.
      * @throws std::out_of_range If @p layer_idx is out of bounds or RoPE bounds are exceeded.
      * @throws std::invalid_argument If shapes mismatch, cache capacity overflows, or mask is invalid.
      */
@@ -427,7 +428,7 @@ public:
     [[nodiscard]] float attn_dropout() const noexcept;
 
 private:
-    enum class CachedMode { None, Self, Cross };
+    enum class CachedMode : std::uint8_t { None, Self, Cross };
 
     Eigen::Index embed_dim_;
     Eigen::Index n_heads_;

@@ -270,8 +270,8 @@ TensorDataset::TensorDataset(Tensor inputs, IntTensor targets) {
         throw std::invalid_argument(
             "TensorDataset targets leading extent must match inputs sample count");
     }
-    inputs_ = inputs.contiguous();
-    targets_ = targets.contiguous();
+    inputs_ = inputs.is_contiguous() ? std::move(inputs) : inputs.contiguous();
+    targets_ = targets.is_contiguous() ? std::move(targets) : targets.contiguous();
 }
 
 TensorDataset::TensorDataset(TensorDataset&& other) noexcept

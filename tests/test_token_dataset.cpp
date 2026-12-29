@@ -41,9 +41,23 @@ static_assert(std::is_same_v<decltype(ai::TokenBatch::target_ids), ai::IntTensor
               "TokenBatch::target_ids must be ai::IntTensor");
 
 constexpr std::size_t kAitdHeaderBytes = 24U;
+constexpr std::size_t kAitdTrailerBytes = 4U;
 constexpr std::uint32_t kAitdVersion = 1U;
 constexpr std::uint32_t kDtypeUInt16 = 1U;
 constexpr std::uint32_t kDtypeUInt32 = 2U;
+
+[[nodiscard]] std::uint32_t compute_crc32(const std::vector<std::uint8_t>& bytes,
+                                          std::size_t length) noexcept {
+    std::uint32_t crc = 0xFFFFFFFFU;
+    for (std::size_t i = 0U; i < length; ++i) {
+        crc ^= bytes[i];
+        for (int bit = 0; bit < 8; ++bit) {
+            const std::uint32_t mask = 0U - (crc & 1U);
+            crc = (crc >> 1U) ^ (0xEDB88320U & mask);
+        }
+    }
+    return ~crc;
+}
 
 void write_le_u16(std::vector<std::uint8_t>& buf, std::uint16_t value) {
     buf.push_back(static_cast<std::uint8_t>(value & 0xFFU));
@@ -103,13 +117,17 @@ void write_raw_bytes(const std::filesystem::path& path, const std::vector<std::u
     return bytes;
 }
 
+void append_crc32_trailer(std::vector<std::uint8_t>& bytes) {
+    write_le_u32(bytes, compute_crc32(bytes, bytes.size()));
+}
+
 [[nodiscard]] std::vector<std::uint8_t> make_aitd_header(std::array<char, 4> magic,
                                                          std::uint32_t version,
                                                          std::uint32_t dtype,
                                                          std::uint32_t reserved,
                                                          std::uint64_t num_tokens) {
     std::vector<std::uint8_t> bytes;
-    bytes.reserve(kAitdHeaderBytes);
+    bytes.reserve(kAitdHeaderBytes + kAitdTrailerBytes);
     for (char ch : magic) {
         bytes.push_back(static_cast<std::uint8_t>(ch));
     }
@@ -344,7 +362,8 @@ void test_binary_round_trip_uint16_and_uint32() {
         ai::TokenDataset::save_bin(path, tokens, ai::TokenDType::UInt16);
 
         const std::vector<std::uint8_t> raw = read_raw_bytes(path);
-        AI_CHECK_MSG(raw.size() == kAitdHeaderBytes + tokens.size() * sizeof(std::uint16_t),
+        AI_CHECK_MSG(raw.size() == kAitdHeaderBytes + tokens.size() * sizeof(std::uint16_t) +
+                                       kAitdTrailerBytes,
                      "UInt16 AITD file size mismatch");
         AI_CHECK_MSG(raw[0] == 'A' && raw[1] == 'I' && raw[2] == 'T' && raw[3] == 'D',
                      "UInt16 AITD magic mismatch");
@@ -353,6 +372,9 @@ void test_binary_round_trip_uint16_and_uint32() {
         AI_CHECK_MSG(read_le_u32(raw, 12U) == 0U, "UInt16 AITD reserved field must be 0");
         AI_CHECK_MSG(read_le_u64(raw, 16U) == static_cast<std::uint64_t>(tokens.size()),
                      "UInt16 AITD num_tokens header mismatch");
+        AI_CHECK_MSG(read_le_u32(raw, raw.size() - kAitdTrailerBytes) ==
+                         compute_crc32(raw, raw.size() - kAitdTrailerBytes),
+                     "UInt16 AITD CRC32 trailer mismatch");
 
         const ai::TokenDataset loaded = ai::TokenDataset::from_bin(path, 3U);
         AI_CHECK_MSG(loaded.num_tokens() == tokens.size(), "UInt16 loaded num_tokens mismatch");
@@ -373,7 +395,8 @@ void test_binary_round_trip_uint16_and_uint32() {
         ai::TokenDataset::save_bin(path, tokens);  // Default must be TokenDType::UInt32.
 
         const std::vector<std::uint8_t> raw = read_raw_bytes(path);
-        AI_CHECK_MSG(raw.size() == kAitdHeaderBytes + tokens.size() * sizeof(std::uint32_t),
+        AI_CHECK_MSG(raw.size() == kAitdHeaderBytes + tokens.size() * sizeof(std::uint32_t) +
+                                       kAitdTrailerBytes,
                      "UInt32 AITD file size mismatch");
         AI_CHECK_MSG(raw[0] == 'A' && raw[1] == 'I' && raw[2] == 'T' && raw[3] == 'D',
                      "UInt32 AITD magic mismatch");
@@ -383,6 +406,9 @@ void test_binary_round_trip_uint16_and_uint32() {
         AI_CHECK_MSG(read_le_u32(raw, 12U) == 0U, "UInt32 AITD reserved field must be 0");
         AI_CHECK_MSG(read_le_u64(raw, 16U) == static_cast<std::uint64_t>(tokens.size()),
                      "UInt32 AITD num_tokens header mismatch");
+        AI_CHECK_MSG(read_le_u32(raw, raw.size() - kAitdTrailerBytes) ==
+                         compute_crc32(raw, raw.size() - kAitdTrailerBytes),
+                     "UInt32 AITD CRC32 trailer mismatch");
 
         const ai::TokenDataset loaded = ai::TokenDataset::from_bin(path, 2U);
         AI_CHECK_MSG(loaded.num_tokens() == tokens.size(), "UInt32 loaded num_tokens mismatch");
@@ -407,6 +433,7 @@ void test_move_semantics() {
     AI_CHECK_MSG(span_equals(moved_ctor.tokens(), tokens), "move-constructed tokens() mismatch");
 
     // Moved-from source must remain in a valid empty state without underflow.
+    // NOLINTNEXTLINE(bugprone-use-after-move): intentionally verifying moved-from empty invariant.
     AI_CHECK_MSG(source.num_tokens() == 0U, "moved-from num_tokens must be 0");
     AI_CHECK_MSG(source.num_windows() == 0U, "moved-from num_windows must be 0");
     AI_CHECK_MSG(source.tokens().empty(), "moved-from tokens() must be empty");
@@ -424,6 +451,7 @@ void test_move_semantics() {
     AI_CHECK_MSG(span_equals(moved_assign.tokens(), tokens), "move-assigned tokens() mismatch");
     verify_batch_matches_indices(moved_assign.get_batch(indices), tokens, indices, kSeqLen);
 
+    // NOLINTNEXTLINE(bugprone-use-after-move): intentionally verifying moved-from empty invariant.
     AI_CHECK_MSG(moved_ctor.num_tokens() == 0U, "move-assigned source num_tokens must be 0");
     AI_CHECK_MSG(moved_ctor.num_windows() == 0U, "move-assigned source num_windows must be 0");
     AI_CHECK_MSG(moved_ctor.tokens().empty(), "move-assigned source tokens() must be empty");
@@ -586,11 +614,45 @@ void test_from_bin_corruption_and_error_handling() {
         [&]() { static_cast<void>(ai::TokenDataset::from_bin(trunc_hdr_path, 1U)); },
         "from_bin on truncated header must throw std::runtime_error");
 
+    // Empty span writes valid 28-byte AITD frame (24-byte header + 4-byte CRC32), rejected by from_bin.
+    const auto empty_tokens_path = tmp.file("empty_tokens.bin");
+    ai::TokenDataset::save_bin(empty_tokens_path, {}, ai::TokenDType::UInt16);
+    const std::vector<std::uint8_t> empty_tokens_raw = read_raw_bytes(empty_tokens_path);
+    AI_CHECK_MSG(empty_tokens_raw.size() == kAitdHeaderBytes + kAitdTrailerBytes,
+                 "empty save_bin must emit 24-byte header + 4-byte CRC32 trailer");
+    AI_CHECK_MSG(read_le_u32(empty_tokens_raw, kAitdHeaderBytes) ==
+                     compute_crc32(empty_tokens_raw, kAitdHeaderBytes),
+                 "empty save_bin CRC32 trailer mismatch");
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { static_cast<void>(ai::TokenDataset::from_bin(empty_tokens_path, 1U)); },
+        "from_bin on 0-token framed file must throw std::runtime_error");
+
+    // Exhaustive truncation and single-bit flip sweep on a valid saved file.
+    const std::vector<std::uint8_t> valid_raw = read_raw_bytes(valid_path);
+    const auto corrupt_path = tmp.file("bitflip_or_trunc.bin");
+    for (std::size_t cut = 0U; cut < valid_raw.size(); ++cut) {
+        const std::vector<std::uint8_t> truncated(
+            valid_raw.begin(), valid_raw.begin() + static_cast<std::ptrdiff_t>(cut));
+        write_raw_bytes(corrupt_path, truncated);
+        ai::test::expect_throws<std::runtime_error>(
+            [&]() { static_cast<void>(ai::TokenDataset::from_bin(corrupt_path, 1U)); },
+            "from_bin on truncated AITD file must throw std::runtime_error");
+    }
+    for (std::size_t idx = 0U; idx < valid_raw.size(); ++idx) {
+        std::vector<std::uint8_t> flipped = valid_raw;
+        flipped[idx] ^= 0x01U;
+        write_raw_bytes(corrupt_path, flipped);
+        ai::test::expect_throws<std::runtime_error>(
+            [&]() { static_cast<void>(ai::TokenDataset::from_bin(corrupt_path, 1U)); },
+            "from_bin on single-bit-flipped AITD file must throw std::runtime_error");
+    }
+
     // Bad magic.
     {
         auto bytes = make_aitd_header({'A', 'I', 'B', 'P'}, kAitdVersion, kDtypeUInt16, 0U, 2U);
         write_le_u16(bytes, std::uint16_t{1});
         write_le_u16(bytes, std::uint16_t{2});
+        append_crc32_trailer(bytes);
         const auto p = tmp.file("bad_magic.bin");
         write_raw_bytes(p, bytes);
         ai::test::expect_throws<std::runtime_error>(
@@ -603,6 +665,7 @@ void test_from_bin_corruption_and_error_handling() {
         auto bytes = make_aitd_header(kValidMagic, bad_ver, kDtypeUInt16, 0U, 2U);
         write_le_u16(bytes, std::uint16_t{1});
         write_le_u16(bytes, std::uint16_t{2});
+        append_crc32_trailer(bytes);
         const auto p = tmp.file("bad_ver_" + std::to_string(bad_ver) + ".bin");
         write_raw_bytes(p, bytes);
         ai::test::expect_throws<std::runtime_error>(
@@ -615,6 +678,7 @@ void test_from_bin_corruption_and_error_handling() {
         auto bytes = make_aitd_header(kValidMagic, kAitdVersion, bad_dtype, 0U, 2U);
         write_le_u32(bytes, 1U);
         write_le_u32(bytes, 2U);
+        append_crc32_trailer(bytes);
         const auto p = tmp.file("bad_dtype_" + std::to_string(bad_dtype) + ".bin");
         write_raw_bytes(p, bytes);
         ai::test::expect_throws<std::runtime_error>(
@@ -627,6 +691,7 @@ void test_from_bin_corruption_and_error_handling() {
         auto bytes = make_aitd_header(kValidMagic, kAitdVersion, kDtypeUInt16, bad_reserved, 2U);
         write_le_u16(bytes, std::uint16_t{1});
         write_le_u16(bytes, std::uint16_t{2});
+        append_crc32_trailer(bytes);
         const auto p = tmp.file("bad_reserved_" + std::to_string(bad_reserved) + ".bin");
         write_raw_bytes(p, bytes);
         ai::test::expect_throws<std::runtime_error>(
@@ -636,7 +701,8 @@ void test_from_bin_corruption_and_error_handling() {
 
     // Valid header with num_tokens == 0.
     {
-        const auto bytes = make_aitd_header(kValidMagic, kAitdVersion, kDtypeUInt16, 0U, 0U);
+        auto bytes = make_aitd_header(kValidMagic, kAitdVersion, kDtypeUInt16, 0U, 0U);
+        append_crc32_trailer(bytes);
         const auto p = tmp.file("zero_tokens.bin");
         write_raw_bytes(p, bytes);
         ai::test::expect_throws<std::runtime_error>(
@@ -644,12 +710,13 @@ void test_from_bin_corruption_and_error_handling() {
             "from_bin with num_tokens == 0 must throw std::runtime_error");
     }
 
-    // Truncated payload (UInt16 and UInt32).
+    // Truncated payload (UInt16 and UInt32, even with valid CRC32).
     {
         auto bytes = make_aitd_header(kValidMagic, kAitdVersion, kDtypeUInt16, 0U, 3U);
         write_le_u16(bytes, std::uint16_t{10});
         write_le_u16(bytes, std::uint16_t{20});
         bytes.push_back(std::uint8_t{0x30});  // 1 byte short of 3rd uint16_t.
+        append_crc32_trailer(bytes);
         const auto p = tmp.file("trunc_u16.bin");
         write_raw_bytes(p, bytes);
         ai::test::expect_throws<std::runtime_error>(
@@ -660,6 +727,7 @@ void test_from_bin_corruption_and_error_handling() {
         auto bytes = make_aitd_header(kValidMagic, kAitdVersion, kDtypeUInt32, 0U, 3U);
         write_le_u32(bytes, 10U);
         write_le_u32(bytes, 20U);
+        append_crc32_trailer(bytes);
         const auto p = tmp.file("trunc_u32.bin");
         write_raw_bytes(p, bytes);
         ai::test::expect_throws<std::runtime_error>(
@@ -673,6 +741,7 @@ void test_from_bin_corruption_and_error_handling() {
         write_le_u16(bytes, std::uint16_t{10});
         write_le_u16(bytes, std::uint16_t{20});
         bytes.push_back(std::uint8_t{0xAA});
+        append_crc32_trailer(bytes);
         const auto p = tmp.file("trailing_u16.bin");
         write_raw_bytes(p, bytes);
         ai::test::expect_throws<std::runtime_error>(
@@ -684,6 +753,7 @@ void test_from_bin_corruption_and_error_handling() {
         write_le_u32(bytes, 10U);
         write_le_u32(bytes, 20U);
         write_le_u32(bytes, 0xDEADBEEFU);
+        append_crc32_trailer(bytes);
         const auto p = tmp.file("trailing_u32.bin");
         write_raw_bytes(p, bytes);
         ai::test::expect_throws<std::runtime_error>(
@@ -694,16 +764,16 @@ void test_from_bin_corruption_and_error_handling() {
     // Overflowed num_tokens.
     for (std::uint64_t bad_count :
          {std::numeric_limits<std::uint64_t>::max(), std::uint64_t{1} << 62U}) {
-        const auto bytes_u16 =
-            make_aitd_header(kValidMagic, kAitdVersion, kDtypeUInt16, 0U, bad_count);
+        auto bytes_u16 = make_aitd_header(kValidMagic, kAitdVersion, kDtypeUInt16, 0U, bad_count);
+        append_crc32_trailer(bytes_u16);
         const auto p16 = tmp.file("overflow_u16_" + std::to_string(bad_count) + ".bin");
         write_raw_bytes(p16, bytes_u16);
         ai::test::expect_throws<std::runtime_error>(
             [&]() { static_cast<void>(ai::TokenDataset::from_bin(p16, 1U)); },
             "from_bin with overflowed UInt16 num_tokens must throw std::runtime_error");
 
-        const auto bytes_u32 =
-            make_aitd_header(kValidMagic, kAitdVersion, kDtypeUInt32, 0U, bad_count);
+        auto bytes_u32 = make_aitd_header(kValidMagic, kAitdVersion, kDtypeUInt32, 0U, bad_count);
+        append_crc32_trailer(bytes_u32);
         const auto p32 = tmp.file("overflow_u32_" + std::to_string(bad_count) + ".bin");
         write_raw_bytes(p32, bytes_u32);
         ai::test::expect_throws<std::runtime_error>(
@@ -711,16 +781,48 @@ void test_from_bin_corruption_and_error_handling() {
             "from_bin with overflowed UInt32 num_tokens must throw std::runtime_error");
     }
 
-    // UInt32 token ID > INT32_MAX (0x80000000 and 0xFFFFFFFF).
+    // UInt32 token ID > INT32_MAX (0x80000000 and 0xFFFFFFFF) even with valid CRC32.
     for (std::uint32_t bad_id : {0x80000000U, 0xFFFFFFFFU}) {
         auto bytes = make_aitd_header(kValidMagic, kAitdVersion, kDtypeUInt32, 0U, 2U);
         write_le_u32(bytes, 5U);
         write_le_u32(bytes, bad_id);
+        append_crc32_trailer(bytes);
         const auto p = tmp.file("u32_oob_" + std::to_string(bad_id) + ".bin");
         write_raw_bytes(p, bytes);
         ai::test::expect_throws<std::runtime_error>(
             [&]() { static_cast<void>(ai::TokenDataset::from_bin(p, 1U)); },
             "from_bin with UInt32 token ID > INT32_MAX must throw std::runtime_error");
+    }
+
+    // Valid UInt16 and UInt32 files: single-bit payload flips must be caught specifically by CRC32
+    // (regression M7) even though the flipped token IDs remain in valid numeric range.
+    {
+        std::vector<std::uint8_t> u16_flipped = valid_raw;
+        u16_flipped[kAitdHeaderBytes + 1U] ^= 0x01U;
+        write_raw_bytes(corrupt_path, u16_flipped);
+        bool u16_crc_failed = false;
+        try {
+            static_cast<void>(ai::TokenDataset::from_bin(corrupt_path, 1U));
+        } catch (const std::runtime_error& err) {
+            u16_crc_failed = (std::string(err.what()).find("CRC32") != std::string::npos);
+        }
+        AI_CHECK_MSG(u16_crc_failed,
+                     "from_bin on UInt16 payload bit-flip must fail AITD CRC32 integrity check");
+
+        const auto u32_path = tmp.file("valid_u32_flip.bin");
+        ai::TokenDataset::save_bin(
+            u32_path, std::vector<std::int32_t>{10, 20, 30, 40}, ai::TokenDType::UInt32);
+        std::vector<std::uint8_t> u32_flipped = read_raw_bytes(u32_path);
+        u32_flipped[kAitdHeaderBytes + 2U] ^= 0x04U;
+        write_raw_bytes(u32_path, u32_flipped);
+        bool u32_crc_failed = false;
+        try {
+            static_cast<void>(ai::TokenDataset::from_bin(u32_path, 1U));
+        } catch (const std::runtime_error& err) {
+            u32_crc_failed = (std::string(err.what()).find("CRC32") != std::string::npos);
+        }
+        AI_CHECK_MSG(u32_crc_failed,
+                     "from_bin on UInt32 payload bit-flip must fail AITD CRC32 integrity check");
     }
 }
 

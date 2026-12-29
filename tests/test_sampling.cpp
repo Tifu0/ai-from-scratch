@@ -821,6 +821,103 @@ void test_sampler_reproducibility_and_edge_cases() {
         }
     }
 
+    // +/-FLT_MAX logits with subnormal temperature and repetition_penalty remain stable and
+    // deterministic without NaN/Inf failures.
+    {
+        constexpr float kFltMax = std::numeric_limits<float>::max();
+        constexpr float kSubnormMin = std::numeric_limits<float>::denorm_min();
+        constexpr float kSubnormMid = kSubnormMin * 4.0f;
+        AI_CHECK_MSG(std::fpclassify(kSubnormMin) == FP_SUBNORMAL,
+                     "denorm_min() must be subnormal");
+        AI_CHECK_MSG(std::fpclassify(kSubnormMid) == FP_SUBNORMAL,
+                     "4 * denorm_min() must be subnormal");
+
+        const ai::Tensor mixed_ext(ai::TensorShape({3}),
+                                   std::vector<float>{-kFltMax, kFltMax, 0.0f});
+        const ai::Tensor tied_pos_ext(ai::TensorShape({2}), std::vector<float>{kFltMax, kFltMax});
+        const ai::Tensor tied_neg_ext(ai::TensorShape({2}), std::vector<float>{-kFltMax, -kFltMax});
+        const ai::Tensor boost_pos(ai::TensorShape({2}), std::vector<float>{kFltMax, 1.0f});
+        const ai::Tensor boost_neg(ai::TensorShape({2}), std::vector<float>{-kFltMax, -1.0f});
+        const std::array<std::int32_t, 1> seen0{0};
+        const std::array<std::int32_t, 1> seen1{1};
+        const std::array<std::int32_t, 3> seen_all{0, 1, 2};
+
+        ai::Sampler sa(1213U);
+        ai::Sampler sb(1213U);
+
+        // Greedy and subnormal temperature selection on +/-FLT_MAX logits.
+        AI_CHECK_MSG(sa.sample(mixed_ext, ai::SamplingConfig::greedy()) == 1,
+                     "Greedy on {-FLT_MAX, +FLT_MAX, 0} must select index 1");
+        AI_CHECK_MSG(sa.sample(tied_neg_ext, ai::SamplingConfig::greedy()) == 0,
+                     "Greedy tie-break on {-FLT_MAX, -FLT_MAX} must select index 0");
+
+        for (const float sub_t : {kSubnormMin, kSubnormMid}) {
+            const ai::SamplingConfig cfg_full{.temperature = sub_t};
+            const ai::SamplingConfig cfg_top_p{.temperature = sub_t, .top_p = 0.4f};
+            const ai::SamplingConfig cfg_combo{
+                .temperature = sub_t, .top_k = 2, .top_p = 0.8f, .repetition_penalty = 2.0f};
+            for (int i = 0; i < 32; ++i) {
+                AI_CHECK_MSG(
+                    sa.sample(mixed_ext, cfg_full) == 1 && sb.sample(mixed_ext, cfg_full) == 1,
+                    "+FLT_MAX with subnormal temperature must select index 1");
+                AI_CHECK_MSG(sa.sample(tied_pos_ext, cfg_top_p) == 0 &&
+                                 sb.sample(tied_pos_ext, cfg_top_p) == 0,
+                             "Tied +FLT_MAX with subnormal temperature and top_p=0.4 must pick 0");
+                AI_CHECK_MSG(sa.sample(tied_neg_ext, cfg_top_p) == 0 &&
+                                 sb.sample(tied_neg_ext, cfg_top_p) == 0,
+                             "Tied -FLT_MAX with subnormal temperature and top_p=0.4 must pick 0");
+
+                const std::int32_t ta = sa.sample(tied_pos_ext, cfg_full);
+                const std::int32_t tb = sb.sample(tied_pos_ext, cfg_full);
+                AI_CHECK_MSG(ta >= 0 && ta < 2 && ta == tb,
+                             "Tied +FLT_MAX with subnormal temperature must be deterministic");
+
+                const std::int32_t na = sa.sample(tied_neg_ext, cfg_full);
+                const std::int32_t nb = sb.sample(tied_neg_ext, cfg_full);
+                AI_CHECK_MSG(na >= 0 && na < 2 && na == nb,
+                             "Tied -FLT_MAX with subnormal temperature must be deterministic");
+
+                AI_CHECK_MSG(sa.sample(mixed_ext, cfg_combo, seen_all) == 1 &&
+                                 sb.sample(mixed_ext, cfg_combo, seen_all) == 1,
+                             "Mixed +/-FLT_MAX with subnormal temperature and penalty=2 must pick "
+                             "index 1");
+            }
+        }
+
+        // Subnormal repetition_penalty combined with +/-FLT_MAX and subnormal temperature.
+        for (const float sub_p : {kSubnormMin, kSubnormMid}) {
+            const ai::SamplingConfig greedy_pen{.temperature = 0.0f, .repetition_penalty = sub_p};
+            const ai::SamplingConfig sub_pen{.temperature = kSubnormMin,
+                                             .repetition_penalty = sub_p};
+            // 1.0 / sub_p > FLT_MAX -> token 1 strictly wins over +FLT_MAX.
+            AI_CHECK_MSG(sa.sample(boost_pos, greedy_pen, seen1) == 1 &&
+                             sb.sample(boost_pos, greedy_pen, seen1) == 1,
+                         "Subnormal repetition_penalty must boost positive logit past FLT_MAX");
+            AI_CHECK_MSG(sa.sample(boost_pos, sub_pen, seen1) == 1 &&
+                             sb.sample(boost_pos, sub_pen, seen1) == 1,
+                         "Subnormal temp + penalty on boost_pos must deterministically pick 1");
+            // -FLT_MAX * sub_p is tiny negative (> -1.0) -> token 0 strictly wins over -1.0.
+            AI_CHECK_MSG(sa.sample(boost_neg, greedy_pen, seen0) == 0 &&
+                             sb.sample(boost_neg, greedy_pen, seen0) == 0,
+                         "Subnormal repetition_penalty must move -FLT_MAX toward zero");
+            AI_CHECK_MSG(sa.sample(boost_neg, sub_pen, seen0) == 0 &&
+                             sb.sample(boost_neg, sub_pen, seen0) == 0,
+                         "Subnormal temp + penalty on boost_neg must deterministically pick 0");
+
+            // Tied -FLT_MAX / +FLT_MAX with subnormal penalty and temperature stay deterministic.
+            const ai::SamplingConfig combo_pen{
+                .temperature = kSubnormMin, .top_k = 2, .top_p = 0.9f, .repetition_penalty = sub_p};
+            const std::int32_t pa = sa.sample(tied_pos_ext, combo_pen, seen0);
+            const std::int32_t pb = sb.sample(tied_pos_ext, combo_pen, seen0);
+            AI_CHECK_MSG(pa == 0 && pb == 0,
+                         "Boosted +FLT_MAX under subnormal penalty must deterministically pick 0");
+            const std::int32_t ma = sa.sample(tied_neg_ext, combo_pen, seen0);
+            const std::int32_t mb = sb.sample(tied_neg_ext, combo_pen, seen0);
+            AI_CHECK_MSG(ma == 0 && mb == 0,
+                         "Boosted -FLT_MAX under subnormal penalty must deterministically pick 0");
+        }
+    }
+
     // Varying vocab sizes across calls reuse scratch storage cleanly.
     {
         ai::Sampler sampler(1313U);

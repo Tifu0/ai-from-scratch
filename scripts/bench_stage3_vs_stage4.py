@@ -458,7 +458,7 @@ def format_scalar(values: Sequence[float], fmt: str, scale: float = 1.0, suffix:
     if len(scaled) == 1:
         return f"{scaled[0]:{fmt}}{suffix}"
     mean_v = statistics.mean(scaled)
-    std_v = statistics.stdev(scaled) if len(scaled) > 1 else 0.0
+    std_v = statistics.stdev(scaled)
     if not math.isfinite(std_v):
         std_v = 0.0
     return f"{mean_v:{fmt}} ± {std_v:{fmt}}{suffix}"

@@ -24,7 +24,7 @@ namespace ai {
 /**
  * @brief Scheduling cadence controlling when an attached LRScheduler::step() is invoked in fit().
  */
-enum class SchedulerStepMode {
+enum class SchedulerStepMode : std::uint8_t {
     PerStep,  ///< Advance scheduler after every completed optimizer step (including partial trailing windows).
     PerEpoch  ///< Advance scheduler once at the end of each completed epoch.
 };

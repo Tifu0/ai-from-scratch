@@ -14,6 +14,8 @@
 
 #include <Eigen/Core>
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -97,19 +99,32 @@ void scale_tensor_inplace(ai::Tensor& tensor, float scale) noexcept {
     map *= scale;
 }
 
+[[nodiscard]] std::string format_double_roundtrip(double value) {
+    std::array<char, 64> buf{};
+    const auto [ptr, ec] =
+        std::to_chars(buf.data(), buf.data() + buf.size(), value, std::chars_format::general);
+    if (ec != std::errc{}) {
+        throw std::runtime_error("Failed to format double metadata value");
+    }
+    return std::string(buf.data(), static_cast<std::size_t>(ptr - buf.data()));
+}
+
 [[nodiscard]] ai::io::Metadata build_step_metadata(const ai::io::Metadata& base_meta,
+                                                   const LLMTrainOptions& options,
                                                    std::size_t step,
                                                    float best_loss,
                                                    const LLMStepMetrics& metrics) {
     ai::io::Metadata meta = base_meta;
+    meta["seed"] = std::to_string(options.seed);
+    meta["batch_size"] = std::to_string(options.batch_size);
+    meta["grad_accum_steps"] = std::to_string(options.grad_accum_steps);
     meta["step"] = std::to_string(step);
     meta["best_loss"] = ai::models::format_float_roundtrip(best_loss);
-    meta["loss"] = ai::models::format_float_roundtrip(static_cast<float>(metrics.loss));
+    meta["loss"] = format_double_roundtrip(metrics.loss);
     if (metrics.val_loss.has_value()) {
-        meta["val_loss"] =
-            ai::models::format_float_roundtrip(static_cast<float>(*metrics.val_loss));
+        meta["val_loss"] = format_double_roundtrip(*metrics.val_loss);
     }
-    meta["perplexity"] = ai::models::format_float_roundtrip(static_cast<float>(metrics.perplexity));
+    meta["perplexity"] = format_double_roundtrip(metrics.perplexity);
     return meta;
 }
 
@@ -289,24 +304,31 @@ LLMTrainResult train_llm(MiniLLM& model,
         const bool should_check_best = (val_dataset != nullptr) ? should_eval : true;
         if (should_check_best) {
             const float monitored = static_cast<float>(metrics.val_loss.value_or(metrics.loss));
-            if (std::isfinite(monitored) && monitored < result.best_loss) {
-                result.best_loss = monitored;
+            const std::optional<std::filesystem::path> best_path =
+                options.save_dir.has_value()
+                    ? std::optional<std::filesystem::path>(*options.save_dir / "best.ckpt")
+                    : std::nullopt;
+            if (ai::models::maybe_save_best(
+                    model,
+                    optimizer,
+                    scheduler,
+                    best_path,
+                    monitored,
+                    result.best_loss,
+                    result.saved_best,
+                    [&](float best_loss) {
+                        return build_step_metadata(
+                            options.checkpoint_metadata, options, step, best_loss, metrics);
+                    })) {
                 result.best_step = step;
-                if (options.save_dir.has_value()) {
-                    const ai::io::Metadata meta = build_step_metadata(
-                        options.checkpoint_metadata, step, result.best_loss, metrics);
-                    ai::io::save_checkpoint(
-                        *options.save_dir / "best.ckpt", model, &optimizer, scheduler, meta);
-                    result.saved_best = true;
-                }
             }
         }
 
         const bool should_save_latest = options.save_dir.has_value() &&
                                         ((step % options.save_every == 0U) || (step == end_step));
         if (should_save_latest) {
-            const ai::io::Metadata meta =
-                build_step_metadata(options.checkpoint_metadata, step, result.best_loss, metrics);
+            const ai::io::Metadata meta = build_step_metadata(
+                options.checkpoint_metadata, options, step, result.best_loss, metrics);
             ai::io::save_checkpoint(
                 *options.save_dir / "latest.ckpt", model, &optimizer, scheduler, meta);
             result.saved_latest = true;

@@ -25,7 +25,7 @@ This specification defines the contracts for persistent non-trainable module buf
 Namespace: `ai` | Headers: `core/include/ai/module.hpp`, `core/include/ai/linear.hpp`, `core/include/ai/sequential.hpp`
 
 - **Base `Module` additions (preserving non-copyable, non-movable semantics and existing `parameters()` signature):**
-  - `buffers()`: virtual method returning `std::vector<Tensor*>` of mutable non-owning pointers to owned persistent non-trainable state tensors (e.g., future `BatchNorm2D` running statistics). Returns an empty vector by default.
+  - `buffers()`: virtual method returning `std::vector<Tensor*>` of mutable non-owning pointers to owned persistent non-trainable state tensors (e.g., `BatchNorm2D` running statistics). Returns an empty vector by default.
   - `named_parameters()`: virtual method returning `std::vector<std::pair<std::string, Parameter*>>` pairing deterministic relative dotted names with non-owning `Parameter*` pointers. Default implementation wraps `parameters()` with zero-based string indices (`"0"`, `"1"`, ...) so custom subclasses overriding only `parameters()` remain serializable.
   - `named_buffers()`: virtual method returning `std::vector<std::pair<std::string, Tensor*>>` pairing deterministic relative dotted names with non-owning `Tensor*` pointers. Default implementation wraps `buffers()` with zero-based string indices (`"0"`, `"1"`, ...).
 - **Deduplication helpers in `module.hpp`:**
@@ -70,7 +70,7 @@ Namespace: `ai::io` | Header: `core/include/ai/serialization.hpp` | Source: `cor
   - **Trailer (4 bytes, little-endian, when CRC32 flag is set):**
     - Standard IEEE 802.3 CRC32 (polynomial `0xEDB88320`) computed over the 24-byte header plus all `payload_size` bytes.
 - **Partial-load & hyperparameter restoration rules (proposed default):**
-  - If the file contains optimizer or scheduler sections and the caller passes `nullptr`, those sections are still fully parsed, bounds-checked, and CRC-verified, then discarded (enabling weights-only inference loading).
+  - If the file contains optimizer or scheduler sections and the caller passes `nullptr`, those sections are still fully parsed, bounds-checked, hyperparameter-domain-validated, and CRC-verified, then discarded (enabling weights-only inference loading without silently ignoring corrupt hyperparameters).
   - If the caller passes non-null `optimizer` or `scheduler` and the corresponding section is absent from the file, `load_checkpoint` throws without mutating any state.
   - When both `optimizer` and `scheduler` are passed to `save_checkpoint`, the scheduler must reference that exact `Optimizer` instance (`std::invalid_argument` otherwise).
   - Structural mismatches (optimizer or scheduler concrete kind, `num_groups`, per-group `param_count`, `base_lrs` count, missing/extra parameter or buffer keys, shape/dtype mismatch) throw before mutating any state.
@@ -84,7 +84,7 @@ Namespace: `ai::io` | Header: `core/include/ai/serialization.hpp` | Source: `cor
 
 ## 4. Tooling & CI Contracts
 - **`Doxyfile`:** set `INPUT = core/include models` (with `RECURSIVE = YES`, `FILE_PATTERNS = *.hpp`, `WARN_AS_ERROR = YES`) so `models/01_mlp` through `models/05_mini_llm` are verified automatically.
-- **`.clang-tidy`:** set `HeaderFilterRegex: '^(core/include|models)/.*'` to cover the entire `models/` tree automatically.
+- **`.clang-tidy`:** set `HeaderFilterRegex: '(^|.*[/\\])(core[/\\]include|models)[/\\].*'` to cover the entire `models/` tree automatically.
 - **`.github/workflows/ci.yml`:** add a lightweight `format-lint` job running `git diff --check` and `clang-format --dry-run --Werror` on added/modified `.hpp`/`.cpp` files (avoiding unrelated reformatting of legacy files; pre-existing audit shows 44/61 files differ from `.clang-format`). Existing CI matrix jobs remain untouched.
 - **`AGENTS.md`:** update concisely (keeping under 100 lines) to reflect `ai::Tensor` batch vectorization, `benchmarks/` (`AI_BUILD_BENCHMARKS`, `ai_bench`), `Module::buffers()` / `named_parameters()` / `named_buffers()`, and `ai::io` checkpoints.
 

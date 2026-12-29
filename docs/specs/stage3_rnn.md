@@ -2,7 +2,7 @@
 
 - **Status:** `Implemented`
 - **Target Headers:** `models/03_rnn_attention/rnn_data.hpp`, `models/03_rnn_attention/rnn_model.hpp`, `models/03_rnn_attention/rnn_trainer.hpp`, `models/03_rnn_attention/rnn_cli.hpp`
-- **Target Sources:** `models/03_rnn_attention/rnn_data.cpp`, `models/03_rnn_attention/rnn_model.cpp`, `models/03_rnn_attention/rnn_trainer.cpp`, `models/03_rnn_attention/rnn_cli.cpp`, `models/03_rnn_attention/main.cpp`
+- **Target Sources:** `models/common/sequence_task_data.cpp`, `models/03_rnn_attention/rnn_model.cpp`, `models/03_rnn_attention/rnn_trainer.cpp`, `models/03_rnn_attention/rnn_cli.cpp`, `models/03_rnn_attention/main.cpp`
 - **Target Build Files:** `models/03_rnn_attention/CMakeLists.txt`, `models/CMakeLists.txt`, `tests/CMakeLists.txt`
 - **Target Tests:** `tests/test_rnn_model.cpp` (registered as `rnn` when `TARGET ai_rnn_lib` exists), `tests/test_rnn_e2e.cpp` (registered as `rnn_e2e` when `TARGET ai_rnn` exists)
 
@@ -95,7 +95,7 @@ Acyclic header dependency order: `rnn_data.hpp` and `rnn_model.hpp` have no mutu
   - Runs under `ai::NoGradGuard` and restores `is_training()` via RAII. Computes `val_loss` strictly with teacher forcing (`1.0f`, `ignore_index = ai::kPadTokenId`, token-weighted mean in `double`). Computes `exact_match` strictly via autoregressive `decode_greedy` (never teacher forcing), comparing returned token vectors (excluding both `<bos>` and `<eos>`) against unpadded ground-truth target content tokens (likewise excluding `<bos>`, `<eos>`, and `<pad>`).
 - **`train_classifier(...)` / `train_seq2seq(...)`:**
   - Validate options (`epochs > 0`, `batch_size > 0`, non-empty dataset, `start_epoch >= 0`, `initial_best_loss` not `NaN`/`-inf`, `clip_norm` finite and `> 0.0` when engaged, `teacher_forcing` finite in `[0.0, 1.0]`, non-empty `save_checkpoint_path` when engaged).
-  - Shuffle sample indices deterministically per epoch using `std::mt19937` derived from `options.seed`; teacher forcing uses an independent deterministic `std::mt19937` stream (`ai::models::splitmix32(options.seed ^ 0x5A5A5A5AU)`).
+  - Resets sample indices to identity and shuffles deterministically per epoch using `std::mt19937(ai::models::derive_seed(options.seed, cumulative_epoch))` so resuming from any epoch reproduces the exact same epoch ordering as continuous training; teacher forcing uses an independent deterministic `std::mt19937` stream (`ai::models::splitmix32(options.seed ^ 0x5A5A5A5AU)`).
   - Per batch: `optimizer.zero_grad()`, forward, `CrossEntropyLoss` (`ignore_index = ai::kPadTokenId` for `seq2seq`), backward, optional `ai::clip_grad_norm(model.parameters(), *options.clip_norm)`, `optimizer.step()`.
   - Saves atomic `AICP` v1 checkpoint whenever finite monitored loss (`val_loss` if val set provided, else `train_loss`) strictly improves over running best, writing `"epoch"`, `"best_loss"`, and `"best_metric"` alongside base metadata.
   - Invokes optional `std::function<void(const RNNEpochMetrics&)>` observer after checkpoint tracking.

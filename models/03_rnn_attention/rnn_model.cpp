@@ -980,6 +980,10 @@ Seq2SeqOutput Seq2Seq::forward_seq2seq(const ai::IntTensor& src_ids,
             } else if (teacher_forcing_ratio <= 0.0f) {
                 use_tf = false;
             } else {
+                if (!tf_dist.has_value()) {
+                    throw std::logic_error(
+                        "Seq2Seq::forward_seq2seq: missing teacher forcing distribution");
+                }
                 use_tf = (*tf_dist)(*rng);
             }
             chosen_t = use_tf ? slice_step_2d(dec_inputs_c, t)

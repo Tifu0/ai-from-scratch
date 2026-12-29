@@ -13,7 +13,7 @@
   - Concrete `final` schedulers: `ai::StepLR`, `ai::LinearWarmup`, `ai::CosineAnnealingLR`, and `ai::WarmupCosineLR`.
   - Support for multi-group `ParamGroup` scaling proportional to each group's initial `base_lr`.
 - **Out of scope:**
-  - Metric-driven schedulers (`ReduceLROnPlateau`), cyclic/restart schedulers (`CosineAnnealingWarmRestarts`), or scheduler state serialization.
+  - Metric-driven schedulers (`ReduceLROnPlateau`) or cyclic/restart schedulers (`CosineAnnealingWarmRestarts`). Scheduler state serialization is provided separately in `ai/serialization.hpp`.
 
 ## 2. Public API & Contracts
 Namespace: `ai` | Types: `class LRScheduler` (abstract base), `class StepLR final`, `class LinearWarmup final`, `class CosineAnnealingLR final`, `class WarmupCosineLR final`

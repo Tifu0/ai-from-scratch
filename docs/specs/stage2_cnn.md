@@ -54,7 +54,6 @@ Namespace: `ai::cnn`
   - Returns `"none"`, `"cosine"`, `"step"`, or `"unknown"`.
 - **`struct CNNTrainOptions`:**
   - `train` (`TrainConfig`, default values from `ai::TrainConfig`; `scheduler_step_mode` forced to `PerEpoch` when attaching a scheduler).
-  - `scheduler` (`SchedulerType`, default `SchedulerType::None`).
   - `save_checkpoint_path` (`std::optional<std::filesystem::path>`, optional destination for best-loss `AICP` v1 checkpoint; must be non-empty when engaged).
   - `start_epoch` (`int`, default `0`, must be `>= 0`; added to local 1-based epoch index when recording cumulative checkpoint metadata on resume).
   - `checkpoint_metadata` (`ai::io::Metadata`, base metadata dictionary copied into saved checkpoints and augmented with `"epoch"`, `"best_loss"`, and `"best_metric"`).

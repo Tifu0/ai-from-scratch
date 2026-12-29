@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -39,6 +40,10 @@ inline constexpr auto kCrc32Table = make_crc32_table();
         crc = kCrc32Table[(crc ^ b) & 0xFFU] ^ (crc >> 8U);
     }
     return crc;
+}
+
+[[nodiscard]] inline std::uint32_t compute_crc32(std::span<const std::uint8_t> bytes) noexcept {
+    return ~update_crc32(0xFFFFFFFFU, bytes);
 }
 
 inline void append_u16_le(std::vector<std::uint8_t>& out, std::uint16_t value) {
@@ -132,7 +137,7 @@ inline void validate_save_target_path(const std::filesystem::path& path, const c
 inline void write_bytes_chunked(std::ofstream& out,
                                 std::span<const std::uint8_t> bytes,
                                 const char* label) {
-    constexpr std::size_t kMaxWriteChunk = 64U * 1024U * 1024U;
+    constexpr std::size_t kMaxWriteChunk = std::size_t{64} * std::size_t{1024} * std::size_t{1024};
     std::size_t offset = 0;
     while (offset < bytes.size()) {
         const std::size_t chunk =
@@ -191,6 +196,13 @@ inline void write_atomic_segments(const std::filesystem::path& target,
         label);
 }
 
+inline void write_atomic_file(const std::filesystem::path& target,
+                              std::span<const std::uint8_t> bytes,
+                              const char* label) {
+    const std::array<std::span<const std::uint8_t>, 1> segments{bytes};
+    write_atomic_segments(target, segments, label);
+}
+
 [[nodiscard]] inline std::uint64_t open_and_measure_file(const std::filesystem::path& path,
                                                          std::ifstream& in,
                                                          const char* label) {
@@ -206,11 +218,40 @@ inline void write_atomic_segments(const std::filesystem::path& target,
     if (end_pos < 0) {
         throw std::runtime_error(std::string("Failed to determine ") + label + " file size");
     }
+    if (!std::in_range<std::uint64_t>(end_pos)) {
+        throw std::runtime_error(std::string(label) + " file size overflows uint64_t");
+    }
     in.seekg(0, std::ios::beg);
     if (!in) {
         throw std::runtime_error(std::string("Failed to seek to beginning of ") + label + " file");
     }
     return static_cast<std::uint64_t>(end_pos);
+}
+
+[[nodiscard]] inline std::vector<std::uint8_t> read_entire_file(const std::filesystem::path& path,
+                                                                const char* label) {
+    std::ifstream in;
+    const std::uint64_t file_size_u64 = open_and_measure_file(path, in, label);
+    if (file_size_u64 > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()) ||
+        file_size_u64 > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max())) {
+        throw std::runtime_error(std::string(label) + " file size exceeds host addressable memory");
+    }
+    const auto file_size = static_cast<std::size_t>(file_size_u64);
+    std::vector<std::uint8_t> bytes(file_size);
+    constexpr std::size_t kMaxReadChunk = std::size_t{64} * std::size_t{1024} * std::size_t{1024};
+    std::size_t offset = 0;
+    while (offset < file_size) {
+        const std::size_t chunk =
+            (file_size - offset > kMaxReadChunk) ? kMaxReadChunk : (file_size - offset);
+        in.read(reinterpret_cast<char*>(bytes.data() + offset),
+                static_cast<std::streamsize>(chunk));
+        const std::streamsize got = in.gcount();
+        if (!in || got < 0 || static_cast<std::size_t>(got) != chunk) {
+            throw std::runtime_error(std::string("Failed to read ") + label + " file contents");
+        }
+        offset += chunk;
+    }
+    return bytes;
 }
 
 }  // namespace ai::detail

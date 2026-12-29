@@ -551,8 +551,9 @@ void run_end_to_end_finite_difference_check(const ai::TensorShape& input_shape,
         const std::vector<float> seed_vals = {
             0.65f, -0.40f, 0.30f, -0.55f, 0.75f, -0.25f, 0.45f, 0.35f, -0.60f};
         for (std::size_t i = 0; i < x.numel(); ++i) {
-            x.data()[i] = seed_vals[i % seed_vals.size()] *
-                          (1.0f + 0.05f * static_cast<float>(i / seed_vals.size()));
+            const std::size_t block = i / seed_vals.size();
+            x.data()[i] =
+                seed_vals[i % seed_vals.size()] * (1.0f + 0.05f * static_cast<float>(block));
         }
     }
 

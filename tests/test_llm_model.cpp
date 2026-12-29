@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -136,56 +137,36 @@ void assert_cache_storage_ptrs(const ai::KVCache& cache,
     }
 }
 
-void test_config_and_weight_tying_grad_check() {
+void zero_decoder_blocks_for_identity(ai::llm::MiniLLM& model) {
+    // Zeroing all block parameters makes every Pre-Norm block act as an exact residual identity
+    // (h_out = x + 0 + 0), so logits depend strictly on the current token's embedding row.
+    for (const auto& [name, ptr] : model.named_parameters()) {
+        if (name.rfind("blocks.", 0U) == 0U) {
+            ptr->data.fill(0.0f);
+        }
+    }
+}
+
+void check_weight_tying_grad_check(ai::NormType norm_type,
+                                   ai::FFNType ffn_type,
+                                   Eigen::Index n_heads,
+                                   Eigen::Index n_kv_heads,
+                                   std::uint32_t seed) {
     ai::llm::MiniLLMConfig cfg;
     cfg.vocab_size = 7;
     cfg.d_model = 8;
     cfg.n_layers = 2;
-    cfg.n_heads = 2;
-    cfg.n_kv_heads = 1;
+    cfg.n_heads = n_heads;
+    cfg.n_kv_heads = n_kv_heads;
     cfg.d_ff = 12;
     cfg.max_seq_len = 8;
-    cfg.norm_type = ai::NormType::RMSNorm;
-    cfg.ffn_type = ai::FFNType::SwiGLU;
+    cfg.norm_type = norm_type;
+    cfg.ffn_type = ffn_type;
     cfg.dropout = 0.0f;
-    cfg.seed = 101U;
-
-    // Invalid configs throw
-    {
-        auto bad = cfg;
-        bad.vocab_size = 0;
-        ai::test::expect_throws<std::invalid_argument>([&]() { ai::llm::validate_config(bad); },
-                                                       "vocab_size == 0 must throw");
-        bad = cfg;
-        bad.n_heads = 4;  // head_dim = 2 ok; try d_model = 6, n_heads = 2 -> head_dim = 3 (odd)
-        bad.d_model = 6;
-        bad.n_heads = 2;
-        bad.n_kv_heads = 0;
-        ai::test::expect_throws<std::invalid_argument>([&]() { ai::llm::validate_config(bad); },
-                                                       "odd head_dim with RoPE must throw");
-        bad = cfg;
-        bad.n_heads = 2;
-        bad.n_kv_heads = 3;
-        ai::test::expect_throws<std::invalid_argument>([&]() { ai::llm::validate_config(bad); },
-                                                       "indivisible kv_heads must throw");
-        bad = cfg;
-        bad.rope_base = 1.0f;
-        ai::test::expect_throws<std::invalid_argument>([&]() { ai::llm::validate_config(bad); },
-                                                       "rope_base <= 1 must throw");
-        bad = cfg;
-        bad.dropout = 1.0f;
-        ai::test::expect_throws<std::invalid_argument>([&]() { ai::llm::validate_config(bad); },
-                                                       "dropout == 1.0 must throw");
-    }
-
-    AI_CHECK_MSG(ai::llm::default_d_ff(128, ai::FFNType::GELU) == 512,
-                 "GELU default_d_ff must be 4 * d_model");
-    AI_CHECK_MSG(ai::llm::default_d_ff(128, ai::FFNType::SwiGLU) % 8 == 0 &&
-                     ai::llm::default_d_ff(128, ai::FFNType::SwiGLU) >= 336,
-                 "SwiGLU default_d_ff must be rounded multiple of 8");
+    cfg.seed = seed;
 
     ai::llm::MiniLLM model(cfg);
-    AI_CHECK_MSG(model.resolved_kv_heads() == 1, "resolved_kv_heads mismatch");
+    AI_CHECK_MSG(model.resolved_kv_heads() == n_kv_heads, "resolved_kv_heads mismatch");
     AI_CHECK_MSG(model.head_dim() == 4, "head_dim mismatch");
 
     // Unsupported Module::forward / backward throw std::logic_error
@@ -223,7 +204,7 @@ void test_config_and_weight_tying_grad_check() {
     // Finite-difference check explicitly including token ID 0 and repeated tokens
     const ai::IntTensor input_ids =
         make_int_tensor(ai::TensorShape({2U, 4U}), {0, 2, 0, 5, 3, 3, 6, 0});
-    const ai::Tensor weights = make_random_tensor(ai::TensorShape({2U, 4U, 7U}), 777U);
+    const ai::Tensor weights = make_random_tensor(ai::TensorShape({2U, 4U, 7U}), seed + 676U);
 
     // Confirm backward_tokens rejects calls before forward and under NoGradGuard
     ai::test::expect_throws<std::logic_error>([&]() { model.backward_tokens(weights); },
@@ -272,7 +253,7 @@ void test_config_and_weight_tying_grad_check() {
             ptr->data,
             grad_copy,
             eval_weighted_loss,
-            static_cast<std::uint32_t>(900U + idx),
+            static_cast<std::uint32_t>(seed + 800U + idx),
             2U,
             1e-3f,
             2e-3f,
@@ -280,13 +261,463 @@ void test_config_and_weight_tying_grad_check() {
             "MiniLLM parameter directional finite-difference mismatch");
     }
 
-    // Also verify CrossEntropyLoss + backward_tokens gradient under NoGradGuard throws
+    // Also verify backward_tokens under NoGradGuard throws
     ai::test::expect_throws<std::logic_error>(
         [&]() {
             ai::NoGradGuard guard;
             model.backward_tokens(weights);
         },
         "backward_tokens under NoGradGuard must throw");
+}
+
+void test_config_and_weight_tying_grad_check() {
+    ai::llm::MiniLLMConfig cfg;
+    cfg.vocab_size = 7;
+    cfg.d_model = 8;
+    cfg.n_layers = 2;
+    cfg.n_heads = 2;
+    cfg.n_kv_heads = 1;
+    cfg.d_ff = 12;
+    cfg.max_seq_len = 8;
+    cfg.norm_type = ai::NormType::RMSNorm;
+    cfg.ffn_type = ai::FFNType::SwiGLU;
+    cfg.dropout = 0.0f;
+    cfg.seed = 101U;
+
+    // Invalid configs throw
+    {
+        auto bad = cfg;
+        bad.vocab_size = 0;
+        ai::test::expect_throws<std::invalid_argument>([&]() { ai::llm::validate_config(bad); },
+                                                       "vocab_size == 0 must throw");
+        if constexpr (sizeof(Eigen::Index) > sizeof(std::int32_t)) {
+            bad = cfg;
+            bad.vocab_size =
+                static_cast<Eigen::Index>(std::numeric_limits<std::int32_t>::max()) + 1;
+            ai::test::expect_throws<std::invalid_argument>([&]() { ai::llm::validate_config(bad); },
+                                                           "vocab_size > INT32_MAX must throw");
+        }
+        bad = cfg;
+        bad.d_model = 6;
+        bad.n_heads = 2;
+        bad.n_kv_heads = 0;
+        ai::test::expect_throws<std::invalid_argument>([&]() { ai::llm::validate_config(bad); },
+                                                       "odd head_dim with RoPE must throw");
+        bad = cfg;
+        bad.n_heads = 2;
+        bad.n_kv_heads = 3;
+        ai::test::expect_throws<std::invalid_argument>([&]() { ai::llm::validate_config(bad); },
+                                                       "indivisible kv_heads must throw");
+        bad = cfg;
+        bad.rope_base = 1.0f;
+        ai::test::expect_throws<std::invalid_argument>([&]() { ai::llm::validate_config(bad); },
+                                                       "rope_base <= 1 must throw");
+        bad = cfg;
+        bad.dropout = 1.0f;
+        ai::test::expect_throws<std::invalid_argument>([&]() { ai::llm::validate_config(bad); },
+                                                       "dropout == 1.0 must throw");
+    }
+
+    AI_CHECK_MSG(ai::llm::default_d_ff(128, ai::FFNType::GELU) == 512,
+                 "GELU default_d_ff must be 4 * d_model");
+    AI_CHECK_MSG(ai::llm::default_d_ff(128, ai::FFNType::SwiGLU) % 8 == 0 &&
+                     ai::llm::default_d_ff(128, ai::FFNType::SwiGLU) >= 336,
+                 "SwiGLU default_d_ff must be rounded multiple of 8");
+
+    check_weight_tying_grad_check(ai::NormType::RMSNorm, ai::FFNType::SwiGLU, 2, 1, 101U);
+    check_weight_tying_grad_check(ai::NormType::LayerNorm, ai::FFNType::GELU, 2, 2, 151U);
+}
+
+void test_forced_eos_and_split_utf8_streaming() {
+    ai::BPETokenizer tok(std::vector<std::string>{"<bos>", "<eos>"});
+    const auto eos_opt = tok.eos_id();
+    AI_CHECK_MSG(eos_opt.has_value(), "tokenizer must expose <eos>");
+    const std::int32_t eos_id = *eos_opt;
+    const std::int32_t tok_a = tok.encode("a", false, false).at(0);
+    const std::int32_t tok_b = tok.encode("b", false, false).at(0);
+    const std::size_t d_model = 4U;
+
+    auto find_emb_weight = [](ai::llm::MiniLLM& model) -> ai::Parameter* {
+        for (const auto& [name, ptr] : model.named_parameters()) {
+            if (name == "embedding.weight") {
+                return ptr;
+            }
+        }
+        return nullptr;
+    };
+
+    ai::llm::MiniLLMConfig cfg;
+    cfg.vocab_size = static_cast<Eigen::Index>(tok.vocab_size());
+    cfg.d_model = static_cast<Eigen::Index>(d_model);
+    cfg.n_layers = 1U;
+    cfg.n_heads = 2;
+    cfg.n_kv_heads = 1;
+    cfg.d_ff = 8;
+    cfg.max_seq_len = 16;
+    cfg.norm_type = ai::NormType::RMSNorm;
+    cfg.ffn_type = ai::FFNType::SwiGLU;
+    cfg.dropout = 0.0f;
+    cfg.seed = 808U;
+
+    // 1. Immediate <eos> stop on step 0 (emits 0 tokens)
+    {
+        ai::llm::MiniLLM model(cfg);
+        zero_decoder_blocks_for_identity(model);
+        ai::Parameter* emb = find_emb_weight(model);
+        AI_CHECK_MSG(emb != nullptr, "embedding.weight missing");
+        emb->data.fill(0.0f);
+        emb->data.data()[static_cast<std::size_t>(tok_a) * d_model] = 1.0f;
+        emb->data.data()[static_cast<std::size_t>(eos_id) * d_model] = 5.0f;
+
+        std::size_t callback_count = 0U;
+        const auto res =
+            ai::llm::generate_stream(model,
+                                     tok,
+                                     "a",
+                                     10U,
+                                     ai::SamplingConfig::greedy(),
+                                     42U,
+                                     [&](std::int32_t, std::string_view) { ++callback_count; });
+        AI_CHECK_MSG(res.generated_ids.empty() && res.generated_tokens == 0U &&
+                         callback_count == 0U && res.stopped_on_eos && !res.stopped_on_max_seq_len,
+                     "immediate <eos> must stop on step 0 without emitting tokens");
+    }
+
+    // 2. Early <eos> stop after emitting 1 token (a -> b -> <eos>) before max_new_tokens = 10
+    {
+        ai::llm::MiniLLM model(cfg);
+        zero_decoder_blocks_for_identity(model);
+        ai::Parameter* emb = find_emb_weight(model);
+        AI_CHECK_MSG(emb != nullptr, "embedding.weight missing");
+        emb->data.fill(0.0f);
+        emb->data.data()[static_cast<std::size_t>(tok_a) * d_model] = 1.0f;
+        emb->data.data()[static_cast<std::size_t>(tok_b) * d_model + 0U] = 2.0f;
+        emb->data.data()[static_cast<std::size_t>(tok_b) * d_model + 1U] = 2.0f;
+        emb->data.data()[static_cast<std::size_t>(eos_id) * d_model + 1U] = 5.0f;
+
+        std::vector<std::int32_t> streamed_ids;
+        const auto res = ai::llm::generate_stream(
+            model,
+            tok,
+            "a",
+            10U,
+            ai::SamplingConfig::greedy(),
+            42U,
+            [&](std::int32_t id, std::string_view) { streamed_ids.push_back(id); });
+        AI_CHECK_MSG(res.generated_ids == std::vector<std::int32_t>{tok_b} &&
+                         streamed_ids == std::vector<std::int32_t>{tok_b} &&
+                         res.generated_tokens == 1U && res.stopped_on_eos &&
+                         !res.stopped_on_max_seq_len,
+                     "forced <eos> after 1 token must stop immediately before max_new_tokens");
+    }
+
+    // 3. Multi-byte UTF-8 accent ('á' = C3 A1) and emoji (U+1F600 = F0 9F 98 80) split across
+    //    consecutive byte tokens streamed through generate_stream + Utf8StreamBuffer.
+    {
+        ai::llm::MiniLLMConfig u_cfg = cfg;
+        constexpr std::size_t kDim = 8U;
+        u_cfg.d_model = static_cast<Eigen::Index>(kDim);
+        u_cfg.d_ff = 16;
+        ai::llm::MiniLLM model(u_cfg);
+        zero_decoder_blocks_for_identity(model);
+        ai::Parameter* emb = find_emb_weight(model);
+        AI_CHECK_MSG(emb != nullptr, "embedding.weight missing");
+        emb->data.fill(0.0f);
+
+        const std::vector<std::int32_t> chain = {
+            tok.encode("!", false, false).at(0),
+            tok.encode(std::string_view("\xC3", 1U), false, false).at(0),
+            tok.encode(std::string_view("\xA1", 1U), false, false).at(0),
+            tok.encode(std::string_view("\xF0", 1U), false, false).at(0),
+            tok.encode(std::string_view("\x9F", 1U), false, false).at(0),
+            tok.encode(std::string_view("\x98", 1U), false, false).at(0),
+            tok.encode(std::string_view("\x80", 1U), false, false).at(0),
+            eos_id,
+        };
+        // w_0 = e_0, w_j = 3^j * (e_{j-1} + e_j), w_7 = 3^7 * e_6 so w_j·w_{j+1} = 3*s_j^2 >
+        // w_j·w_j = 2*s_j^2 > w_j·w_{j-1} = (1/3)*s_j^2 > 0 (exact in float32, max 2187).
+        float scale = 1.0f;
+        for (std::size_t j = 0U; j < chain.size(); ++j) {
+            float* row = emb->data.data() + static_cast<std::size_t>(chain[j]) * kDim;
+            if (j > 0U) {
+                row[j - 1U] = scale;
+            }
+            if (j + 1U < chain.size()) {
+                row[j] = scale;
+            }
+            scale *= 3.0f;
+        }
+
+        ai::llm::Utf8StreamBuffer utf8_buf;
+        std::vector<std::string> emitted_chunks;
+        std::string combined;
+        const auto res = ai::llm::generate_stream(model,
+                                                  tok,
+                                                  "!",
+                                                  16U,
+                                                  ai::SamplingConfig::greedy(),
+                                                  42U,
+                                                  [&](std::int32_t, std::string_view piece) {
+                                                      const std::string ready =
+                                                          utf8_buf.push(piece);
+                                                      if (!ready.empty()) {
+                                                          emitted_chunks.push_back(ready);
+                                                          combined += ready;
+                                                      }
+                                                  });
+        const std::string tail = utf8_buf.flush();
+        AI_CHECK_MSG(tail.empty(), "UTF-8 stream buffer must have no dangling bytes on completion");
+        AI_CHECK_MSG(res.stopped_on_eos && res.generated_tokens == 6U,
+                     "UTF-8 split sequence must emit 6 byte tokens and stop on <eos>");
+        const std::vector<std::string> expected_chunks = {"\xC3\xA1", "\xF0\x9F\x98\x80"};
+        AI_CHECK_MSG(emitted_chunks == expected_chunks,
+                     "Utf8StreamBuffer must emit complete accent and emoji chunks without splits");
+        AI_CHECK_MSG(combined.find("\xEF\xBF\xBD") == std::string::npos,
+                     "streamed UTF-8 output must not contain U+FFFD replacement characters");
+    }
+}
+
+void test_weight_tied_identity_and_corrupt_load_strong_guarantee(const std::filesystem::path& dir) {
+    ai::llm::MiniLLMConfig cfg;
+    cfg.vocab_size = 11;
+    cfg.d_model = 8;
+    cfg.n_layers = 2U;
+    cfg.n_heads = 2;
+    cfg.n_kv_heads = 1;
+    cfg.d_ff = 12;
+    cfg.max_seq_len = 8;
+    cfg.norm_type = ai::NormType::RMSNorm;
+    cfg.ffn_type = ai::FFNType::SwiGLU;
+    cfg.dropout = 0.0f;
+    cfg.seed = 909U;
+
+    auto read_bytes = [](const std::filesystem::path& p) -> std::vector<std::uint8_t> {
+        std::ifstream in(p, std::ios::binary | std::ios::ate);
+        AI_CHECK_MSG(in.is_open(), "failed to open checkpoint file for reading");
+        const std::streamoff sz = in.tellg();
+        AI_CHECK_MSG(sz >= 0, "tellg failed");
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(sz));
+        in.seekg(0, std::ios::beg);
+        if (!bytes.empty()) {
+            in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(sz));
+            AI_CHECK_MSG(static_cast<bool>(in), "failed to read checkpoint bytes");
+        }
+        return bytes;
+    };
+    auto write_bytes = [](const std::filesystem::path& p, const std::vector<std::uint8_t>& bytes) {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        AI_CHECK_MSG(out.is_open(), "failed to open corrupt checkpoint file for writing");
+        if (!bytes.empty()) {
+            out.write(reinterpret_cast<const char*>(bytes.data()),
+                      static_cast<std::streamsize>(bytes.size()));
+            AI_CHECK_MSG(static_cast<bool>(out), "failed to write corrupt checkpoint bytes");
+        }
+    };
+    auto find_tied_param = [](ai::llm::MiniLLM& model) -> ai::Parameter* {
+        ai::Parameter* tied = nullptr;
+        std::size_t emb_count = 0U;
+        std::size_t lm_head_count = 0U;
+        std::unordered_set<const ai::Parameter*> unique_ptrs;
+        for (const auto& [name, ptr] : model.named_parameters()) {
+            AI_CHECK_MSG(unique_ptrs.insert(ptr).second, "duplicate parameter ptr in MiniLLM");
+            if (name == "embedding.weight") {
+                ++emb_count;
+                tied = ptr;
+            }
+            if (name.find("lm_head") != std::string::npos) {
+                ++lm_head_count;
+            }
+        }
+        AI_CHECK_MSG(emb_count == 1U && lm_head_count == 0U && tied != nullptr,
+                     "MiniLLM must expose single tied embedding.weight parameter");
+        return tied;
+    };
+
+    const ai::IntTensor ids = make_int_tensor(ai::TensorShape({2U, 3U}), {0, 2, 4, 1, 0, 7});
+    const ai::Tensor dy = make_random_tensor(ai::TensorShape({2U, 3U, 11U}), 910U);
+
+    // 1. Produce a valid source checkpoint after 2 steps so optimizer moments & scheduler advance.
+    ai::llm::MiniLLM src(cfg);
+    auto src_groups = ai::llm::build_param_groups(src, 0.02f);
+    ai::AdamW src_opt(
+        ai::ParamGroups::from_vector(std::move(src_groups)), 1e-2f, 0.9f, 0.999f, 1e-8f, 0.02f);
+    ai::WarmupCosineLR src_sched(src_opt, 2U, 10U, 1e-3f, 0.5f);
+    for (int s = 0; s < 2; ++s) {
+        src_opt.zero_grad();
+        static_cast<void>(src.forward_tokens(ids));
+        src.backward_tokens(dy);
+        src_opt.step();
+        src_sched.step();
+    }
+    const std::filesystem::path valid_path = dir / "valid_llm.ckpt";
+    const ai::io::Metadata src_meta{{"arch", "mini_llm"}, {"step", "2"}};
+    ai::io::save_checkpoint(valid_path, src, &src_opt, &src_sched, src_meta);
+
+    // Also save a valid-CRC32 checkpoint with mismatched d_ff to trigger semantic rejection.
+    ai::llm::MiniLLMConfig alt_cfg = cfg;
+    alt_cfg.d_ff = 16;
+    ai::llm::MiniLLM alt_model(alt_cfg);
+    const std::filesystem::path mismatch_path = dir / "mismatch_dff_llm.ckpt";
+    ai::io::save_checkpoint(mismatch_path, alt_model);
+
+    // 2. Prepare target with distinct weights, non-zero grads, non-zero optimizer/scheduler state.
+    ai::llm::MiniLLMConfig dst_cfg = cfg;
+    dst_cfg.seed = 919U;
+    ai::llm::MiniLLM dst(dst_cfg);
+    auto dst_groups = ai::llm::build_param_groups(dst, 0.02f);
+    ai::AdamW dst_opt(
+        ai::ParamGroups::from_vector(std::move(dst_groups)), 5e-3f, 0.9f, 0.999f, 1e-8f, 0.02f);
+    ai::WarmupCosineLR dst_sched(dst_opt, 3U, 12U, 5e-4f, 0.25f);
+    dst_opt.zero_grad();
+    static_cast<void>(dst.forward_tokens(ids));
+    dst.backward_tokens(dy);
+    dst_opt.step();
+    dst_sched.step();
+    // Leave non-zero Parameter::grad intact on dst before failing load_checkpoint calls.
+    ai::Parameter* const tied_before = find_tied_param(dst);
+    const float* const tied_grad_before = tied_before->grad.data();
+
+    const auto dst_params = dst.parameters();
+    std::vector<ai::Tensor> snap_data;
+    std::vector<ai::Tensor> snap_grad;
+    snap_data.reserve(dst_params.size());
+    snap_grad.reserve(dst_params.size());
+    for (const ai::Parameter* p : dst_params) {
+        snap_data.push_back(p->data.clone());
+        snap_grad.push_back(p->grad.clone());
+    }
+    const std::size_t snap_opt_step = dst_opt.step_count();
+    const float snap_opt_lr = dst_opt.lr();
+    const std::size_t snap_sched_step = dst_sched.step_count();
+    const std::vector<float> snap_sched_lrs = dst_sched.get_last_lr();
+    ai::io::Metadata loaded_meta{{"sentinel", "keep_me"}};
+    const ai::io::Metadata snap_meta = loaded_meta;
+
+    const std::filesystem::path snap_ckpt = dir / "dst_before.ckpt";
+    ai::io::save_checkpoint(snap_ckpt, dst, &dst_opt, &dst_sched, snap_meta);
+    const std::vector<std::uint8_t> snap_ckpt_bytes = read_bytes(snap_ckpt);
+
+    const std::vector<std::uint8_t> good_bytes = read_bytes(valid_path);
+    std::vector<std::uint8_t> bad_crc = good_bytes;
+    bad_crc[bad_crc.size() / 2U] ^= 0x5AU;
+    const std::filesystem::path bad_crc_path = dir / "bad_crc_llm.ckpt";
+    write_bytes(bad_crc_path, bad_crc);
+
+    std::vector<std::uint8_t> trunc_bytes(
+        good_bytes.begin(),
+        good_bytes.begin() + static_cast<std::ptrdiff_t>(good_bytes.size() / 2U));
+    const std::filesystem::path trunc_path = dir / "trunc_llm.ckpt";
+    write_bytes(trunc_path, trunc_bytes);
+
+    std::vector<std::uint8_t> trailing_bytes = good_bytes;
+    trailing_bytes.push_back(0xEEU);
+    const std::filesystem::path trailing_path = dir / "trailing_llm.ckpt";
+    write_bytes(trailing_path, trailing_bytes);
+
+    const std::filesystem::path after_ckpt = dir / "dst_after.ckpt";
+    auto assert_dst_intact = [&](const char* ctx) {
+        const auto cur_params = dst.parameters();
+        AI_CHECK_MSG(cur_params.size() == dst_params.size(), ctx);
+        for (std::size_t i = 0U; i < cur_params.size(); ++i) {
+            AI_CHECK_MSG(cur_params[i] == dst_params[i], ctx);
+            AI_CHECK_MSG(tensors_bitwise_equal(cur_params[i]->data, snap_data[i]), ctx);
+            AI_CHECK_MSG(tensors_bitwise_equal(cur_params[i]->grad, snap_grad[i]), ctx);
+        }
+        AI_CHECK_MSG(dst_opt.step_count() == snap_opt_step, ctx);
+        AI_CHECK_MSG(float_bitwise_equal(dst_opt.lr(), snap_opt_lr), ctx);
+        AI_CHECK_MSG(dst_sched.step_count() == snap_sched_step, ctx);
+        AI_CHECK_MSG(dst_sched.get_last_lr() == snap_sched_lrs, ctx);
+        AI_CHECK_MSG(loaded_meta == snap_meta, ctx);
+        ai::io::save_checkpoint(after_ckpt, dst, &dst_opt, &dst_sched, loaded_meta);
+        AI_CHECK_MSG(read_bytes(after_ckpt) == snap_ckpt_bytes, ctx);
+    };
+
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { ai::io::load_checkpoint(bad_crc_path, dst, &dst_opt, &dst_sched, &loaded_meta); },
+        "corrupt CRC32 MiniLLM checkpoint must throw");
+    assert_dst_intact("Strong Exception Guarantee violated after CRC32 failure");
+
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { ai::io::load_checkpoint(trunc_path, dst, &dst_opt, &dst_sched, &loaded_meta); },
+        "truncated MiniLLM checkpoint must throw");
+    assert_dst_intact("Strong Exception Guarantee violated after truncated load");
+
+    ai::test::expect_throws<std::runtime_error>(
+        [&]() { ai::io::load_checkpoint(trailing_path, dst, &dst_opt, &dst_sched, &loaded_meta); },
+        "trailing-byte MiniLLM checkpoint must throw");
+    assert_dst_intact("Strong Exception Guarantee violated after trailing-byte load");
+
+    ai::test::expect_throws<std::invalid_argument>(
+        [&]() { ai::io::load_checkpoint(mismatch_path, dst, &dst_opt, &dst_sched, &loaded_meta); },
+        "mismatched d_ff MiniLLM checkpoint must throw");
+    assert_dst_intact("Strong Exception Guarantee violated after shape mismatch load");
+
+    // 3. Valid reload preserves exact weight-tied Parameter* and grad storage while move-committing
+    //    new Tensor storage into Parameter::data (Strong Exception Guarantee / alias safety).
+    ai::io::load_checkpoint(valid_path, dst, &dst_opt, &dst_sched, &loaded_meta);
+    AI_CHECK_MSG(loaded_meta == src_meta, "valid load_checkpoint must update metadata");
+    ai::Parameter* const tied_after = find_tied_param(dst);
+    AI_CHECK_MSG(tied_after == tied_before,
+                 "embedding.weight Parameter* address changed after load_checkpoint");
+    AI_CHECK_MSG(tied_after->grad.data() == tied_grad_before,
+                 "embedding.weight grad pointer changed after load_checkpoint");
+
+    // Confirm the reloaded embedding.weight memory is literally the matrix used by the output
+    // projection by checking exact finite-difference gradient agreement on tied_after post-reload.
+    const ai::Tensor weights = make_random_tensor(ai::TensorShape({2U, 3U, 11U}), 922U);
+    dst.zero_grad();
+    const ai::Tensor reloaded_logits = dst.forward_tokens(ids);
+    dst.backward_tokens(weights);
+    const ai::Tensor reloaded_tied_grad = tied_after->grad.clone();
+    auto eval_reloaded_loss = [&]() -> double {
+        ai::NoGradGuard guard;
+        return ai::test::weighted_loss(dst.forward_tokens(ids), weights);
+    };
+    ai::test::check_finite_diff(tied_after->data,
+                                reloaded_tied_grad,
+                                eval_reloaded_loss,
+                                1e-3f,
+                                2e-3f,
+                                5e-3f,
+                                "post-reload tied embedding/LMHead gradient mismatch");
+
+    // Mutate an unseen vocab row (id 10, never present in ids) directly through tied_after->data;
+    // output logit column 10 must change while other columns stay bitwise identical, proving the
+    // output projection reads directly from tied_after's exact storage address.
+    constexpr std::size_t kUnseenToken = 10U;
+    ai::Tensor orig_row = tied_after->data.slice(0U, kUnseenToken, kUnseenToken + 1U).contiguous();
+    float* unseen_ptr =
+        tied_after->data.data() + kUnseenToken * static_cast<std::size_t>(cfg.d_model);
+    for (Eigen::Index c = 0; c < cfg.d_model; ++c) {
+        unseen_ptr[c] += 2.0f;
+    }
+    ai::Tensor shifted_logits;
+    {
+        ai::NoGradGuard guard;
+        shifted_logits = dst.forward_tokens(ids);
+    }
+    for (Eigen::Index c = 0; c < cfg.d_model; ++c) {
+        unseen_ptr[c] = orig_row.data()[c];
+    }
+    bool unseen_col_changed = false;
+    for (std::size_t b = 0U; b < 2U; ++b) {
+        for (std::size_t t = 0U; t < 3U; ++t) {
+            for (std::size_t v = 0U; v < 11U; ++v) {
+                const float before = reloaded_logits.at({b, t, v});
+                const float after = shifted_logits.at({b, t, v});
+                if (v == kUnseenToken) {
+                    if (before != after) {
+                        unseen_col_changed = true;
+                    }
+                } else {
+                    AI_CHECK_MSG(float_bitwise_equal(before, after),
+                                 "mutating unseen tied row must only affect its LMHead logit col");
+                }
+            }
+        }
+    }
+    AI_CHECK_MSG(unseen_col_changed,
+                 "mutating embedding.weight post-reload must directly alter LMHead output logits");
 }
 
 void check_kv_equivalence_for_config(ai::NormType norm_type,
@@ -321,6 +752,16 @@ void check_kv_equivalence_for_config(ai::NormType norm_type,
         ai::test::expect_throws<std::logic_error>(
             [&]() { static_cast<void>(model.forward_cached(full_ids, cache)); },
             "forward_cached outside NoGradGuard must throw");
+    }
+
+    // forward_cached while is_training() == true must throw even under NoGradGuard
+    {
+        ai::TrainingModeGuard train_guard(model, true);
+        ai::NoGradGuard no_grad;
+        ai::KVCache cache = model.make_kv_cache(batch);
+        ai::test::expect_throws<std::logic_error>(
+            [&]() { static_cast<void>(model.forward_cached(full_ids, cache)); },
+            "forward_cached while is_training() must throw");
     }
 
     ai::NoGradGuard no_grad;
@@ -409,6 +850,7 @@ void test_forward_cached_equivalence() {
     const ai::Tensor dy = make_random_tensor(ai::TensorShape({1U, 3U, 11U}), 304U);
     static_cast<void>(model.forward_tokens(train_ids));
     {
+        ai::TrainingModeGuard mode_guard(model, false);
         ai::NoGradGuard no_grad;
         ai::KVCache cache = model.make_kv_cache(1U);
         static_cast<void>(model.forward_cached(train_ids, cache));
@@ -539,18 +981,66 @@ void test_eval_dropout_and_generate_edge_cases() {
     AI_CHECK_MSG(saw_divergence,
                  "generate_stream should diverge across different seeds when T > 0");
 
-    // 3. max_new_tokens == 0 returns cleanly
+    // 3. max_new_tokens == 0 returns cleanly, yet still validates sampling_config first
     const auto g_zero =
         ai::llm::generate_stream(model, tok, "Once", 0U, ai::SamplingConfig::greedy(), 42U);
     AI_CHECK_MSG(
         g_zero.generated_ids.empty() && !g_zero.stopped_on_eos && !g_zero.stopped_on_max_seq_len,
         "max_new_tokens == 0 must return empty result");
+    {
+        ai::SamplingConfig bad_temp{.temperature = -0.5f};
+        ai::test::expect_throws<std::invalid_argument>(
+            [&]() {
+                static_cast<void>(ai::llm::generate_stream(model, tok, "Once", 0U, bad_temp, 42U));
+            },
+            "max_new_tokens == 0 must still reject negative temperature");
+        ai::SamplingConfig bad_top_p{.top_p = 0.0f};
+        ai::test::expect_throws<std::invalid_argument>(
+            [&]() {
+                static_cast<void>(ai::llm::generate_stream(model, tok, "Once", 0U, bad_top_p, 42U));
+            },
+            "max_new_tokens == 0 must still reject top_p == 0");
+        ai::SamplingConfig bad_rep{.repetition_penalty = 0.0f};
+        ai::test::expect_throws<std::invalid_argument>(
+            [&]() {
+                static_cast<void>(ai::llm::generate_stream(model, tok, "Once", 0U, bad_rep, 42U));
+            },
+            "max_new_tokens == 0 must still reject repetition_penalty == 0");
+    }
+
+    // 3b. Utf8StreamBuffer holds incomplete multi-byte codepoints across pieces and drains on flush
+    {
+        ai::llm::Utf8StreamBuffer buf;
+        AI_CHECK_MSG(buf.push("ok ") == "ok ", "ASCII must emit immediately");
+        // 2-byte UTF-8: 'á' = C3 A1
+        AI_CHECK_MSG(buf.push("caf\xC3") == "caf", "leading 2-byte UTF-8 must be held back");
+        AI_CHECK_MSG(buf.push("\xA1!") == "\xC3\xA1!", "completed 2-byte UTF-8 must emit");
+        // 3-byte UTF-8: '€' = E2 82 AC
+        AI_CHECK_MSG(buf.push("\xE2").empty(), "1/3 byte must be held back");
+        AI_CHECK_MSG(buf.push("\x82").empty(), "2/3 byte must be held back");
+        AI_CHECK_MSG(buf.push("\xAC") == "\xE2\x82\xAC", "3/3 byte must emit complete euro sign");
+        // 4-byte UTF-8 emoji: U+1F600 = F0 9F 98 80
+        AI_CHECK_MSG(buf.push("\xF0\x9F").empty(), "2/4 emoji bytes must be held back");
+        AI_CHECK_MSG(buf.push("\x98\x80") == "\xF0\x9F\x98\x80",
+                     "4/4 emoji bytes must emit complete emoji");
+        // Invalid standalone/overlong/surrogate bytes release without stalling following ASCII
+        AI_CHECK_MSG(buf.push("\x80X") == "\x80X", "bare continuation byte must not stall");
+        AI_CHECK_MSG(buf.push("\xC0Y") == "\xC0Y", "overlong lead byte must not stall");
+        AI_CHECK_MSG(buf.push("\xED\xA0Z") == "\xED\xA0Z", "UTF-16 surrogate must not stall");
+        AI_CHECK_MSG(buf.push("\xF4\x90W") == "\xF4\x90W", "out-of-range U+110000 must not stall");
+        // Incomplete tail drained cleanly on flush()
+        AI_CHECK_MSG(buf.push("\xF0\x9F").empty(), "trailing incomplete emoji held");
+        AI_CHECK_MSG(buf.flush() == "\xF0\x9F", "flush() must drain trailing bytes");
+        AI_CHECK_MSG(buf.flush().empty(), "second flush() must be empty");
+    }
 
     // 4. Empty prompt uses <bos> when configured
     const auto g_empty =
         ai::llm::generate_stream(model, tok, "", 2U, ai::SamplingConfig::greedy(), 42U);
-    AI_CHECK_MSG(g_empty.prompt_ids.size() == 1U && g_empty.prompt_ids[0] == *tok.bos_id(),
-                 "empty prompt must start with <bos> when configured");
+    const auto bos_id = tok.bos_id();
+    AI_CHECK_MSG(
+        g_empty.prompt_ids.size() == 1U && bos_id.has_value() && g_empty.prompt_ids[0] == bos_id,
+        "empty prompt must start with <bos> when configured");
 
     // 5. Empty prompt throws explicitly when <bos> is NOT configured
     {
@@ -748,6 +1238,51 @@ void test_trainer_split_grad_accum_and_resume(const std::filesystem::path& dir) 
     ai::io::Metadata loaded;
     ai::io::load_checkpoint(save_dir / "latest.ckpt", m_part2, &opt_p2, &sched_p2, &loaded);
     AI_CHECK_MSG(loaded.at("step") == "6", "saved step metadata must be 6");
+    AI_CHECK_MSG(loaded.at("seed") == "707", "saved seed metadata must be 707");
+    AI_CHECK_MSG(loaded.at("batch_size") == "4", "saved batch_size metadata must be 4");
+    AI_CHECK_MSG(loaded.at("grad_accum_steps") == "2", "saved grad_accum_steps metadata must be 2");
+
+    // 4. Double-precision perplexity/loss metadata does not overflow float when loss > 88.72
+    {
+        const std::filesystem::path high_dir = dir / "high_loss_meta";
+        ai::llm::MiniLLM m_hi(cfg);
+        for (ai::Parameter* p : m_hi.parameters()) {
+            if (p->data.rank() == 2) {
+                p->data.fill(0.0f);
+            }
+        }
+        // Push tied embedding row 0 strongly negative and row 1 strongly positive for huge loss
+        auto named = m_hi.named_parameters();
+        for (const auto& [name, p] : named) {
+            if (name == "embedding.weight") {
+                for (std::size_t r = 0; r < p->data.dim(0); ++r) {
+                    for (std::size_t c = 0; c < p->data.dim(1); ++c) {
+                        p->data.data()[r * p->data.dim(1) + c] = (r == 0U) ? -25.0f : 25.0f;
+                    }
+                }
+            }
+        }
+        // Use a tiny dataset whose target is token 0 while inputs drive logits toward row 1
+        std::vector<std::int32_t> hi_tokens = {1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0};
+        ai::TokenDataset hi_ds(hi_tokens, 4U);
+        auto g_hi = ai::llm::build_param_groups(m_hi, 0.0f);
+        ai::AdamW opt_hi(ai::ParamGroups::from_vector(std::move(g_hi)), 0.0f);
+        ai::llm::LLMTrainOptions opts_hi;
+        opts_hi.total_steps = 1U;
+        opts_hi.batch_size = 2U;
+        opts_hi.save_every = 1U;
+        opts_hi.save_dir = high_dir;
+        opts_hi.clip_norm = std::nullopt;
+        const auto res_hi = ai::llm::train_llm(m_hi, opt_hi, hi_ds, opts_hi);
+        const ai::io::Metadata hi_meta = ai::io::read_checkpoint_metadata(high_dir / "latest.ckpt");
+        AI_CHECK_MSG(res_hi.last_loss > 88.72,
+                     "test setup requires loss > 88.72 to detect float32 perplexity overflow");
+        AI_CHECK_MSG(hi_meta.at("perplexity") != "inf" && hi_meta.at("perplexity") != "+inf",
+                     "checkpoint perplexity metadata must remain finite in double precision");
+        const double parsed_ppl = std::stod(hi_meta.at("perplexity"));
+        AI_CHECK_MSG(std::isfinite(parsed_ppl) && parsed_ppl > 1e38,
+                     "checkpoint perplexity metadata must preserve values exceeding FLT_MAX");
+    }
 
     ai::llm::LLMTrainOptions opts_p2 = opts_full;
     opts_p2.start_step = 6U;
@@ -778,11 +1313,16 @@ void test_trainer_split_grad_accum_and_resume(const std::filesystem::path& dir) 
 }
 
 void test_cli_parse_args() {
-    // Help
+    // Help and usage_text content
     {
         ArgvBuilder args({"ai_llm", "--help"});
         const auto cfg = ai::llm::parse_args(args.argc(), args.argv());
         AI_CHECK_MSG(cfg.subcommand == ai::llm::Subcommand::Help, "--help must select Help");
+        const std::string help = ai::llm::usage_text("ai_llm");
+        AI_CHECK_MSG(help.find("-h") != std::string::npos &&
+                         help.find("--help") != std::string::npos &&
+                         help.find("min(steps, max(1, steps/10))") != std::string::npos,
+                     "usage_text must document -h/--help and exact --warmup-steps formula");
     }
 
     // Tokenize
@@ -889,6 +1429,60 @@ void test_cli_parse_args() {
                 "2"},
                "odd head_dim must throw");
     expect_bad({"ai_llm",
+                "train",
+                "--tokens",
+                "d.bin",
+                "--tokenizer",
+                "b.bin",
+                "--kv-heads",
+                "2147483648"},
+               "--kv-heads > INT32_MAX must throw");
+    expect_bad(
+        {"ai_llm", "train", "--tokens", "d.bin", "--tokenizer", "b.bin", "--d-ff", "2147483648"},
+        "--d-ff > INT32_MAX must throw");
+    expect_bad({"ai_llm",
+                "train",
+                "--tokens",
+                "d.bin",
+                "--tokenizer",
+                "b.bin",
+                "--lr",
+                "1e-3",
+                "--min-lr",
+                "2e-3"},
+               "--min-lr > --lr must throw");
+    expect_bad({"ai_llm", "train", "--tokens", "d.bin", "--tokenizer", "b.bin", "--min-lr", "1e-2"},
+               "--min-lr > default --lr must throw");
+    expect_bad({"ai_llm",
+                "train",
+                "--tokens",
+                "d.bin",
+                "--tokenizer",
+                "b.bin",
+                "--resume",
+                "c.ckpt",
+                "--lr",
+                "1e-3",
+                "--min-lr",
+                "2e-3"},
+               "--min-lr > explicit --lr on --resume must throw");
+    // On --resume without explicit --lr, --min-lr is allowed (checkpoint supplies actual lr)
+    {
+        ArgvBuilder args({"ai_llm",
+                          "train",
+                          "--tokens",
+                          "d.bin",
+                          "--tokenizer",
+                          "b.bin",
+                          "--resume",
+                          "c.ckpt",
+                          "--min-lr",
+                          "1e-3"});
+        const auto cfg = ai::llm::parse_args(args.argc(), args.argv());
+        AI_CHECK_MSG(cfg.train.min_lr_explicit && !cfg.train.lr_explicit,
+                     "--resume with --min-lr only must parse cleanly");
+    }
+    expect_bad({"ai_llm",
                 "generate",
                 "--checkpoint",
                 "c.ckpt",
@@ -899,6 +1493,17 @@ void test_cli_parse_args() {
                 "--top-p",
                 "0.0"},
                "top_p == 0.0 must throw");
+
+    // Dataset CRC32 determinism, sensitivity, and 8-char lowercase hex formatting
+    {
+        const std::vector<std::int32_t> a{1, 2, 3, 4, 5};
+        const std::vector<std::int32_t> b{1, 2, 3, 4, 6};
+        const std::string crc_a1 = ai::llm::compute_dataset_crc32(a);
+        const std::string crc_a2 = ai::llm::compute_dataset_crc32(a);
+        const std::string crc_b = ai::llm::compute_dataset_crc32(b);
+        AI_CHECK_MSG(crc_a1.size() == 8U && crc_a1 == crc_a2 && crc_a1 != crc_b,
+                     "compute_dataset_crc32 must be deterministic, sensitive, and 8 hex chars");
+    }
 
     // Tokenizer fingerprint determinism and sensitivity
     ai::BPETokenizer t1;
@@ -920,6 +1525,8 @@ void test_cli_parse_args() {
 int main() {
     ai::test::TempDirGuard temp("llm_model_suite");
     test_config_and_weight_tying_grad_check();
+    test_forced_eos_and_split_utf8_streaming();
+    test_weight_tied_identity_and_corrupt_load_strong_guarantee(temp.path());
     test_forward_cached_equivalence();
     test_param_groups();
     test_eval_dropout_and_generate_edge_cases();

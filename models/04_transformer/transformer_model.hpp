@@ -11,6 +11,7 @@
 #include "ai/tensor.hpp"
 #include "ai/tokenizer.hpp"
 #include "ai/transformer.hpp"
+#include "trainer_utils.hpp"
 
 #include <Eigen/Core>
 #include <cstddef>
@@ -25,7 +26,7 @@ namespace ai::transformer {
 /**
  * @brief Supported Stage 4 Transformer macro-architectures.
  */
-enum class TransformerArch {
+enum class TransformerArch : std::uint8_t {
     EncoderDecoder,  ///< Pre-Norm Encoder + causal/cross-attention Pre-Norm Decoder.
     DecoderOnly      ///< Pure causal Pre-Norm Decoder sequence model (bridge to Stage 5).
 };
@@ -33,7 +34,7 @@ enum class TransformerArch {
 /**
  * @brief Supported positional encoding strategies.
  */
-enum class PositionalType {
+enum class PositionalType : std::uint8_t {
     Sinusoidal,  ///< Additive fixed sinusoidal encoding with sqrt(d_model) embedding scaling.
     RoPE         ///< Rotary Positional Embedding applied inside self-attention.
 };
@@ -52,19 +53,7 @@ enum class PositionalType {
  */
 [[nodiscard]] std::string_view to_string(PositionalType pos) noexcept;
 
-/**
- * @brief Returns a canonical lowercase name for an ai::NormType enumerator.
- * @param norm Normalization enumerator to format.
- * @return String view naming the normalization layer, or "unknown" if unrecognized.
- */
-[[nodiscard]] std::string_view to_string(ai::NormType norm) noexcept;
-
-/**
- * @brief Returns a canonical lowercase name for an ai::FFNType enumerator.
- * @param ffn Feed-forward network enumerator to format.
- * @return String view naming the FFN type, or "unknown" if unrecognized.
- */
-[[nodiscard]] std::string_view to_string(ai::FFNType ffn) noexcept;
+using ai::to_string;
 
 /**
  * @brief Structural hyperparameters for Stage 4 Transformer models.
@@ -94,23 +83,7 @@ struct TransformerConfig {
  */
 void validate_config(const TransformerConfig& config);
 
-/**
- * @brief Splits module parameters into decay and no_decay AdamW parameter groups.
- *
- * Places every parameter whose name equals `"bias"` or ends with `".bias"`, or whose
- * `data.rank() == 1` (capturing LayerNorm `gamma`/`beta` and RMSNorm `gamma`), into the
- * `no_decay` group with `weight_decay = 0.0f`. All remaining parameters (2D weight matrices)
- * go into the `decay` group with `weight_decay = @p weight_decay`. Preserves first-appearance
- * order and omits a group only if empty.
- *
- * @param model Target Module whose named_parameters() are partitioned.
- * @param weight_decay Finite non-negative weight decay applied only to the decay group.
- * @return Ordered vector of non-empty ai::ParamGroup definitions (`decay` then `no_decay`).
- * @throws std::invalid_argument If @p weight_decay is non-finite or negative.
- * @throws std::logic_error If model.named_parameters() reports null pointers or empty/colliding
- *         names.
- */
-[[nodiscard]] std::vector<ai::ParamGroup> build_param_groups(ai::Module& model, float weight_decay);
+using ai::models::build_param_groups;
 
 /**
  * @brief Counts the total scalar parameter elements exposed by a module.

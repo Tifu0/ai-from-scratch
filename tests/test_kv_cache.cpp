@@ -232,6 +232,8 @@ void test_kv_cache_zero_copy_and_strides() {
     check_kv_zero_copy_case(3, 3, 6, 2, 12, 8, 100U);
     // MHA with B > 1 and n_kv_heads == n_heads > 1
     check_kv_zero_copy_case(1, 3, 4, 4, 10, 4, 200U);
+    // MQA with B > 1 and n_kv_heads == 1
+    check_kv_zero_copy_case(2, 3, 4, 1, 12, 8, 250U);
 }
 
 void run_mha_schedule_check(ai::MultiHeadAttention& mha,
@@ -289,6 +291,7 @@ void verify_mha_cached_case(const ai::MultiHeadAttentionConfig& cfg,
 
     // 3. Single-token prefill [0, 1) + token-by-token decode [1, T)
     std::vector<std::pair<std::size_t, std::size_t>> single_step;
+    single_step.reserve(seq_len);
     for (std::size_t t = 0; t < seq_len; ++t) {
         single_step.emplace_back(t, t + 1);
     }
@@ -367,6 +370,39 @@ void test_mha_forward_cached_equivalence() {
         16,
         331U);
 
+    // B=2, MQA (H=4, H_kv=1), with RoPE
+    verify_mha_cached_case(
+        ai::MultiHeadAttentionConfig{
+            .embed_dim = 16,
+            .n_heads = 4,
+            .n_kv_heads = 1,
+            .is_causal = true,
+            .use_bias = false,
+            .use_rope = true,
+            .rope_max_seq_len = 16,
+            .seed = 335U,
+        },
+        2,
+        11,
+        16,
+        336U);
+
+    // B=2, MQA (H=4, H_kv=1), without RoPE
+    verify_mha_cached_case(
+        ai::MultiHeadAttentionConfig{
+            .embed_dim = 16,
+            .n_heads = 4,
+            .n_kv_heads = 1,
+            .is_causal = true,
+            .use_bias = true,
+            .use_rope = false,
+            .seed = 337U,
+        },
+        2,
+        11,
+        16,
+        338U);
+
     // Eval mode with configured attn_dropout > 0 matches zero-dropout full forward.
     const ai::MultiHeadAttentionConfig drop_cfg{
         .embed_dim = 16,
@@ -442,6 +478,7 @@ void verify_decoder_cached_case(const ai::TransformerBlockConfig& cfg,
     run_decoder_schedule_check(block, cache, x, ref, chunked, 1e-4f);
 
     std::vector<std::pair<std::size_t, std::size_t>> single_step;
+    single_step.reserve(seq_len);
     for (std::size_t t = 0; t < seq_len; ++t) {
         single_step.emplace_back(t, t + 1);
     }
@@ -486,6 +523,74 @@ void test_decoder_block_and_stack_cached_equivalence() {
             16,
             430U + static_cast<std::uint32_t>(batch_size));
     }
+
+    // Remaining NormType x FFNType combinations, use_rope = false, and MQA (n_kv_heads = 1).
+    verify_decoder_cached_case(
+        ai::TransformerBlockConfig{
+            .d_model = 16,
+            .n_heads = 4,
+            .n_kv_heads = 2,
+            .d_ff = 32,
+            .norm_type = ai::NormType::LayerNorm,
+            .ffn_type = ai::FFNType::SwiGLU,
+            .use_bias = true,
+            .use_rope = true,
+            .rope_max_seq_len = 16,
+            .seed = 440U,
+        },
+        2,
+        11,
+        16,
+        441U);
+    verify_decoder_cached_case(
+        ai::TransformerBlockConfig{
+            .d_model = 16,
+            .n_heads = 4,
+            .n_kv_heads = 1,
+            .d_ff = 32,
+            .norm_type = ai::NormType::LayerNorm,
+            .ffn_type = ai::FFNType::SwiGLU,
+            .use_bias = false,
+            .use_rope = false,
+            .seed = 442U,
+        },
+        2,
+        11,
+        16,
+        443U);
+    verify_decoder_cached_case(
+        ai::TransformerBlockConfig{
+            .d_model = 16,
+            .n_heads = 4,
+            .n_kv_heads = 1,
+            .d_ff = 32,
+            .norm_type = ai::NormType::RMSNorm,
+            .ffn_type = ai::FFNType::GELU,
+            .use_bias = false,
+            .use_rope = true,
+            .rope_max_seq_len = 16,
+            .seed = 444U,
+        },
+        2,
+        11,
+        16,
+        445U);
+    verify_decoder_cached_case(
+        ai::TransformerBlockConfig{
+            .d_model = 16,
+            .n_heads = 4,
+            .n_kv_heads = 2,
+            .d_ff = 32,
+            .norm_type = ai::NormType::RMSNorm,
+            .ffn_type = ai::FFNType::GELU,
+            .use_bias = true,
+            .use_rope = false,
+            .seed = 446U,
+        },
+        2,
+        11,
+        16,
+        447U);
 
     // Multi-layer stack (L = 3) sharing one KVCache(3, ...) with B = 2 and H_kv = 2.
     constexpr std::size_t kLayers = 3;
@@ -588,6 +693,7 @@ void test_decoder_block_and_stack_cached_equivalence() {
     run_stack_schedule({{0, 3}, {3, 7}, {7, kSeqLen}});
 
     std::vector<std::pair<std::size_t, std::size_t>> single_step;
+    single_step.reserve(kSeqLen);
     for (std::size_t t = 0; t < kSeqLen; ++t) {
         single_step.emplace_back(t, t + 1);
     }
@@ -772,6 +878,87 @@ void test_padding_mask_and_isolation() {
             "DecoderBlock forward_cached mask with value 2 must throw");
         AI_CHECK(cache_clean.seq_len(0) == 4);
     }
+
+    // 3. Exact isolation when masked <pad> positions contain NaN, +inf, and -inf.
+    {
+        ai::Tensor x_poisoned = x.clone();
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pos_inf = std::numeric_limits<float>::infinity();
+        const float neg_inf = -std::numeric_limits<float>::infinity();
+        for (std::size_t b = 0; b < kBatch; ++b) {
+            for (std::size_t t = 0; t < kSeqLen; ++t) {
+                if (full_mask.at({b, t}) == 1) {
+                    for (std::size_t d = 0; d < kDModel; ++d) {
+                        const std::size_t kind = (b + t + d) % 3;
+                        x_poisoned.at({b, t, d}) =
+                            (kind == 0) ? qnan : ((kind == 1) ? pos_inf : neg_inf);
+                    }
+                }
+            }
+        }
+
+        const std::vector<std::pair<std::size_t, std::size_t>> schedule{
+            {0, 4}, {4, 5}, {5, 6}, {6, 8}};
+
+        ai::MultiHeadAttention mha(ai::MultiHeadAttentionConfig{
+            .embed_dim = static_cast<Eigen::Index>(kDModel),
+            .n_heads = 4,
+            .n_kv_heads = 1,
+            .is_causal = true,
+            .use_bias = false,
+            .use_rope = true,
+            .rope_max_seq_len = static_cast<Eigen::Index>(kMaxSeq),
+            .seed = 520U,
+        });
+        ai::TransformerDecoderBlock dec(ai::TransformerBlockConfig{
+            .d_model = static_cast<Eigen::Index>(kDModel),
+            .n_heads = 4,
+            .n_kv_heads = 1,
+            .d_ff = 32,
+            .norm_type = ai::NormType::RMSNorm,
+            .ffn_type = ai::FFNType::GELU,
+            .use_bias = true,
+            .use_rope = false,
+            .seed = 521U,
+        });
+        mha.set_training(false);
+        dec.set_training(false);
+
+        ai::NoGradGuard guard;
+        ai::KVCache mha_clean(1, kBatch, 1, kMaxSeq, 4);
+        ai::KVCache mha_pois(1, kBatch, 1, kMaxSeq, 4);
+        ai::KVCache dec_clean(1, kBatch, 1, kMaxSeq, 4);
+        ai::KVCache dec_pois(1, kBatch, 1, kMaxSeq, 4);
+
+        for (const auto& [start, end] : schedule) {
+            const ai::IntTensor step_mask = full_mask.slice(1, 0, end).contiguous();
+            const ai::Tensor x_c = x.slice(1, start, end).contiguous();
+            const ai::Tensor x_p = x_poisoned.slice(1, start, end).contiguous();
+
+            const ai::Tensor mo_c = mha.forward_cached(x_c, mha_clean, 0, step_mask);
+            const ai::Tensor mo_p = mha.forward_cached(x_p, mha_pois, 0, step_mask);
+            const ai::Tensor do_c = dec.forward_cached(x_c, dec_clean, 0, step_mask);
+            const ai::Tensor do_p = dec.forward_cached(x_p, dec_pois, 0, step_mask);
+
+            for (std::size_t b = 0; b < kBatch; ++b) {
+                for (std::size_t local_t = 0; local_t < end - start; ++local_t) {
+                    if (full_mask.at({b, start + local_t}) == 0) {
+                        for (std::size_t d = 0; d < kDModel; ++d) {
+                            const float mv_c = mo_c.at({b, local_t, d});
+                            const float mv_p = mo_p.at({b, local_t, d});
+                            const float dv_c = do_c.at({b, local_t, d});
+                            const float dv_p = do_p.at({b, local_t, d});
+                            AI_CHECK_MSG(std::isfinite(mv_p) && mv_p == mv_c,
+                                         "MHA unpadded output contaminated by NaN/inf <pad>");
+                            AI_CHECK_MSG(std::isfinite(dv_p) && dv_p == dv_c,
+                                         "DecoderBlock unpadded output contaminated by NaN/inf "
+                                         "<pad>");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 void test_guards_cross_rejection_and_backward_protection() {
@@ -805,6 +992,8 @@ void test_guards_cross_rejection_and_backward_protection() {
             .rope_max_seq_len = static_cast<Eigen::Index>(kMaxSeq),
             .seed = 611U,
         });
+        mha.set_training(false);
+        dec.set_training(false);
         ai::KVCache cache(2, kBatch, 2, kMaxSeq, 4);
 
         ai::test::expect_throws<std::logic_error>(
@@ -832,9 +1021,24 @@ void test_guards_cross_rejection_and_backward_protection() {
             "DecoderBlock forward_cached outside NoGradGuard on non-empty cache must throw");
         AI_CHECK(cache.seq_len(0) == 3);
         AI_CHECK(cache.seq_len(1) == 2);
+
+        // Training mode rejection under NoGradGuard leaves cache cursors untouched.
+        mha.set_training(true);
+        dec.set_training(true);
+        {
+            ai::NoGradGuard guard;
+            ai::test::expect_throws<std::logic_error>(
+                [&] { static_cast<void>(mha.forward_cached(x_tok, cache, 0)); },
+                "MHA forward_cached in training mode must throw");
+            ai::test::expect_throws<std::logic_error>(
+                [&] { static_cast<void>(dec.forward_cached(x_tok, cache, 1)); },
+                "DecoderBlock forward_cached in training mode must throw");
+        }
+        AI_CHECK(cache.seq_len(0) == 3);
+        AI_CHECK(cache.seq_len(1) == 2);
     }
 
-    // 2. Cross-attention rejection.
+    // 2. Cross-attention and non-causal rejection.
     {
         ai::MultiHeadAttention cross_mha(ai::MultiHeadAttentionConfig{
             .embed_dim = static_cast<Eigen::Index>(kDModel),
@@ -842,6 +1046,14 @@ void test_guards_cross_rejection_and_backward_protection() {
             .n_kv_heads = 2,
             .is_cross_attention = true,
             .seed = 620U,
+        });
+        ai::MultiHeadAttention non_causal_mha(ai::MultiHeadAttentionConfig{
+            .embed_dim = static_cast<Eigen::Index>(kDModel),
+            .n_heads = 4,
+            .n_kv_heads = 2,
+            .is_cross_attention = false,
+            .is_causal = false,
+            .seed = 622U,
         });
         ai::TransformerDecoderBlock cross_dec(ai::TransformerBlockConfig{
             .d_model = static_cast<Eigen::Index>(kDModel),
@@ -851,11 +1063,17 @@ void test_guards_cross_rejection_and_backward_protection() {
             .has_cross_attention = true,
             .seed = 621U,
         });
+        cross_mha.set_training(false);
+        non_causal_mha.set_training(false);
+        cross_dec.set_training(false);
         ai::KVCache cache(2, kBatch, 2, kMaxSeq, 4);
         ai::NoGradGuard guard;
         ai::test::expect_throws<std::logic_error>(
             [&] { static_cast<void>(cross_mha.forward_cached(x, cache, 0)); },
             "cross-attention MHA forward_cached must throw");
+        ai::test::expect_throws<std::logic_error>(
+            [&] { static_cast<void>(non_causal_mha.forward_cached(x, cache, 0)); },
+            "non-causal MHA forward_cached must throw");
         ai::test::expect_throws<std::logic_error>(
             [&] { static_cast<void>(cross_dec.forward_cached(x, cache, 1)); },
             "cross-attention DecoderBlock forward_cached must throw");
@@ -884,12 +1102,14 @@ void test_guards_cross_rejection_and_backward_protection() {
         static_cast<void>(mha_ref.forward(x));
         static_cast<void>(mha_test.forward(x));
         {
+            mha_test.set_training(false);
             ai::NoGradGuard guard;
             ai::KVCache cache(1, kBatch, 2, kMaxSeq, 4);
             static_cast<void>(mha_test.forward_cached(x, cache, 0));
             static_cast<void>(mha_test.forward_cached(x_tok, cache, 0));
             AI_CHECK(cache.seq_len(0) == 5);
         }
+        mha_test.set_training(true);
 
         const ai::Tensor dx_ref = mha_ref.backward(dy);
         const ai::Tensor dx_test = mha_test.backward(dy);
@@ -923,6 +1143,7 @@ void test_guards_cross_rejection_and_backward_protection() {
         static_cast<void>(dec_ref.forward(x));
         static_cast<void>(dec_test.forward(x));
         {
+            ai::TrainingModeGuard mode_guard(dec_test, false);
             ai::NoGradGuard guard;
             ai::KVCache cache(1, kBatch, 2, kMaxSeq, 4);
             static_cast<void>(dec_test.forward_cached(x, cache, 0));

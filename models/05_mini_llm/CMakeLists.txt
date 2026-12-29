@@ -29,7 +29,6 @@ add_executable(ai_llm main.cpp)
 target_link_libraries(ai_llm
     PRIVATE
         ai_llm_lib
-        ai_models_common
 )
 
 if(MSVC)

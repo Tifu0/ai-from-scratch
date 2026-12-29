@@ -20,7 +20,7 @@ namespace ai {
 /**
  * @brief Alignment scoring function selector for LuongAttention.
  */
-enum class LuongScore {
+enum class LuongScore : std::uint8_t {
     Dot,     ///< Unparameterized dot product: score(q, k) = q^T k (requires D_q == D_k).
     General  ///< Bilinear score: score(q, k) = q^T W_a k with W_a of shape (D_q, D_k).
 };
