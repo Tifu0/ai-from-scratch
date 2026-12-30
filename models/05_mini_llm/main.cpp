@@ -32,6 +32,15 @@
 #include <string_view>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <shellapi.h>
+#endif
+
 namespace {
 
 [[nodiscard]] std::string read_entire_corpus(const std::filesystem::path& path) {
@@ -459,26 +468,146 @@ int run_generate(const ai::llm::GenerateConfig& cfg) {
     return 0;
 }
 
+#ifdef _WIN32
+struct WideArgvGuard {
+    int argc{0};
+    LPWSTR* argv{nullptr};
+
+    WideArgvGuard() {
+        argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
+    }
+    ~WideArgvGuard() {
+        if (argv != nullptr) {
+            ::LocalFree(argv);
+        }
+    }
+
+    WideArgvGuard(const WideArgvGuard&) = delete;
+    WideArgvGuard& operator=(const WideArgvGuard&) = delete;
+    WideArgvGuard(WideArgvGuard&&) = delete;
+    WideArgvGuard& operator=(WideArgvGuard&&) = delete;
+};
+
+[[nodiscard]] std::string wide_to_utf8(const wchar_t* wide) {
+    if (wide == nullptr || wide[0] == L'\0') {
+        return {};
+    }
+    const int needed = ::WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        throw std::invalid_argument("Failed to convert Windows CLI argument from UTF-16 to UTF-8");
+    }
+    std::string utf8(static_cast<std::size_t>(needed), '\0');
+    const int written = ::WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, utf8.data(), needed, nullptr, nullptr);
+    if (written != needed) {
+        throw std::runtime_error(
+            "Unexpected length while converting Windows CLI argument to UTF-8");
+    }
+    utf8.pop_back();
+    return utf8;
+}
+
+void apply_wide_paths(int wargc, LPWSTR* wargv, ai::llm::CLIConfig& config) {
+    if (config.subcommand == ai::llm::Subcommand::Help || wargv == nullptr) {
+        return;
+    }
+    for (int i = 2; i < wargc; ++i) {
+        const std::string flag = wide_to_utf8(wargv[i]);
+        if (flag == "-h" || flag == "--help") {
+            return;
+        }
+        if (i + 1 >= wargc || wargv[i + 1] == nullptr) {
+            return;
+        }
+        ++i;
+        const std::filesystem::path wide_val(wargv[i]);
+        switch (config.subcommand) {
+            case ai::llm::Subcommand::Help:
+                return;
+            case ai::llm::Subcommand::Tokenize:
+                if (flag == "--input") {
+                    config.tokenize.input_path = wide_val;
+                } else if (flag == "--out-tokenizer") {
+                    config.tokenize.out_tokenizer_path = wide_val;
+                } else if (flag == "--out-tokens") {
+                    config.tokenize.out_tokens_path = wide_val;
+                }
+                break;
+            case ai::llm::Subcommand::Train:
+                if (flag == "--tokens") {
+                    config.train.tokens_path = wide_val;
+                } else if (flag == "--tokenizer") {
+                    config.train.tokenizer_path = wide_val;
+                } else if (flag == "--val-tokens") {
+                    config.train.val_tokens_path = wide_val;
+                } else if (flag == "--save-dir") {
+                    config.train.save_dir = wide_val;
+                } else if (flag == "--resume") {
+                    config.train.resume_path = wide_val;
+                }
+                break;
+            case ai::llm::Subcommand::Generate:
+                if (flag == "--checkpoint") {
+                    config.generate.checkpoint_path = wide_val;
+                } else if (flag == "--tokenizer") {
+                    config.generate.tokenizer_path = wide_val;
+                }
+                break;
+        }
+    }
+}
+#endif
+
+int dispatch_cli(const ai::llm::CLIConfig& config, std::string_view program_name) {
+    switch (config.subcommand) {
+        case ai::llm::Subcommand::Help:
+            std::cout << ai::llm::usage_text(program_name);
+            return 0;
+        case ai::llm::Subcommand::Tokenize:
+            return run_tokenize(config.tokenize);
+        case ai::llm::Subcommand::Train:
+            return run_train(config.train);
+        case ai::llm::Subcommand::Generate:
+            return run_generate(config.generate);
+    }
+    return 1;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
     try {
-        const ai::llm::CLIConfig config = ai::llm::parse_args(argc, argv);
-        switch (config.subcommand) {
-            case ai::llm::Subcommand::Help: {
-                const std::string_view prog =
-                    (argc > 0 && argv[0] != nullptr) ? std::string_view(argv[0]) : "ai_llm";
-                std::cout << ai::llm::usage_text(prog);
-                return 0;
-            }
-            case ai::llm::Subcommand::Tokenize:
-                return run_tokenize(config.tokenize);
-            case ai::llm::Subcommand::Train:
-                return run_train(config.train);
-            case ai::llm::Subcommand::Generate:
-                return run_generate(config.generate);
+#ifdef _WIN32
+        static_cast<void>(argc);
+        static_cast<void>(argv);
+        const WideArgvGuard wide_args;
+        if (wide_args.argv == nullptr || wide_args.argc <= 0) {
+            throw std::runtime_error("Failed to retrieve UTF-16 command line arguments on Windows");
         }
-        return 1;
+        std::vector<std::string> utf8_storage;
+        utf8_storage.reserve(static_cast<std::size_t>(wide_args.argc));
+        for (int i = 0; i < wide_args.argc; ++i) {
+            utf8_storage.push_back(wide_to_utf8(wide_args.argv[i]));
+        }
+        std::vector<char*> utf8_argv;
+        utf8_argv.reserve(utf8_storage.size() + 1U);
+        for (std::string& entry : utf8_storage) {
+            utf8_argv.push_back(entry.data());
+        }
+        utf8_argv.push_back(nullptr);
+        ai::llm::CLIConfig config = ai::llm::parse_args(wide_args.argc, utf8_argv.data());
+        apply_wide_paths(wide_args.argc, wide_args.argv, config);
+        const std::string_view prog = (!utf8_storage.empty() && !utf8_storage[0].empty())
+                                          ? std::string_view(utf8_storage[0])
+                                          : std::string_view("ai_llm");
+        return dispatch_cli(config, prog);
+#else
+        const ai::llm::CLIConfig config = ai::llm::parse_args(argc, argv);
+        const std::string_view prog =
+            (argc > 0 && argv[0] != nullptr) ? std::string_view(argv[0]) : "ai_llm";
+        return dispatch_cli(config, prog);
+#endif
     } catch (const std::exception& ex) {
         std::cerr << "Error: " << ex.what() << "\n";
         return 1;

@@ -31,6 +31,10 @@ target_link_libraries(ai_llm
         ai_llm_lib
 )
 
+if(WIN32)
+    target_link_libraries(ai_llm PRIVATE shell32)
+endif()
+
 if(MSVC)
     target_compile_options(ai_llm PRIVATE /W4 /permissive-)
 else()
