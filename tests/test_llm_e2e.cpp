@@ -58,37 +58,64 @@ ProcessResult run_process(const std::filesystem::path& exe_path,
     const std::filesystem::path err_file = scratch_dir / "stderr.txt";
 
 #ifdef _WIN32
-    auto quote_win_arg = [](const std::string& arg) {
-        std::string quoted = "\"";
-        for (const char ch : arg) {
-            if (ch == '"') {
-                quoted += "\\\"";
+    auto utf8_to_wide = [](std::string_view utf8) -> std::wstring {
+        if (utf8.empty()) {
+            return {};
+        }
+        const int needed = ::MultiByteToWideChar(
+            CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+        AI_CHECK_MSG(needed > 0, "MultiByteToWideChar failed while converting UTF-8 argument");
+        std::wstring wide(static_cast<std::size_t>(needed), L'\0');
+        const int written = ::MultiByteToWideChar(CP_UTF8,
+                                                  MB_ERR_INVALID_CHARS,
+                                                  utf8.data(),
+                                                  static_cast<int>(utf8.size()),
+                                                  wide.data(),
+                                                  needed);
+        AI_CHECK_MSG(written == needed, "MultiByteToWideChar returned unexpected length");
+        return wide;
+    };
+
+    auto quote_win_arg = [](const std::wstring& arg) {
+        std::wstring quoted = L"\"";
+        std::size_t backslashes = 0U;
+        for (const wchar_t ch : arg) {
+            if (ch == L'\\') {
+                ++backslashes;
+            } else if (ch == L'"') {
+                quoted.append(backslashes * 2U + 1U, L'\\');
+                quoted.push_back(L'"');
+                backslashes = 0U;
             } else {
-                quoted += ch;
+                quoted.append(backslashes, L'\\');
+                backslashes = 0U;
+                quoted.push_back(ch);
             }
         }
-        quoted += '"';
+        quoted.append(backslashes * 2U, L'\\');
+        quoted.push_back(L'"');
         return quoted;
     };
 
-    std::string cmdline = quote_win_arg(exe_path.string());
+    const std::wstring exe_w = exe_path.wstring();
+    std::wstring cmdline = quote_win_arg(exe_w);
     for (const std::string& arg : args) {
-        cmdline += ' ';
-        cmdline += quote_win_arg(arg);
+        cmdline += L' ';
+        cmdline += quote_win_arg(utf8_to_wide(arg));
     }
 
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
 
-    HANDLE h_out = ::CreateFileA(out_file.string().c_str(),
+    HANDLE h_out = ::CreateFileW(out_file.wstring().c_str(),
                                  GENERIC_WRITE,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE,
                                  &sa,
                                  CREATE_ALWAYS,
                                  FILE_ATTRIBUTE_NORMAL,
                                  nullptr);
-    HANDLE h_err = ::CreateFileA(err_file.string().c_str(),
+    HANDLE h_err = ::CreateFileW(err_file.wstring().c_str(),
                                  GENERIC_WRITE,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE,
                                  &sa,
@@ -98,7 +125,7 @@ ProcessResult run_process(const std::filesystem::path& exe_path,
     AI_CHECK_MSG(h_out != INVALID_HANDLE_VALUE && h_err != INVALID_HANDLE_VALUE,
                  "Failed to create stdout/stderr capture files");
 
-    STARTUPINFOA si{};
+    STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = h_out;
@@ -106,21 +133,13 @@ ProcessResult run_process(const std::filesystem::path& exe_path,
     si.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
 
     PROCESS_INFORMATION pi{};
-    std::vector<char> mutable_cmd(cmdline.begin(), cmdline.end());
-    mutable_cmd.push_back('\0');
-    const BOOL ok = ::CreateProcessA(exe_path.string().c_str(),
-                                     mutable_cmd.data(),
-                                     nullptr,
-                                     nullptr,
-                                     TRUE,
-                                     0,
-                                     nullptr,
-                                     nullptr,
-                                     &si,
-                                     &pi);
+    std::vector<wchar_t> mutable_cmd(cmdline.begin(), cmdline.end());
+    mutable_cmd.push_back(L'\0');
+    const BOOL ok = ::CreateProcessW(
+        exe_w.c_str(), mutable_cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi);
     ::CloseHandle(h_out);
     ::CloseHandle(h_err);
-    AI_CHECK_MSG(ok == TRUE, "CreateProcessA failed for ai_llm executable");
+    AI_CHECK_MSG(ok == TRUE, "CreateProcessW failed for ai_llm executable");
 
     ::WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD exit_code = 1;
@@ -964,6 +983,22 @@ int run_tests(int argc, char* argv[]) {
         AI_CHECK_MSG(empty_prompt.exit_code == 0 &&
                          (empty_prompt.stdout_text == "\n" || empty_prompt.stdout_text == "\r\n"),
                      "generate with empty prompt and --max-new-tokens 0 must exit 0 cleanly");
+
+        const std::string utf8_prompt = "caf\xC3\xA9 \xF0\x9F\x9A\x80";
+        const auto utf8_echo = run_process(exe,
+                                           {"generate",
+                                            "--checkpoint",
+                                            (save_dir / "best.ckpt").string(),
+                                            "--tokenizer",
+                                            bpe_path.string(),
+                                            "--prompt",
+                                            utf8_prompt,
+                                            "--max-new-tokens",
+                                            "0"},
+                                           temp.path());
+        AI_CHECK_MSG(utf8_echo.exit_code == 0 && (utf8_echo.stdout_text == utf8_prompt + "\n" ||
+                                                  utf8_echo.stdout_text == utf8_prompt + "\r\n"),
+                     "generate must preserve non-ASCII UTF-8 --prompt bytes losslessly");
     }
 
     std::cout << "MiniLLM E2E tests passed.\n";

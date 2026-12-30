@@ -16,8 +16,8 @@ The only addition to `core/` is a minimal metadata-inspection hook (`ai::io::rea
   - Strict embedding/head **weight tying** sharing a single `(V, D)` `Parameter*` (`padding_idx = std::nullopt`) with zero duplicated parameters in `parameters()` / `named_parameters()`, single canonical name `"embedding.weight"`, and additive gradient accumulation from both the output projection and token lookup paths.
   - Reusable training engine (`train_llm`, `evaluate_llm`) with automatic 2D+ weight-decay `AdamW` `ParamGroup`s, per-step `WarmupCosineLR`, global L2 `clip_grad_norm`, `grad_accum_steps`, overflow-safe `perplexity`, deterministic step-seeded window sampling for exact `--resume`, structured interval logging, and separate `best.ckpt` / `latest.ckpt` atomic `AICP` v1 checkpoints.
   - Streaming inference helper (`generate_stream`) running strictly under `TrainingModeGuard(false)` and `NoGradGuard`, using exact-capacity `KVCache` prefill plus token-by-token decode and `ai::Sampler`.
-  - Strict CLI executable `ai_llm` implementing subcommands `tokenize`, `train`, and `generate`.
-  - `README.md` project closure summarizing all 5 completed stages, `ai_llm` usage examples, and real CPU-measured `tokens/s` for training and `KVCache` generation.
+  - Strict CLI executable `ai_llm` implementing subcommands `tokenize`, `train`, and `generate`, with lossless UTF-8 `argv` decoding on Windows (`GetCommandLineW` / `CommandLineToArgvW` + UTF-8 path reconstruction in `main.cpp`) so non-ASCII `--prompt` values and paths are preserved regardless of the active ANSI codepage.
+  - Project closure documentation: concise `README.md` linking to detailed CPU/accuracy benchmarks in `docs/benchmarks.md` across all 5 completed stages.
 - **Out of scope:**
   - Untied embedding/head modes, Sinusoidal positional encoding variants, speculative factories/registries, or multi-sequence batched generation.
   - Any modification to `Embedding`, `Linear`, `TransformerDecoderBlock`, `KVCache`, `BPETokenizer`, `TokenDataset`, `Sampler`, or `models/04_transformer/`.
@@ -162,9 +162,9 @@ Namespace: `ai::llm`.
     1. `ai_llm tokenize` creates valid `bpe.bin` (`AIBP` magic) and `data.bin` (`AITD` magic).
     2. `ai_llm train --steps 30 --stop-at-step 15` reduces `loss` and `perplexity` deterministically and saves `best.ckpt` and `latest.ckpt`.
     3. `ai_llm train --steps 30 --resume ckpts/latest.ckpt` continues cleanly from step 16 to 30 with continuous mid-cosine LR (no warmup reset) and no loss spike; mismatched `--steps 40 --resume` exits `1`; re-running `--steps 30 --resume` after completion exits `0` with no-op notice.
-    4. `ai_llm generate --checkpoint ckpts/best.ckpt` reconstructs model config from checkpoint metadata without architecture flags, emits identical stdout for identical `--seed`, and distinct stdout for different `--seed` when `--temperature > 0`.
+    4. `ai_llm generate --checkpoint ckpts/best.ckpt` reconstructs model config from checkpoint metadata without architecture flags, emits identical stdout for identical `--seed`, distinct stdout for different `--seed` when `--temperature > 0`, and echoes non-ASCII UTF-8 `--prompt` bytes losslessly on Windows and POSIX (with `--max-new-tokens 0`).
     5. Invalid flags, missing subcommands, and tokenizer/config mismatches exit `1`.
-- **Closure & benchmarks (`README.md`):** update `README.md` documenting all 5 stages, `ai_llm` CLI guide, and real CPU-measured train/decode `tokens/s`.
+- **Closure & benchmarks (`docs/benchmarks.md`, `README.md`):** record detailed CPU-measured train/decode `tokens/s` in `docs/benchmarks.md` and keep `README.md` focused on project overview, quick start, and key links.
 - **Quality gate:**
   1. Debug with full CI strict `-Werror` flags + `ctest --output-on-failure`.
   2. Release with `-DAI_ENABLE_NATIVE_ARCH=ON` + `ctest --output-on-failure`.

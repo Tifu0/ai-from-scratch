@@ -5,7 +5,7 @@
 #include <iostream>
 
 int main() {
-    AI_CHECK(ai::version() == "0.1.0");
+    AI_CHECK(ai::version() == "1.0.0");
     AI_CHECK(ai::backend_ready());
 
     Eigen::MatrixXf a(2, 3);

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ai_from_scratch VERSION 0.1.0 LANGUAGES CXX)
+project(ai_from_scratch VERSION 1.0.0 LANGUAGES CXX)
 
 # Enforce C++20 across the whole project
 set(CMAKE_CXX_STANDARD 20)

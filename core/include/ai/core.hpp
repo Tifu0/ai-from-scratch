@@ -11,7 +11,7 @@ namespace ai {
 
 /**
  * @brief Returns the semantic version of the ai_core library.
- * @return Semantic version string view (e.g. "0.1.0").
+ * @return Semantic version string view (e.g. "1.0.0").
  */
 [[nodiscard]] std::string_view version() noexcept;
 
