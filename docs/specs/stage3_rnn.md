@@ -172,7 +172,7 @@ Acyclic header dependency order: `rnn_data.hpp` and `rnn_model.hpp` have no mutu
   - `rnn_convergence_and_checkpoint`: fast deterministic E2E-in-CTest training of `Seq2Seq` + attention on short `reverse` verifying loss drops sharply and validation exact-match accuracy exceeds `85%`, plus exact round-trip `save_checkpoint -> load_checkpoint -> decode_greedy` producing bit-identical outputs; also quick convergence verification for `classify`.
 - **CLI End-to-End Tests (`tests/test_rnn_e2e.cpp`, registered as `rnn_e2e`):**
   - Verifies `--help` (exit `0`, all required flags present), `seq2seq` `reverse` run with `--save-checkpoint` -> `--resume` (exit `0`, decreasing loss, epoch counter advancing, sample decoded output printed), `classify` run (exit `0`), `--task file` using a temp `.tsv` file (exit `0`), and pre-Epoch-1 failure (exit `1`) on conflict flags or resume metadata mismatch.
-- **Documentation & Real Convergence Results (`README.md`):**
+- **Documentation & Real Convergence Results (`docs/benchmarks.md`):**
   - Mark Phase 3 completed and record actual measured `Release` (`-DAI_ENABLE_NATIVE_ARCH=ON`) convergence metrics for `reverse`, `sort`, `add`, and `classify`.
 - **Quality Gate:**
   - Debug strict `-Werror` + `ctest`, Release `-DAI_ENABLE_NATIVE_ARCH=ON` + `ctest`, core-only `-DAI_BUILD_MODELS=OFF` + `ctest`, `doxygen Doxyfile` (0 warnings), `clang-format` check on changed lines, and `graphify` refresh after major implementation.

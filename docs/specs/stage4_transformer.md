@@ -17,7 +17,7 @@ To share the exact Stage 3 algorithmic tasks (`reverse`, `sort`, `add`, `file`) 
   - Architectural toggles: normalization (`layernorm` or `rmsnorm`), positional encoding (`sinusoidal` or `rope`), feed-forward network (`gelu` or `swiglu`), layer count, query heads, key/value heads (GQA), model width, FFN hidden width, and dropout.
   - Decoupled `AdamW` optimization with two `ParamGroup`s strictly excluding biases and 1D normalization weights (`gamma`, `beta`) from weight decay, per-step `WarmupCosineLR`, and global L2 `clip_grad_norm`.
   - Causal sequence packing for `decoder_only` using existing tokenized pairs (`src + <eos> + <bos> + tgt + <eos>`) so arbitrary vocabularies and file datasets work without separator collisions or tokenizer changes.
-  - Strict CLI parser (`transformer_cli`), `AICP` v1 best-loss checkpointing saving model + optimizer + scheduler + metadata (including `vocab_bytes_hex`), `--resume` compatibility checks, greedy autoregressive decoding, and controlled Stage 3 vs Stage 4 benchmarking in `README.md`.
+  - Strict CLI parser (`transformer_cli`), `AICP` v1 best-loss checkpointing saving model + optimizer + scheduler + metadata (including `vocab_bytes_hex`), `--resume` compatibility checks, greedy autoregressive decoding, and controlled Stage 3 vs Stage 4 benchmarking in `docs/benchmarks.md`.
 - **Out of scope:**
   - Modifications to `core/` (blast radius on `ai_core` stays zero).
   - `KVCache` incremental decoding storage (specified separately in `llm_primitives.md`).
@@ -140,8 +140,8 @@ Namespace: `ai::transformer`.
   - `transformer_convergence_and_checkpoint`: fast deterministic E2E-in-CTest training of `EncoderDecoderTransformer` on `reverse` verifying sharp loss drop and validation exact-match convergence (`>= 80%`), fast deterministic E2E-in-CTest training of `DecoderOnlyTransformer` on causal `reverse` sequence verifying loss drop and exact-match convergence (`>= 80%`), plus full `AICP` v1 round-trip (`model + AdamW + WarmupCosineLR`) producing bit-identical `decode_greedy` outputs.
 - **CLI End-to-End Tests (`tests/test_transformer_e2e.cpp`, registered as `transformer_e2e`):**
   - `--help` (exit `0`, all flags present), `encoder_decoder` `reverse` with `--save-checkpoint` -> `--resume` (exit `0`, epoch counter advances, `tok/s` and sample predictions printed), `--lr` warning on resume, mismatched `--norm`/`--pos`/`--ffn`/`--heads`/`--layers` failing pre-Epoch-1 (exit `1`), `decoder_only` run (exit `0`), `--task file` TSV run (exit `0`), and conflict/divisibility flags exiting `1`.
-- **Comparative Benchmark & Documentation (`README.md`):**
-  - Run controlled `Release` (`-DAI_ENABLE_NATIVE_ARCH=ON`) benchmark comparing `ai_rnn` (Seq2Seq + Attention) vs `ai_transformer` (Encoder-Decoder) with identical task, seed, splits, epoch budget, and matched parameter count, reporting `params`, `tok/s`, `s/epoch`, `val_loss`, `val_exact`, `test_loss`, and `test_exact` in `README.md`.
+- **Comparative Benchmark & Documentation (`docs/benchmarks.md`):**
+  - Run controlled `Release` (`-DAI_ENABLE_NATIVE_ARCH=ON`) benchmark comparing `ai_rnn` (Seq2Seq + Attention) vs `ai_transformer` (Encoder-Decoder) with identical task, seed, splits, epoch budget, and matched parameter count, reporting `params`, `tok/s`, `s/epoch`, `val_loss`, `val_exact`, `test_loss`, and `test_exact` in `docs/benchmarks.md`.
 - **Quality Gate:**
   - Debug strict `-Werror` (all CI warning flags) + `ctest --output-on-failure`.
   - Release `-DAI_ENABLE_NATIVE_ARCH=ON` + `ctest --output-on-failure`.
